@@ -29,7 +29,8 @@ Before calling UI work done, say which of these applied:
 
 ## Machine
 - cargo may not be on PATH: `~/.cargo/bin/cargo.exe`.
-- Build with `CARGO_TARGET_DIR=Z:\cargo-target\<branch>` (C: is small), one per worktree.
+- Never create temp, worktree, screenshot, log, or build-target directories in `Z:\` or `Z:\Projects\`. Put all temporary Lines-related files under `D:\lines-tmp\` (`target/`, `wt/`, `shots/`, `logs/`, `scratch/`).
+- Build with `CARGO_TARGET_DIR=D:\lines-tmp\target\<branch>` (C: is small), one per worktree.
 - `git submodule update --init` once per checkout (cqg-proto needs `third_party/cqg-webapi`).
 - Several threads build at once here: no wall-clock speed assertions outside `#[ignore]` perf tests.
 
