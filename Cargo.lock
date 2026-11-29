@@ -3224,6 +3224,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 
 [[package]]
+name = "lines-agent"
+version = "0.3.31"
+dependencies = [
+ "anyhow",
+ "getrandom 0.4.3",
+ "libc",
+ "lines-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lines-app"
 version = "0.3.31"
 dependencies = [
@@ -3237,6 +3252,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "keyring",
+ "lines-agent",
  "lines-core",
  "lines-databento",
  "lines-feed",

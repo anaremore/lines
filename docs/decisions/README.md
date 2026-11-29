@@ -44,3 +44,4 @@ Format: Status · Context · Decision · Consequences.
 | 0037 | Level labels may use the level's color when it meets AA (Accepted; supersedes 0022's theme-text label clause) |
 | 0038 | Lucide icons, from its releases, at a thinner stroke (Accepted) |
 | 0039 | Studies belong to the symbol, shared by every chart showing it (Accepted) |
+| 0040 | Agent access: local MCP server over OS IPC and shared control layer (Accepted) |

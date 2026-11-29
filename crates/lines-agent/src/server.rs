@@ -1,0 +1,211 @@
+//! In-app local IPC server running on its own dedicated Tokio runtime thread (decision 0001).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result};
+use tokio::io::BufReader;
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
+
+use crate::control::{ClientKind, ControlLayer, Scope};
+use crate::ipc::{Endpoint, Listener, PeerInfo, ServerStream, TokenFile};
+use crate::protocol::{
+    ERR_PARSE, HandshakeRequest, HandshakeResponse, MAX_FRAME_BYTES, Request, Response,
+    eq_const_time, read_frame, write_frame,
+};
+
+/// Configuration for starting [`AgentServer`].
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub endpoint: Endpoint,
+    pub token_path: PathBuf,
+}
+
+/// Running local IPC agent server. Dropping it stops the listener, joins the thread, and removes
+/// the session token file (and Unix socket).
+pub struct AgentServer {
+    endpoint: Endpoint,
+    token_path: PathBuf,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AgentServer {
+    /// Start the agent IPC listener on a dedicated background thread with its own Tokio runtime.
+    pub fn start(cfg: ServerConfig, control: Arc<ControlLayer>) -> Result<Self> {
+        let token_file = TokenFile::create(cfg.token_path.clone())?;
+        let endpoint = cfg.endpoint.clone();
+        let token_path = cfg.token_path.clone();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+
+        let ep_for_thread = endpoint.clone();
+        let thread = std::thread::Builder::new()
+            .name("lines-agent".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.into()));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let mut listener = match Listener::bind(&ep_for_thread) {
+                        Ok(l) => {
+                            let _ = ready_tx.send(Ok(()));
+                            l
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    info!(endpoint = %ep_for_thread.display(), "agent IPC listener started");
+                    let expected_token: Arc<str> = Arc::from(token_file.token());
+                    let mut shutdown_rx = shutdown_rx;
+                    loop {
+                        tokio::select! {
+                            _ = &mut shutdown_rx => {
+                                info!("agent IPC listener shutting down");
+                                break;
+                            }
+                            accepted = listener.accept() => {
+                                match accepted {
+                                    Ok((stream, peer)) => {
+                                        let ctl = control.clone();
+                                        let tok = expected_token.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(e) = serve_connection(stream, peer, &tok, ctl).await {
+                                                debug!(error = %e, "agent IPC connection closed");
+                                            }
+                                        });
+                                    }
+                                    Err(e) => {
+                                        warn!(error = %e, "agent IPC accept failed");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    drop(listener);
+                    drop(token_file);
+                });
+            })
+            .context("spawn lines-agent thread")?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(AgentServer {
+                endpoint,
+                token_path,
+                shutdown: Some(shutdown_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                anyhow::bail!("lines-agent thread exited before binding");
+            }
+        }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    pub fn token_path(&self) -> &PathBuf {
+        &self.token_path
+    }
+}
+
+impl Drop for AgentServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+async fn serve_connection(
+    stream: ServerStream,
+    peer: PeerInfo,
+    expected_token: &str,
+    control: Arc<ControlLayer>,
+) -> Result<()> {
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    // First frame must be the internal token handshake.
+    let Some(first) = read_frame(&mut reader, MAX_FRAME_BYTES).await? else {
+        return Ok(());
+    };
+    let hs: HandshakeRequest = match serde_json::from_str(&first) {
+        Ok(h) => h,
+        Err(_) => {
+            let _ = write_frame(
+                &mut write_half,
+                &HandshakeResponse {
+                    ok: false,
+                    error: Some("invalid handshake".into()),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    if !eq_const_time(hs.token.as_bytes(), expected_token.as_bytes()) {
+        warn!(peer_pid = ?peer.pid, client = %hs.client, "agent IPC rejected bad session token");
+        let _ = write_frame(
+            &mut write_half,
+            &HandshakeResponse {
+                ok: false,
+                error: Some("unauthorized".into()),
+            },
+        )
+        .await;
+        return Ok(());
+    }
+    write_frame(
+        &mut write_half,
+        &HandshakeResponse {
+            ok: true,
+            error: None,
+        },
+    )
+    .await?;
+    info!(peer_pid = ?peer.pid, client = %hs.client, "agent IPC peer authenticated");
+
+    // Authenticated JSON-RPC 2.0 loop.
+    while let Some(line) = read_frame(&mut reader, MAX_FRAME_BYTES).await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = Response::err(
+                    serde_json::Value::Null,
+                    ERR_PARSE,
+                    format!("parse error: {e}"),
+                );
+                write_frame(&mut write_half, &err).await?;
+                continue;
+            }
+        };
+        if let Some(resp) = control.handle(ClientKind::Mcp, Scope::ReadOnly, &peer, req) {
+            write_frame(&mut write_half, &resp).await?;
+        }
+    }
+    Ok(())
+}
