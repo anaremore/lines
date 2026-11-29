@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "cqg-proto"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "prost",
  "prost-build",
@@ -3225,7 +3225,7 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 
 [[package]]
 name = "lines-agent"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "getrandom 0.4.3",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "lines-app"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "clap",
@@ -3275,14 +3275,14 @@ dependencies = [
 
 [[package]]
 name = "lines-core"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "jiff",
 ]
 
 [[package]]
 name = "lines-databento"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "clap",
@@ -3300,7 +3300,7 @@ dependencies = [
 
 [[package]]
 name = "lines-feed"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3323,11 +3323,11 @@ dependencies = [
 
 [[package]]
 name = "lines-fonts"
-version = "0.3.31"
+version = "0.3.32"
 
 [[package]]
 name = "lines-fuzz"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "bytes",
  "cqg-proto",
@@ -3340,11 +3340,11 @@ dependencies = [
 
 [[package]]
 name = "lines-icons"
-version = "0.3.31"
+version = "0.3.32"
 
 [[package]]
 name = "lines-indicators"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "lines-core",
  "serde",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "lines-sierra"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "clap",
@@ -3366,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "lines-strategy"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "lines-core",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "lines-trading"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "jiff",
