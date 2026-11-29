@@ -76,7 +76,7 @@ where
                 break;
             }
             let next = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(70),
                 read_frame(&mut ipc_reader, MAX_FRAME_BYTES),
             )
             .await;
