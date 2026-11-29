@@ -78,3 +78,116 @@ fn lines_mcp_subcommand_speaks_mcp_over_local_ipc() {
     drop(server);
     assert!(!token_path.exists());
 }
+
+#[test]
+fn lines_mcp_respects_in_app_approval_gate_allow_and_deny() {
+    let dir = lines_core::scratch::Scratch::new("mcp-cli-gate");
+    let token_path = dir.join("agent.token");
+    #[cfg(windows)]
+    let endpoint = Endpoint::NamedPipe(format!(
+        r"\\.\pipe\lines-mcp-cli-gate-{}",
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    let endpoint = Endpoint::UnixSocket(dir.join("agent.sock"));
+
+    let ctl = Arc::new(ControlLayer::new(AppMeta::current("0.3.31-gate-test")));
+    let gate = Arc::new(lines_agent::ConnectionGate::require_approval());
+    let server = AgentServer::start_with_gate(
+        ServerConfig {
+            endpoint: endpoint.clone(),
+            token_path: token_path.clone(),
+        },
+        ctl,
+        gate.clone(),
+    )
+    .expect("start gated agent server");
+
+    // 1. Spawn `lines mcp` and DENY via the gate -> must exit non-zero without serving tools.
+    let mut denied_child = Command::new(env!("CARGO_BIN_EXE_lines"))
+        .args([
+            "mcp",
+            "--endpoint",
+            &endpoint.display(),
+            "--token-file",
+            &token_path.display().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn denied `lines mcp`");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let req = loop {
+        if let Some(p) = gate.current_pending() {
+            break p;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for pending approval"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(req.peer_pid, Some(denied_child.id()));
+    assert!(gate.decide(req.id, false));
+    let denied_status = denied_child.wait().unwrap();
+    assert!(
+        !denied_status.success(),
+        "denied `lines mcp` must exit non-zero"
+    );
+
+    // 2. Spawn `lines mcp` and ALLOW via the gate -> tools/list returns all 10 M1 tools.
+    let mut ok_child = Command::new(env!("CARGO_BIN_EXE_lines"))
+        .args([
+            "mcp",
+            "--endpoint",
+            &endpoint.display(),
+            "--token-file",
+            &token_path.display().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn approved `lines mcp`");
+
+    let mut stdin = ok_child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(ok_child.stdout.take().unwrap());
+
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let req2 = loop {
+        if let Some(p) = gate.current_pending() {
+            break p;
+        }
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "timed out waiting for second approval"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(gate.decide(req2.id, true));
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let resp: Value = serde_json::from_str(line.trim()).unwrap();
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools.len(),
+        10,
+        "expected 10 M1 tools (ping_app + 9 read-only)"
+    );
+
+    drop(stdin);
+    let ok_status = ok_child.wait().unwrap();
+    assert!(ok_status.success());
+    drop(server);
+}

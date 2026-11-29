@@ -3265,6 +3265,18 @@ impl WindowView {
             cx.notify();
             return;
         }
+        if ev.keystroke.key == "escape"
+            && let Some(req) = cx
+                .try_global::<crate::agent::AgentRuntime>()
+                .and_then(|rt| rt.pending_approval())
+        {
+            if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() {
+                rt.decide_approval(req.id, false);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if route == commands::KeyRoute::Menu {
             self.menu_key(ev, window, cx);
             cx.stop_propagation();
@@ -4841,6 +4853,149 @@ impl WindowView {
         )
     }
 
+    fn agent_approval_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let req = cx
+            .try_global::<crate::agent::AgentRuntime>()
+            .and_then(|rt| rt.pending_approval())?;
+        let t = self.theme;
+        let req_id = req.id;
+        let peer_desc = match (req.process_name.as_ref(), req.peer_pid) {
+            (Some(name), Some(pid)) => format!("{} (PID {pid})", name.data),
+            (None, Some(pid)) => format!("Local process (PID {pid})"),
+            _ => "Local process".to_owned(),
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_color(t.text_main)
+                            .child("A local MCP client wants to connect to Lines."),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::zoom::ui(12.0))
+                            .text_color(t.text_dim)
+                            .child(format!("Client: {peer_desc}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::zoom::ui(12.0))
+                            .text_color(t.text_dim)
+                            .child(format!("Access: {}", req.scope)),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::zoom::ui(11.0))
+                            .text_color(t.text_dim)
+                            .child("Clicking outside or pressing Esc denies the connection."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("agent-deny")
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(t.axis_line)
+                            .bg(t.bg)
+                            .hover(|s| s.bg(t.ghost_hover))
+                            .cursor_pointer()
+                            .text_color(t.text_main)
+                            .child("Deny")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>()
+                                    {
+                                        rt.decide_approval(req_id, false);
+                                    }
+                                    cx.refresh_windows();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-allow")
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(t.accent)
+                            .bg(t.ghost_selected)
+                            .hover(|s| s.bg(t.ghost_hover))
+                            .cursor_pointer()
+                            .text_color(t.text_main)
+                            .child("Allow read-only")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>()
+                                    {
+                                        rt.decide_approval(req_id, true);
+                                    }
+                                    notice(format!("Agent connected: {peer_desc}"), cx);
+                                    cx.refresh_windows();
+                                }),
+                            ),
+                    ),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .top(px(self.bar_h() + 24.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    crate::popover::floating(
+                        crate::popover::Panel::AgentApproval,
+                        "Agent connection request",
+                        &t,
+                        div()
+                            .id("agent-approval")
+                            .occlude()
+                            .w(crate::zoom::ui(420.0))
+                            .flex()
+                            .flex_col()
+                            .bg(t.panel)
+                            .border_1()
+                            .border_color(t.axis_line)
+                            .rounded_b_md()
+                            .text_size(crate::zoom::ui(13.0))
+                            .child(body),
+                        // Click outside ALWAYS denies (decision 0040).
+                        Box::new(cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                            if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() {
+                                rt.decide_approval(req_id, false);
+                            }
+                            cx.refresh_windows();
+                        })),
+                    )
+                    .priority(crate::dropdown::OVERLAY_PRIORITY),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn drag_ghost(&self) -> Option<AnyElement> {
         let (now, label) = match (&self.tab_drag, &self.pane_drag) {
             (Some(d), _) if d.active => (d.now, "move tab"),
@@ -4957,6 +5112,7 @@ impl Render for WindowView {
             .child(footer)
             .children(menu)
             .children(self.prompt_overlay(cx))
+            .children(self.agent_approval_overlay(cx))
             .children(self.drag_ghost())
     }
 }
@@ -5951,6 +6107,88 @@ pub fn start_trigger_watch(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Poll for pending agent connection approvals and keep the read-only workspace summary fresh
+/// (decision 0040, M1). Does zero work while Agent Access is off.
+pub fn start_agent_watch(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut last_pending_id: Option<u64> = None;
+        let mut tick: u32 = 0;
+        loop {
+            let enabled = cx.update(|cx| {
+                let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() else {
+                    return false;
+                };
+                if !rt.is_enabled() {
+                    if last_pending_id.take().is_some() {
+                        cx.refresh_windows();
+                    }
+                    return false;
+                }
+                let cur_id = rt.pending_approval().map(|p| p.id);
+                if cur_id != last_pending_id {
+                    last_pending_id = cur_id;
+                    cx.refresh_windows();
+                }
+                if tick.is_multiple_of(5) && !cx.global::<Workspace>().windows.is_empty() {
+                    let doc = snapshot(cx);
+                    let summary = summarize_workspace_doc(&doc);
+                    if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() {
+                        rt.update_workspace_summary(summary);
+                    }
+                }
+                true
+            });
+            tick = tick.wrapping_add(1);
+            let wait = if enabled {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(500)
+            };
+            cx.background_executor().timer(wait).await;
+        }
+    })
+    .detach();
+}
+
+fn summarize_workspace_doc(doc: &WorkspaceDoc) -> lines_agent::WorkspaceSummary {
+    let mut tab_count = 0usize;
+    let mut panes = Vec::new();
+    for win in &doc.windows {
+        tab_count += win.tabs.len();
+        for (ti, tab) in win.tabs.iter().enumerate() {
+            let active_tab = ti == win.active_tab;
+            for (pi, leaf) in tab.layout.leaves().into_iter().enumerate() {
+                let symbol = leaf.target.as_ref().and_then(|t| {
+                    t.symbol.clone().or_else(|| {
+                        lines_feed::catalog::get(lines_core::ProductId(t.product))
+                            .map(|p| p.symbol.to_owned())
+                    })
+                });
+                let link_group = leaf.link;
+                panes.push(lines_agent::PaneSummary {
+                    kind: format!("{:?}", leaf.kind).to_lowercase(),
+                    symbol,
+                    source: leaf.source.clone(),
+                    link_group,
+                    active: active_tab && pi == tab.focused,
+                });
+            }
+        }
+    }
+    lines_agent::WorkspaceSummary {
+        workspace_name: if doc.name.is_empty() {
+            None
+        } else {
+            Some(lines_agent::Untrusted::sanitize(&doc.name, 128))
+        },
+        window_count: doc.windows.len(),
+        tab_count,
+        pane_count: panes.len(),
+        panes,
+        active_feeds: Vec::new(),
+    }
 }
 
 /// Snapshot the workspace every 2 s and save it when it changed (off the UI thread).

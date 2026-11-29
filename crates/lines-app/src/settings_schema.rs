@@ -1237,6 +1237,23 @@ fn table() -> Vec<Setting> {
             ),
             Value::Choice(0),
         ),
+        with_default(
+            s(
+                "general.agent_access",
+                Sec::General,
+                "Agent access (local MCP)",
+                "Local MCP via 'lines mcp' (read-only, approval required).",
+                Scope::App,
+                Normal,
+                Toggle,
+                |p, _, _| Value::Bool(p.app.agent_access),
+                Some(|p, _, v| {
+                    p.app.agent_access = want_bool(v)?;
+                    Ok(())
+                }),
+            ),
+            Value::Bool(false),
+        ),
         // Appearance.
         with_default(
             s(
@@ -3118,7 +3135,11 @@ const fn group(title: &'static str, lines: &'static [Line]) -> Group {
 
 const GENERAL: &[Group] = &[group(
     "",
-    &[line!("general.updates"), line!(crate::display_zone::KEY)],
+    &[
+        line!("general.updates"),
+        line!(crate::display_zone::KEY),
+        line!("general.agent_access"),
+    ],
 )];
 const APPEARANCE: &[Group] = &[group(
     "",
@@ -3661,6 +3682,7 @@ mod tests {
         assert_eq!(
             new,
             [
+                "general.agent_access",
                 "appearance.light_palette",
                 "appearance.ui_font",
                 "charts.trades",

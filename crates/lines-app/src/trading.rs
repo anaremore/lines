@@ -502,6 +502,26 @@ impl TradeState {
             .map(|(_, p)| p)
     }
 
+    /// All open positions across all accounts (agent M1 read-only view).
+    pub fn all_positions(&self) -> impl Iterator<Item = &PositionView> {
+        self.positions.values().filter(|p| p.qty != 0)
+    }
+
+    /// All open orders across all accounts.
+    pub fn all_open_orders(&self) -> impl Iterator<Item = &Order> {
+        self.orders.values()
+    }
+
+    /// All unresolved orders across all accounts.
+    pub fn all_unresolved_orders(&self) -> impl Iterator<Item = &Order> {
+        self.unresolved.values()
+    }
+
+    /// Recently finished orders (newest last).
+    pub fn all_finished_orders(&self) -> impl DoubleEndedIterator<Item = &Order> {
+        self.finished.iter()
+    }
+
     /// The account's open orders, on every contract.
     pub fn open_orders_of<'a>(
         &'a self,

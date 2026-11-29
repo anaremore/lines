@@ -374,12 +374,14 @@ pub enum Panel {
     RenameTab,
     /// The journal's tag editor (`crate::journal_tags`).
     JournalTags,
+    /// In-app agent connection approval card (decision 0040, M1).
+    AgentApproval,
 }
 
 impl Panel {
     /// Every kind (screenshots' `--panel-at`, tests).
     #[cfg_attr(not(any(test, feature = "screenshot")), allow(dead_code))]
-    pub const ALL: [Panel; 10] = [
+    pub const ALL: [Panel; 11] = [
         Panel::Palette,
         Panel::Picker,
         Panel::OpenWorkspace,
@@ -390,6 +392,7 @@ impl Panel {
         Panel::GoTo,
         Panel::RenameTab,
         Panel::JournalTags,
+        Panel::AgentApproval,
     ];
 
     /// Its key in `Settings::panel_places`.
@@ -405,6 +408,7 @@ impl Panel {
             Panel::GoTo => "go_to",
             Panel::RenameTab => "rename_tab",
             Panel::JournalTags => "journal_tags",
+            Panel::AgentApproval => "agent_approval",
         }
     }
 }
