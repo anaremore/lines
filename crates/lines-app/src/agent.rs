@@ -39,6 +39,19 @@ fn fmt_price(p: Price, product: Option<&lines_core::Product>) -> String {
     }
 }
 
+/// Format a [`lines_core::Qty`] using the product's quantity decimals (e.g. `"12"` for futures,
+/// `"0.04792579"` for 8-decimal spot crypto).
+fn fmt_qty(q: lines_core::Qty, product: Option<&lines_core::Product>) -> String {
+    match product {
+        Some(prod) => {
+            let mut s = String::new();
+            let _ = prod.qty.write(q, &mut s);
+            s
+        }
+        None => q.0.to_string(),
+    }
+}
+
 /// Format a [`ContractKey`] using the catalog product when known.
 fn fmt_contract(c: ContractKey) -> String {
     if let Some(prod) = catalog::get(c.product) {
@@ -94,9 +107,9 @@ fn order_to_summary(o: &Order, unresolved: bool) -> OrderSummary {
         contract: fmt_contract(o.contract),
         side: fmt_side(o.side).to_owned(),
         kind: kind.to_owned(),
-        qty: o.qty.0,
-        filled: o.filled.0,
-        remaining: o.remaining().0,
+        qty: fmt_qty(o.qty, prod_ref),
+        filled: fmt_qty(o.filled, prod_ref),
+        remaining: fmt_qty(o.remaining(), prod_ref),
         price,
         stop_price,
         state: state.to_owned(),
@@ -209,7 +222,7 @@ impl ReadProvider for AppReadProvider {
                 break;
             }
             let prod = catalog::get(pos.contract.product);
-            let avg_price = pos.avg_price.map(|p| match prod {
+            let avg_price = pos.avg_price.map(|p| match &prod {
                 Some(pr) => pr
                     .price
                     .format::<32>(Price(p.round() as i64))
@@ -220,7 +233,7 @@ impl ReadProvider for AppReadProvider {
             out.push(PositionSummary {
                 account: pos.account.0.clone(),
                 contract: fmt_contract(pos.contract),
-                qty: pos.qty,
+                qty: fmt_qty(lines_core::Qty(pos.qty), prod.as_ref()),
                 avg_price,
                 unrealised_pnl: Some(fmt_money(pos.unrealised)),
                 realised_pnl: fmt_money(Money::ZERO),
@@ -295,7 +308,7 @@ impl ReadProvider for AppReadProvider {
                 account: f.account.0.clone(),
                 contract: fmt_contract(f.contract),
                 side: fmt_side(f.side).to_owned(),
-                qty: f.qty.0,
+                qty: fmt_qty(f.qty, prod.as_ref()),
                 price: fmt_price(f.price, prod.as_ref()),
                 fee: fmt_money(f.fee),
                 time_ms: f.at.0,
@@ -320,7 +333,7 @@ impl ReadProvider for AppReadProvider {
             .take(depth_levels)
             .map(|(p, lvl)| BookLevel {
                 price: prod.price.format::<32>(p).as_str().to_owned(),
-                qty: lvl.qty.0,
+                qty: fmt_qty(lvl.qty, Some(prod)),
             })
             .collect();
         let asks = data
@@ -329,7 +342,7 @@ impl ReadProvider for AppReadProvider {
             .take(depth_levels)
             .map(|(p, lvl)| BookLevel {
                 price: prod.price.format::<32>(p).as_str().to_owned(),
-                qty: lvl.qty.0,
+                qty: fmt_qty(lvl.qty, Some(prod)),
             })
             .collect();
         Some(QuoteSnapshot {
@@ -368,7 +381,7 @@ impl ReadProvider for AppReadProvider {
                 high: prod.price.format::<32>(b.high).as_str().to_owned(),
                 low: prod.price.format::<32>(b.low).as_str().to_owned(),
                 close: prod.price.format::<32>(b.close).as_str().to_owned(),
-                volume: b.volume.0.max(0) as u64,
+                volume: fmt_qty(b.volume, Some(prod)),
             })
             .collect();
         Some(BarsSnapshot {
@@ -578,6 +591,17 @@ mod tests {
     use super::*;
     use lines_agent::{ClientKind, PeerInfo, Scope, protocol::Request};
     use serde_json::json;
+
+    #[test]
+    fn fmt_qty_formats_futures_and_fractional_crypto() {
+        let es = catalog::by_symbol("ES").expect("ES in catalog");
+        assert_eq!(fmt_qty(lines_core::Qty(12), Some(&es)), "12");
+        let btc = catalog::by_symbol("BTC/USD").expect("BTC/USD in catalog");
+        assert_eq!(
+            fmt_qty(lines_core::Qty(4_792_579), Some(&btc)),
+            "0.04792579"
+        );
+    }
 
     #[test]
     fn redaction_strips_secrets_from_logs_and_reject_reasons() {

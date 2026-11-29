@@ -479,7 +479,7 @@ mod tests {
             let mut out = vec![PositionSummary {
                 account: "paper".into(),
                 contract: "ESZ26".into(),
-                qty: 2,
+                qty: "2".into(),
                 avg_price: Some("6000.25".into()),
                 unrealised_pnl: Some("-25.00".into()),
                 realised_pnl: "125.00".into(),
@@ -501,9 +501,9 @@ mod tests {
                 contract: "ESZ26".into(),
                 side: "buy".into(),
                 kind: "limit".into(),
-                qty: 1,
-                filled: 0,
-                remaining: 1,
+                qty: "1".into(),
+                filled: "0".into(),
+                remaining: "1".into(),
                 price: Some("5995.00".into()),
                 stop_price: None,
                 state: "working".into(),
@@ -521,7 +521,7 @@ mod tests {
                 account: "paper".into(),
                 contract: "ESZ26".into(),
                 side: "buy".into(),
-                qty: 1,
+                qty: "1".into(),
                 price: "6000.25".into(),
                 fee: "2.10".into(),
                 time_ms: 1_700_000_000_000,
@@ -545,14 +545,14 @@ mod tests {
                     stale_secs: Some(0),
                     bids: vec![BookLevel {
                         price: "5999.75".into(),
-                        qty: 12,
+                        qty: "12".into(),
                     }]
                     .into_iter()
                     .take(depth_levels)
                     .collect(),
                     asks: vec![BookLevel {
                         price: "6000.00".into(),
-                        qty: 15,
+                        qty: "15".into(),
                     }]
                     .into_iter()
                     .take(depth_levels)
@@ -577,7 +577,7 @@ mod tests {
                         high: "6001.00".into(),
                         low: "5998.50".into(),
                         close: "6000.00".into(),
-                        volume: 420,
+                        volume: "420".into(),
                     }]
                     .into_iter()
                     .take(limit)

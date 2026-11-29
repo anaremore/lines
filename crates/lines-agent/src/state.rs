@@ -46,7 +46,7 @@ pub struct AccountSummary {
 pub struct PositionSummary {
     pub account: String,
     pub contract: String,
-    pub qty: i64,
+    pub qty: String,
     pub avg_price: Option<String>,
     pub unrealised_pnl: Option<String>,
     pub realised_pnl: String,
@@ -61,9 +61,9 @@ pub struct OrderSummary {
     pub contract: String,
     pub side: String,
     pub kind: String,
-    pub qty: i64,
-    pub filled: i64,
-    pub remaining: i64,
+    pub qty: String,
+    pub filled: String,
+    pub remaining: String,
     pub price: Option<String>,
     pub stop_price: Option<String>,
     pub state: String,
@@ -79,7 +79,7 @@ pub struct FillSummary {
     pub account: String,
     pub contract: String,
     pub side: String,
-    pub qty: i64,
+    pub qty: String,
     pub price: String,
     pub fee: String,
     pub time_ms: i64,
@@ -90,7 +90,7 @@ pub struct FillSummary {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BookLevel {
     pub price: String,
-    pub qty: i64,
+    pub qty: String,
 }
 
 /// Bounded quote and top-of-book snapshot for one subscribed symbol.
@@ -117,7 +117,7 @@ pub struct BarItem {
     pub high: String,
     pub low: String,
     pub close: String,
-    pub volume: u64,
+    pub volume: String,
 }
 
 /// Bounded bar series snapshot for one subscribed symbol.
