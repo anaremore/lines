@@ -3,6 +3,7 @@
 //! [`Extensions`]; nothing in this crate names them.
 
 mod account_menu;
+pub mod agent;
 mod bench;
 mod brackets;
 mod chain_lines;
@@ -2068,30 +2069,8 @@ where
     for n in &data_notices {
         tracing::warn!("{n}");
     }
-    // Optional local-only agent IPC listener (decision 0040): interactive runs only, off by
-    // default; never bound in screenshot, bench, headless or backtest runs. Dropped after
-    // `app.run(...)` exits so the token file (and Unix socket) are cleaned up cleanly.
-    let _agent_server = if interactive && cli.agent_ipc {
-        let dir = data_dir::root()
-            .ok_or_else(|| anyhow!("cannot determine Lines data directory for --agent-ipc"))?;
-        let ep = match &cli.agent_endpoint {
-            Some(raw) => lines_agent::Endpoint::from_override(raw)?,
-            None => lines_agent::default_endpoint(&dir)?,
-        };
-        let token_path = lines_agent::default_token_path(&dir);
-        let control = Arc::new(lines_agent::ControlLayer::new(
-            lines_agent::AppMeta::current(env!("CARGO_PKG_VERSION")),
-        ));
-        Some(lines_agent::AgentServer::start(
-            lines_agent::ServerConfig {
-                endpoint: ep,
-                token_path,
-            },
-            control,
-        )?)
-    } else {
-        None
-    };
+    let agent_ipc_flag = interactive && cli.agent_ipc;
+    let agent_endpoint_override = cli.agent_endpoint.clone();
     // The economic calendar refreshed last run (roadmap 8b), before any trading core starts
     // reading the calendar. The interactive app only: other runs keep the bundled one.
     if interactive && cli.econ_calendar.is_none() {
@@ -2704,15 +2683,31 @@ where
                     journal_shots::set_theme(ws.env.theme.get());
                 }
             }
+            let strategies_arc: Option<Arc<dyn strategy_panel::StrategySource>> =
+                strategies.map(|s| {
+                    let a: Arc<dyn strategy_panel::StrategySource> = Arc::new(s);
+                    a
+                });
+            let agent_enabled = agent_ipc_flag || settings.settings.agent_access;
+            let mut agent_runtime = agent::AgentRuntime::new(
+                &trading,
+                registry.clone(),
+                strategies_arc.clone(),
+                agent_endpoint_override,
+            );
+            if agent_enabled && let Err(e) = agent_runtime.set_enabled(true) {
+                tracing::error!(error = %e, "failed to start local agent IPC server");
+            }
             cx.set_global(download_env);
             cx.set_global(Feeds(registry));
             cx.set_global(trading);
             if let Some(r) = replay {
                 cx.set_global(r);
             }
-            if let Some(s) = strategies {
-                cx.set_global(strategy_panel::Strategies(Arc::new(s)));
+            if let Some(s) = strategies_arc {
+                cx.set_global(strategy_panel::Strategies(s));
             }
+            cx.set_global(agent_runtime);
             cx.set_global(settings);
             cx.set_global(drawings);
             cx.set_global(ws);
@@ -2727,6 +2722,7 @@ where
             }
             workspace::start_autosave(cx);
             workspace::start_trigger_watch(cx);
+            workspace::start_agent_watch(cx);
             diagnostics::start_sampler(cx);
             // In-app updates (decision 0031): interactive runs with a settings folder only;
             // `--no-update-check` and Settings › General › Updates: Off make no request.

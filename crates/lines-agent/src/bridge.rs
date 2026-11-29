@@ -66,8 +66,33 @@ where
         );
     }
 
-    // Forward frames bidirectionally until stdin EOF or IPC disconnect.
+    // Forward frames bidirectionally. When stdin reaches EOF (e.g. piped batch input), keep
+    // reading from the IPC stream until all in-flight request responses have been flushed.
+    let mut stdin_closed = false;
+    let mut in_flight: usize = 0;
     loop {
+        if stdin_closed {
+            if in_flight == 0 {
+                break;
+            }
+            let next = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_frame(&mut ipc_reader, MAX_FRAME_BYTES),
+            )
+            .await;
+            match next {
+                Ok(Ok(Some(line))) => {
+                    let mut bytes = line.into_bytes();
+                    bytes.push(b'\n');
+                    output.write_all(&bytes).await.context("write to stdout")?;
+                    output.flush().await.context("flush stdout")?;
+                    in_flight = in_flight.saturating_sub(1);
+                }
+                Ok(Ok(None)) | Err(_) => break,
+                Ok(Err(e)) => return Err(e),
+            }
+            continue;
+        }
         tokio::select! {
             in_res = read_frame(input, MAX_FRAME_BYTES) => {
                 match in_res? {
@@ -75,12 +100,17 @@ where
                         if line.trim().is_empty() {
                             continue;
                         }
+                        if expects_response(&line) {
+                            in_flight += 1;
+                        }
                         let mut bytes = line.into_bytes();
                         bytes.push(b'\n');
                         ipc_write.write_all(&bytes).await.context("forward to agent IPC")?;
                         ipc_write.flush().await.context("flush agent IPC")?;
                     }
-                    None => break,
+                    None => {
+                        stdin_closed = true;
+                    }
                 }
             }
             out_res = read_frame(&mut ipc_reader, MAX_FRAME_BYTES) => {
@@ -90,6 +120,7 @@ where
                         bytes.push(b'\n');
                         output.write_all(&bytes).await.context("write to stdout")?;
                         output.flush().await.context("flush stdout")?;
+                        in_flight = in_flight.saturating_sub(1);
                     }
                     None => break,
                 }
@@ -97,6 +128,16 @@ where
         }
     }
     Ok(())
+}
+
+/// Whether a JSON-RPC 2.0 input line expects a response frame from the server.
+/// Notifications (`{"jsonrpc":"2.0","method":...}` with no `"id"` key) expect none;
+/// requests with an `"id"` and malformed JSON (which returns `ERR_PARSE`) expect one.
+fn expects_response(line: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(serde_json::Value::Object(map)) => map.contains_key("id"),
+        _ => true,
+    }
 }
 
 #[cfg(test)]

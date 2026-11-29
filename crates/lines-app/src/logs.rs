@@ -13,6 +13,7 @@
 //! or account id that slipped into a message still never lands in a file. Screenshot and
 //! benchmark runs write no log files.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -124,7 +125,11 @@ impl Rotator {
         let mut clean = String::with_capacity(text.len());
         for line in text.split_inclusive('\n') {
             let (body, nl) = line.split_at(line.trim_end_matches(['\r', '\n']).len());
-            clean.push_str(&redact::text(body));
+            let redacted = redact::text(body);
+            if !redacted.is_empty() {
+                push_recent(redacted.clone());
+            }
+            clean.push_str(&redacted);
             clean.push_str(nl);
         }
         if self.len > 0 && self.len + clean.len() as u64 > self.cfg.max_bytes {
@@ -148,6 +153,69 @@ impl Rotator {
 static LOG: OnceLock<Arc<Mutex<Rotator>>> = OnceLock::new();
 /// Where the logs go (for diagnostics bundles); unset when not logging to files.
 static CONFIG: OnceLock<LogConfig> = OnceLock::new();
+/// Bounded in-memory tail of already-redacted log lines for agent `get_logs` (decision 0040).
+const RECENT_CAP: usize = 500;
+static RECENT: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+fn recent_ring() -> &'static Mutex<VecDeque<String>> {
+    RECENT.get_or_init(|| Mutex::new(VecDeque::with_capacity(RECENT_CAP)))
+}
+
+fn push_recent(line: String) {
+    let mut ring = recent_ring().lock().unwrap_or_else(|e| e.into_inner());
+    if ring.len() >= RECENT_CAP {
+        ring.pop_front();
+    }
+    ring.push_back(line);
+}
+
+/// Return up to `limit` newest redacted log lines (oldest-to-newest within the window),
+/// optionally filtered case-insensitively by `filter`. Every returned line has passed
+/// `crate::redact::text`.
+pub fn recent_redacted(limit: usize, filter: Option<&str>) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let needle = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let matches = |line: &str| -> bool {
+        match &needle {
+            None => true,
+            Some(n) => line.to_lowercase().contains(n),
+        }
+    };
+    let ring = recent_ring().lock().unwrap_or_else(|e| e.into_inner());
+    if !ring.is_empty() {
+        let mut out: Vec<String> = ring
+            .iter()
+            .rev()
+            .filter(|l| matches(l))
+            .take(limit)
+            .cloned()
+            .collect();
+        out.reverse();
+        return out;
+    }
+    drop(ring);
+    // Fallback: tail current log file on disk, re-redacting every line defensively.
+    let Some(cfg) = config() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(cfg.file(0)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = text
+        .lines()
+        .rev()
+        .map(redact::text)
+        .filter(|l| !l.is_empty() && matches(l))
+        .take(limit)
+        .collect();
+    out.reverse();
+    out
+}
 
 /// The log files' configuration, when logging to files.
 pub fn config() -> Option<LogConfig> {

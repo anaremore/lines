@@ -7,6 +7,7 @@ Every Settings row shows a brief description, always (at most 60 characters; own
 - **Updates**: Automatic: download a newer release in the background and ask to restart (never during a trade). Notify only: say a newer release exists. Off: no request at all.
   Automatic never restarts on its own: it asks, and never while a position or order is open.
 - **Time zone**: Times in charts, time & sales, the journal and strategies. Sessions, the VWAP reset and expiries stay on the exchange's clock.
+- **Agent access (local MCP)**: Off by default. When on, Lines binds an OS-local IPC endpoint (Windows Named Pipe with current-user DACL, or Unix domain socket with `0600` permissions; never TCP) so local MCP clients (Claude Code, Codex) can connect via `lines mcp` for bounded read-only inspection of accounts, positions, orders, fills, quotes, bars, strategies, redacted logs, and workspace layout. Every new connection requires explicit in-app approval; turning this off disconnects active clients immediately.
 
 ## Appearance
 

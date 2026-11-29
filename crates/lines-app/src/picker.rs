@@ -296,6 +296,10 @@ pub struct Settings {
     /// absent is automatic.
     #[serde(default, skip_serializing_if = "crate::update::UpdateMode::is_default")]
     pub updates: crate::update::UpdateMode,
+    /// Settings › General › Agent access (decision 0040): local-only MCP server over OS IPC.
+    /// Off by default; every new connection requires in-app approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_access: bool,
     /// The largest order per paper account, keyed by the account's name (or id), as
     /// Settings › Accounts › Largest order sets it (the core's `max_order_qty`). Optional: an
     /// account without one has no limit. `--max-order-qty` wins for its run.
