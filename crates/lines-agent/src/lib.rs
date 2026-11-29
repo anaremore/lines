@@ -13,7 +13,9 @@
 //! - [`server`]: in-app listener running on its own dedicated Tokio runtime thread (decision 0001).
 //! - [`bridge`]: thin stdio ↔ local-IPC proxy for the `lines mcp` subcommand.
 
+pub mod actions;
 pub mod approval;
+pub mod audit;
 pub mod bridge;
 pub mod control;
 pub mod ipc;
@@ -21,7 +23,13 @@ pub mod protocol;
 pub mod server;
 pub mod state;
 
+pub use actions::{
+    ActionProposal, ActionProvider, DEFAULT_MAX_DRIFT_TICKS, DEFAULT_ORDER_TTL_SECS,
+    MAX_ORDER_TTL_SECS, MIN_ORDER_TTL_SECS, OrderApprovalGate, OrderProposal, PendingAction,
+    ReadOnlyActionProvider, StageOrderArgs,
+};
 pub use approval::{APPROVAL_TIMEOUT, ApprovalOutcome, ConnectionGate, PendingConnection};
+pub use audit::{AuditLog, AuditRecord, default_audit_path};
 pub use bridge::{BridgeConfig, run_stdio_bridge};
 pub use control::{AppMeta, ClientKind, ControlLayer, Scope, ToolDef, Untrusted};
 pub use ipc::{Endpoint, PeerInfo, TokenFile, default_endpoint, default_token_path};

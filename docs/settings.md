@@ -8,6 +8,8 @@ Every Settings row shows a brief description, always (at most 60 characters; own
   Automatic never restarts on its own: it asks, and never while a position or order is open.
 - **Time zone**: Times in charts, time & sales, the journal and strategies. Sessions, the VWAP reset and expiries stay on the exchange's clock.
 - **Agent access (local MCP)**: Off by default. When on, Lines binds an OS-local IPC endpoint (Windows Named Pipe with current-user DACL, or Unix domain socket with `0600` permissions; never TCP) so local MCP clients (Claude Code, Codex) can connect via `lines mcp` for bounded read-only inspection of accounts, positions, orders, fills, quotes, bars, strategies, redacted logs, and workspace layout. Every new connection requires explicit in-app approval; turning this off disconnects active clients immediately.
+- **Agent paper trading**: Off by default. When on (together with Agent access), allows local MCP clients to stage paper/sim order actions (`stage_order`, `cancel_order`, `cancel_all_orders`, `flatten_position`) behind explicit in-app approval cards with TTL and price-drift checks, plus fail-closed `AgentLimits` enforced inside `TradingCore` and an append-only `agent-audit.jsonl` log. Live and unknown accounts are always refused.
+- **Agent allowed products**: Empty by default (deny all). Only products explicitly checked here may be targeted by agent-staged paper/sim orders.
 
 ## Appearance
 

@@ -2226,7 +2226,10 @@ fn note_for(cmd: &TradeCommand) -> Option<Note> {
         | TradeCommand::DeleteGroup { .. }
         | TradeCommand::SetGroupMembers { .. }
         | TradeCommand::GroupCancelAll { .. }
-        | TradeCommand::GroupFlatten { .. } => return None,
+        | TradeCommand::GroupFlatten { .. }
+        | TradeCommand::StopAgent { .. }
+        | TradeCommand::SetAgentLimits { .. }
+        | TradeCommand::ResumeAgent { .. } => return None,
     };
     Some(Note {
         account,

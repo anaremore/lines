@@ -3265,17 +3265,29 @@ impl WindowView {
             cx.notify();
             return;
         }
-        if ev.keystroke.key == "escape"
-            && let Some(req) = cx
+        if ev.keystroke.key == "escape" {
+            if let Some(req) = cx
                 .try_global::<crate::agent::AgentRuntime>()
                 .and_then(|rt| rt.pending_approval())
-        {
-            if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() {
-                rt.decide_approval(req.id, false);
+            {
+                if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() {
+                    rt.decide_approval(req.id, false);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            if let Some(act) = cx
+                .try_global::<crate::agent::AgentRuntime>()
+                .and_then(|rt| rt.pending_action())
+            {
+                if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() {
+                    rt.decide_action(act.id, false);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
         if route == commands::KeyRoute::Menu {
             self.menu_key(ev, window, cx);
@@ -4854,9 +4866,11 @@ impl WindowView {
     }
 
     fn agent_approval_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let req = cx
-            .try_global::<crate::agent::AgentRuntime>()
-            .and_then(|rt| rt.pending_approval())?;
+        let rt = cx.try_global::<crate::agent::AgentRuntime>()?;
+        if let Some(act) = rt.pending_action() {
+            return Some(self.agent_action_approval_card(act, cx));
+        }
+        let req = rt.pending_approval()?;
         let t = self.theme;
         let req_id = req.id;
         let peer_desc = match (req.process_name.as_ref(), req.peer_pid) {
@@ -4994,6 +5008,153 @@ impl WindowView {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn agent_action_approval_card(
+        &self,
+        act: lines_agent::PendingAction,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let act_id = act.id;
+        let ttl_left = act
+            .expires_at
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        let peer_desc = match act.peer_pid {
+            Some(pid) => format!("Agent PID {pid}"),
+            None => "Local agent".to_owned(),
+        };
+        let summary_for_notice = act.summary.clone();
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_color(t.text_main).child(act.summary))
+                    .child(
+                        div()
+                            .text_size(crate::zoom::ui(12.0))
+                            .text_color(t.text_dim)
+                            .child(format!("Requester: {peer_desc} · Paper/Sim only (M2)")),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::zoom::ui(12.0))
+                            .text_color(t.text_dim)
+                            .child(format!(
+                                "Expires in {ttl_left}s · TradingCore AgentLimits enforced"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::zoom::ui(11.0))
+                            .text_color(t.text_dim)
+                            .child("Clicking outside or pressing Esc denies this action."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("agent-action-deny")
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(t.axis_line)
+                            .bg(t.bg)
+                            .hover(|s| s.bg(t.ghost_hover))
+                            .cursor_pointer()
+                            .text_color(t.text_main)
+                            .child("Deny")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>()
+                                    {
+                                        rt.decide_action(act_id, false);
+                                    }
+                                    cx.refresh_windows();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("agent-action-approve")
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(t.accent)
+                            .bg(t.ghost_selected)
+                            .hover(|s| s.bg(t.ghost_hover))
+                            .cursor_pointer()
+                            .text_color(t.text_main)
+                            .child("Approve & Send (Paper/Sim)")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>()
+                                    {
+                                        rt.decide_action(act_id, true);
+                                    }
+                                    notice(
+                                        format!("Agent order approved: {summary_for_notice}"),
+                                        cx,
+                                    );
+                                    cx.refresh_windows();
+                                }),
+                            ),
+                    ),
+            );
+
+        div()
+            .absolute()
+            .top(px(self.bar_h() + 24.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                crate::popover::floating(
+                    crate::popover::Panel::AgentApproval,
+                    "Agent order approval (Paper/Sim)",
+                    &t,
+                    div()
+                        .id("agent-order-approval")
+                        .occlude()
+                        .w(crate::zoom::ui(460.0))
+                        .flex()
+                        .flex_col()
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.axis_line)
+                        .rounded_b_md()
+                        .text_size(crate::zoom::ui(13.0))
+                        .child(body),
+                    // Click outside ALWAYS denies (decision 0040).
+                    Box::new(cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                        if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() {
+                            rt.decide_action(act_id, false);
+                        }
+                        cx.refresh_windows();
+                    })),
+                )
+                .priority(crate::dropdown::OVERLAY_PRIORITY),
+            )
+            .into_any_element()
     }
 
     fn drag_ghost(&self) -> Option<AnyElement> {
@@ -6114,6 +6275,7 @@ pub fn start_trigger_watch(cx: &mut App) {
 pub fn start_agent_watch(cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut last_pending_id: Option<u64> = None;
+        let mut last_action_id: Option<u64> = None;
         let mut tick: u32 = 0;
         loop {
             let enabled = cx.update(|cx| {
@@ -6121,14 +6283,19 @@ pub fn start_agent_watch(cx: &mut App) {
                     return false;
                 };
                 if !rt.is_enabled() {
-                    if last_pending_id.take().is_some() {
+                    if last_pending_id.take().is_some() || last_action_id.take().is_some() {
                         cx.refresh_windows();
                     }
                     return false;
                 }
                 let cur_id = rt.pending_approval().map(|p| p.id);
-                if cur_id != last_pending_id {
+                let cur_action_id = rt.pending_action().map(|a| a.id);
+                if cur_id != last_pending_id
+                    || cur_action_id != last_action_id
+                    || (cur_action_id.is_some() && tick.is_multiple_of(5))
+                {
                     last_pending_id = cur_id;
+                    last_action_id = cur_action_id;
                     cx.refresh_windows();
                 }
                 if tick.is_multiple_of(5) && !cx.global::<Workspace>().windows.is_empty() {

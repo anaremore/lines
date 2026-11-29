@@ -5,10 +5,18 @@
 //! every external/user-authored string wrapped in [`Untrusted`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::actions::{
+    ActionProposal, ActionProvider, DEFAULT_MAX_DRIFT_TICKS, DEFAULT_ORDER_TTL_SECS,
+    MAX_ORDER_TTL_SECS, MIN_ORDER_TTL_SECS, OrderApprovalGate, ReadOnlyActionProvider,
+    StageOrderArgs,
+};
+use crate::approval::ApprovalOutcome;
+use crate::audit::{AuditLog, AuditRecord};
 use crate::ipc::PeerInfo;
 use crate::protocol::{
     ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, PROTOCOL_VERSION, Request,
@@ -102,6 +110,9 @@ impl Untrusted<String> {
 pub struct ControlLayer {
     meta: AppMeta,
     reader: Arc<dyn ReadProvider>,
+    actions: Arc<dyn ActionProvider>,
+    order_gate: Arc<OrderApprovalGate>,
+    audit: Arc<AuditLog>,
 }
 
 impl ControlLayer {
@@ -109,16 +120,41 @@ impl ControlLayer {
         ControlLayer {
             meta,
             reader: Arc::new(NullReadProvider),
+            actions: Arc::new(ReadOnlyActionProvider),
+            order_gate: Arc::new(OrderApprovalGate::require_approval()),
+            audit: Arc::new(AuditLog::noop()),
         }
     }
 
     pub fn with_reader(meta: AppMeta, reader: Arc<dyn ReadProvider>) -> Self {
-        ControlLayer { meta, reader }
+        ControlLayer {
+            meta,
+            reader,
+            actions: Arc::new(ReadOnlyActionProvider),
+            order_gate: Arc::new(OrderApprovalGate::require_approval()),
+            audit: Arc::new(AuditLog::noop()),
+        }
+    }
+
+    pub fn with_providers(
+        meta: AppMeta,
+        reader: Arc<dyn ReadProvider>,
+        actions: Arc<dyn ActionProvider>,
+        order_gate: Arc<OrderApprovalGate>,
+        audit: Arc<AuditLog>,
+    ) -> Self {
+        ControlLayer {
+            meta,
+            reader,
+            actions,
+            order_gate,
+            audit,
+        }
     }
 
     /// Tools available under `scope`.
     pub fn tools(&self, _scope: Scope) -> Vec<ToolDef> {
-        vec![
+        let mut list = vec![
             ToolDef {
                 name: "ping_app".to_owned(),
                 description:
@@ -248,7 +284,320 @@ impl ControlLayer {
                     "additionalProperties": false
                 }),
             },
-        ]
+        ];
+        if self.actions.paper_acting_enabled() {
+            list.extend([
+                ToolDef {
+                    name: "stage_order".to_owned(),
+                    description:
+                        "Stage a paper/sim order for explicit in-app human approval (M2). Enforces TTL, price-drift check, and TradingCore AgentLimits. Never trades live accounts."
+                            .to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "required": ["account", "symbol", "side", "kind", "qty"],
+                        "properties": {
+                            "account": { "type": "string", "description": "Paper/sim account id." },
+                            "symbol": { "type": "string", "description": "Product or contract symbol (must be in allowed_products)." },
+                            "side": { "type": "string", "enum": ["buy", "sell"] },
+                            "kind": { "type": "string", "enum": ["market", "limit", "stop"] },
+                            "qty": { "type": "string", "description": "Positive order quantity (e.g. \"1\")." },
+                            "price": { "type": "string", "description": "Limit price (required for limit orders)." },
+                            "stop_price": { "type": "string", "description": "Stop trigger price (required for stop orders)." },
+                            "ttl_secs": { "type": "integer", "minimum": MIN_ORDER_TTL_SECS, "maximum": MAX_ORDER_TTL_SECS, "default": DEFAULT_ORDER_TTL_SECS },
+                            "max_drift_ticks": { "type": "integer", "minimum": 0, "maximum": 100, "default": DEFAULT_MAX_DRIFT_TICKS }
+                        },
+                        "additionalProperties": false
+                    }),
+                },
+                ToolDef {
+                    name: "cancel_order".to_owned(),
+                    description:
+                        "Request cancellation of an open paper/sim order (requires in-app approval)."
+                            .to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "required": ["account", "order_id"],
+                        "properties": {
+                            "account": { "type": "string" },
+                            "order_id": { "type": "integer", "minimum": 1 }
+                        },
+                        "additionalProperties": false
+                    }),
+                },
+                ToolDef {
+                    name: "cancel_all_orders".to_owned(),
+                    description:
+                        "Request cancelling all open orders on a paper/sim account (requires in-app approval)."
+                            .to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "required": ["account"],
+                        "properties": {
+                            "account": { "type": "string" },
+                            "symbol": { "type": "string", "description": "Optional symbol filter." }
+                        },
+                        "additionalProperties": false
+                    }),
+                },
+                ToolDef {
+                    name: "flatten_position".to_owned(),
+                    description:
+                        "Request flattening an open paper/sim position (requires in-app approval)."
+                            .to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "required": ["account"],
+                        "properties": {
+                            "account": { "type": "string" },
+                            "symbol": { "type": "string", "description": "Optional symbol filter." }
+                        },
+                        "additionalProperties": false
+                    }),
+                },
+                ToolDef {
+                    name: "stop_agent".to_owned(),
+                    description:
+                        "Emergency kill switch: immediately trips Command::StopAgent, cancels all open agent orders, and optionally flattens agent positions."
+                            .to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "flatten": { "type": "boolean", "default": false }
+                        },
+                        "additionalProperties": false
+                    }),
+                },
+            ]);
+        }
+        list
+    }
+
+    /// Async JSON-RPC 2.0 handler used by the live IPC server (supports M2 approval waits).
+    pub async fn handle_async(
+        &self,
+        client: ClientKind,
+        scope: Scope,
+        peer: &PeerInfo,
+        req: Request,
+    ) -> Option<Response> {
+        if req.jsonrpc != "2.0" {
+            return req
+                .id
+                .map(|id| Response::err(id, ERR_INVALID_REQUEST, "jsonrpc must be \"2.0\""));
+        }
+        let id = req.id.clone()?;
+        if req.method == "tools/call"
+            && let Some(params) = req.params.as_ref().and_then(Value::as_object)
+            && let Some(name) = params.get("name").and_then(Value::as_str)
+            && matches!(
+                name,
+                "stage_order"
+                    | "cancel_order"
+                    | "cancel_all_orders"
+                    | "flatten_position"
+                    | "stop_agent"
+            )
+        {
+            return Some(
+                self.call_acting_tool(id, peer, name, params.get("arguments"))
+                    .await,
+            );
+        }
+        self.handle(client, scope, peer, req)
+    }
+
+    async fn call_acting_tool(
+        &self,
+        id: Value,
+        peer: &PeerInfo,
+        name: &str,
+        raw_args: Option<&Value>,
+    ) -> Response {
+        let args = match raw_args {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => {
+                return Response::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "tools/call arguments must be an object",
+                );
+            }
+        };
+
+        if name == "stop_agent" {
+            let flatten = args
+                .get("flatten")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let res = self.actions.stop_agent(flatten);
+            self.audit.record(AuditRecord {
+                ts_ms: AuditLog::now_ms(),
+                event: "stop_agent",
+                peer_pid: peer.pid,
+                tool: Some(name),
+                decision: Some(if res.is_ok() { "executed" } else { "error" }),
+                summary: Some(if flatten {
+                    "StopAgent (flatten=true)"
+                } else {
+                    "StopAgent (flatten=false)"
+                }),
+                detail: res.as_ref().err().map(String::as_str),
+            });
+            return match res {
+                Ok(v) => tool_ok(id, &v),
+                Err(e) => tool_err(id, &e),
+            };
+        }
+
+        if !self.actions.paper_acting_enabled() {
+            return tool_err(
+                id,
+                "agent paper trading (M2) is disabled in Settings › General",
+            );
+        }
+
+        let (proposal, summary, ttl) = match name {
+            "stage_order" => {
+                let parsed: StageOrderArgs =
+                    match serde_json::from_value(Value::Object(args.clone())) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return Response::err(
+                                id,
+                                ERR_INVALID_PARAMS,
+                                format!("invalid stage_order arguments: {e}"),
+                            );
+                        }
+                    };
+                match self.actions.prepare_place_order(&parsed) {
+                    Ok((prop, sum)) => {
+                        let ttl = Duration::from_secs(
+                            prop.ttl_secs.clamp(MIN_ORDER_TTL_SECS, MAX_ORDER_TTL_SECS),
+                        );
+                        (ActionProposal::PlaceOrder(prop), sum, ttl)
+                    }
+                    Err(e) => {
+                        self.audit.record(AuditRecord {
+                            ts_ms: AuditLog::now_ms(),
+                            event: "action_rejected_prepare",
+                            peer_pid: peer.pid,
+                            tool: Some(name),
+                            decision: Some("rejected"),
+                            summary: None,
+                            detail: Some(&e),
+                        });
+                        return tool_err(id, &e);
+                    }
+                }
+            }
+            "cancel_order" => {
+                let account = match req_str(&args, "account") {
+                    Ok(a) => a.to_owned(),
+                    Err(e) => return Response::err(id, ERR_INVALID_PARAMS, e),
+                };
+                let Some(order_id) = args.get("order_id").and_then(Value::as_u64) else {
+                    return Response::err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "missing required integer 'order_id'",
+                    );
+                };
+                let prop = ActionProposal::CancelOrder { account, order_id };
+                match self.actions.prepare_action(&prop) {
+                    Ok(sum) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
+                    Err(e) => return tool_err(id, &e),
+                }
+            }
+            "cancel_all_orders" => {
+                let account = match req_str(&args, "account") {
+                    Ok(a) => a.to_owned(),
+                    Err(e) => return Response::err(id, ERR_INVALID_PARAMS, e),
+                };
+                let symbol = opt_str(&args, "symbol").map(str::to_owned);
+                let prop = ActionProposal::CancelAll { account, symbol };
+                match self.actions.prepare_action(&prop) {
+                    Ok(sum) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
+                    Err(e) => return tool_err(id, &e),
+                }
+            }
+            "flatten_position" => {
+                let account = match req_str(&args, "account") {
+                    Ok(a) => a.to_owned(),
+                    Err(e) => return Response::err(id, ERR_INVALID_PARAMS, e),
+                };
+                let symbol = opt_str(&args, "symbol").map(str::to_owned);
+                let prop = ActionProposal::Flatten { account, symbol };
+                match self.actions.prepare_action(&prop) {
+                    Ok(sum) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
+                    Err(e) => return tool_err(id, &e),
+                }
+            }
+            _ => {
+                return Response::err(id, ERR_INVALID_PARAMS, format!("unknown tool: {name}"));
+            }
+        };
+
+        self.audit.record(AuditRecord {
+            ts_ms: AuditLog::now_ms(),
+            event: "action_proposed",
+            peer_pid: peer.pid,
+            tool: Some(name),
+            decision: Some("pending"),
+            summary: Some(&summary),
+            detail: None,
+        });
+
+        match self
+            .order_gate
+            .request(peer, proposal.clone(), summary.clone(), ttl)
+            .await
+        {
+            ApprovalOutcome::Approved => {}
+            ApprovalOutcome::Denied => {
+                self.audit.record(AuditRecord {
+                    ts_ms: AuditLog::now_ms(),
+                    event: "action_decided",
+                    peer_pid: peer.pid,
+                    tool: Some(name),
+                    decision: Some("denied"),
+                    summary: Some(&summary),
+                    detail: None,
+                });
+                return tool_err(id, "action denied by user in Lines");
+            }
+            ApprovalOutcome::TimedOut => {
+                self.audit.record(AuditRecord {
+                    ts_ms: AuditLog::now_ms(),
+                    event: "action_decided",
+                    peer_pid: peer.pid,
+                    tool: Some(name),
+                    decision: Some("timed_out"),
+                    summary: Some(&summary),
+                    detail: None,
+                });
+                return tool_err(id, "action approval card expired (TTL exceeded)");
+            }
+        }
+
+        let exec = self.actions.execute_action(&proposal);
+        self.audit.record(AuditRecord {
+            ts_ms: AuditLog::now_ms(),
+            event: "action_executed",
+            peer_pid: peer.pid,
+            tool: Some(name),
+            decision: Some(if exec.is_ok() {
+                "approved_and_sent"
+            } else {
+                "rejected_at_core"
+            }),
+            summary: Some(&summary),
+            detail: exec.as_ref().err().map(String::as_str),
+        });
+        match exec {
+            Ok(v) => tool_ok(id, &v),
+            Err(e) => tool_err(id, &e),
+        }
     }
 
     /// Handle one JSON-RPC 2.0 request. Returns `None` for notifications.
@@ -419,6 +768,18 @@ fn tool_ok(id: Value, payload: &Value) -> Response {
         json!({
             "content": [{ "type": "text", "text": text }],
             "isError": false
+        }),
+    )
+}
+
+fn tool_err(id: Value, message: &str) -> Response {
+    let payload = json!({ "error": message });
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    Response::ok(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": true
         }),
     )
 }

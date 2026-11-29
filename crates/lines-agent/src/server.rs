@@ -279,7 +279,10 @@ async fn serve_connection(
                 continue;
             }
         };
-        if let Some(resp) = control.handle(ClientKind::Mcp, Scope::ReadOnly, &peer, req) {
+        if let Some(resp) = control
+            .handle_async(ClientKind::Mcp, Scope::ReadOnly, &peer, req)
+            .await
+        {
             write_frame(&mut write_half, &resp).await?;
         }
     }

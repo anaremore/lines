@@ -183,7 +183,9 @@ impl Origin {
     /// a person.
     pub fn of(source: Source) -> Origin {
         match source {
-            Source::Rule | Source::Api | Source::Strategy(_) => Origin::Automated,
+            Source::Rule | Source::Api | Source::Strategy(_) | Source::Agent(_) => {
+                Origin::Automated
+            }
             Source::Dom | Source::Chart | Source::Hotkey | Source::Palette | Source::Test => {
                 Origin::Manual
             }

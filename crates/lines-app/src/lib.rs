@@ -2695,6 +2695,10 @@ where
                 strategies_arc.clone(),
                 agent_endpoint_override,
             );
+            agent_runtime.set_paper_acting(settings.settings.agent_paper_trading);
+            if !settings.settings.agent_allowed_products.is_empty() {
+                agent_runtime.set_allowed_products(&settings.settings.agent_allowed_products);
+            }
             if agent_enabled && let Err(e) = agent_runtime.set_enabled(true) {
                 tracing::error!(error = %e, "failed to start local agent IPC server");
             }

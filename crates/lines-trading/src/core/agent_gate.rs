@@ -1,0 +1,515 @@
+//! The agent gate inside `TradingCore` (decision 0040, M2).
+//!
+//! Enforces fail-closed [`AgentLimits`], paper/sim-only accounts (`AccountKind::Unknown` treated
+//! as live), forbidden-command rejection, rate limits, daily loss auto-stop, and
+//! `Command::StopAgent` (`always_allowed`) before any broker dispatch.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use lines_core::{CivilDate, ContractKey, Price, Qty, UtcMillis};
+
+use super::TradingCore;
+use crate::agent::{AgentId, AgentLimits, AgentState};
+use crate::broker::Origin;
+use crate::command::{Command, Envelope, OrderSpec, Reject, RejectCode, Source};
+use crate::extension::AccountKind;
+use crate::types::{AccountId, Money, OrderId, Side};
+
+const RATE_WINDOW_MS: i64 = 60_000;
+
+fn deny(message: impl Into<String>) -> Reject {
+    Reject::new(RejectCode::Agent, message)
+}
+
+/// State owned by `TradingCore` to enforce [`AgentLimits`] and `StopAgent`.
+pub(super) struct AgentGateState {
+    pub(super) limits: AgentLimits,
+    pub(super) stopped: bool,
+    pub(super) stop_reason: Option<String>,
+    /// Orders placed by `Source::Agent` (used to attribute fills/PnL and cancel on `StopAgent`).
+    pub(super) orders: HashSet<OrderId>,
+    /// Open position quantity opened via `Source::Agent` fills, per `(account, contract)`.
+    pub(super) net_qty: HashMap<(AccountId, ContractKey), i64>,
+    /// Average entry price (price units) of open agent position for unrealised PnL tracking.
+    pub(super) avg_price: HashMap<(AccountId, ContractKey), f64>,
+    /// Realised PnL (net of fees) on `Source::Agent` fills for `day`.
+    pub(super) realised_today: Money,
+    pub(super) day: Option<CivilDate>,
+    pub(super) submits: VecDeque<UtcMillis>,
+    pub(super) modifies: VecDeque<UtcMillis>,
+    /// Explicit account kinds (paper accounts default to `Simulated`; everything else defaults
+    /// to `Unknown`, which is treated as live and denied under `allow_live == false`).
+    pub(super) account_kinds: HashMap<AccountId, AccountKind>,
+}
+
+impl Default for AgentGateState {
+    fn default() -> Self {
+        AgentGateState {
+            limits: AgentLimits::default(),
+            stopped: false,
+            stop_reason: None,
+            orders: HashSet::new(),
+            net_qty: HashMap::new(),
+            avg_price: HashMap::new(),
+            realised_today: Money::ZERO,
+            day: None,
+            submits: VecDeque::new(),
+            modifies: VecDeque::new(),
+            account_kinds: HashMap::new(),
+        }
+    }
+}
+
+impl TradingCore {
+    /// Current fail-closed agent limits.
+    pub fn agent_limits(&self) -> &AgentLimits {
+        &self.agent.limits
+    }
+
+    /// Current agent kill-switch state.
+    pub fn agent_state(&self) -> AgentState {
+        if self.agent.stopped {
+            AgentState::Stopped {
+                reason: self
+                    .agent
+                    .stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "stopped".into()),
+            }
+        } else {
+            AgentState::Active
+        }
+    }
+
+    /// Explicitly record whether an account is Simulated, Live, or Unknown.
+    pub fn set_account_kind(&mut self, account: AccountId, kind: AccountKind) {
+        self.agent.account_kinds.insert(account, kind);
+    }
+
+    /// Account kind for agent-gate checks. PaperBroker accounts default to `Simulated`;
+    /// all other accounts default to `Unknown` (fail-closed: treated as live).
+    fn effective_account_kind(&self, account: &AccountId) -> AccountKind {
+        if let Some(&k) = self.agent.account_kinds.get(account) {
+            return k;
+        }
+        if self.broker.name().eq_ignore_ascii_case("paper") {
+            AccountKind::Simulated
+        } else {
+            AccountKind::Unknown
+        }
+    }
+
+    /// Handle agent control commands (`StopAgent`, `SetAgentLimits`, `ResumeAgent`) and reject
+    /// forbidden commands from `Source::Agent` before any other handler runs.
+    pub(super) fn agent_control(
+        &mut self,
+        now: UtcMillis,
+        env: &Envelope,
+    ) -> Option<Result<Vec<OrderId>, Reject>> {
+        // Handle explicit agent control commands first.
+        match &env.command {
+            Command::StopAgent { flatten, .. } => {
+                // `StopAgent` is always_allowed (kill switch): any source may trigger it.
+                return Some(Ok(self.trip_stop_agent(
+                    now,
+                    "stopped by command".into(),
+                    *flatten,
+                )));
+            }
+            Command::SetAgentLimits { limits } => {
+                if Origin::of(env.source) != Origin::Manual {
+                    return Some(Err(deny("only a human may change agent limits")));
+                }
+                if let Err(msg) = limits.validate() {
+                    return Some(Err(deny(msg)));
+                }
+                self.agent.limits = limits.clone();
+                return Some(Ok(Vec::new()));
+            }
+            Command::ResumeAgent { .. } => {
+                if Origin::of(env.source) != Origin::Manual {
+                    return Some(Err(deny("only a human may resume agent trading")));
+                }
+                self.agent.stopped = false;
+                self.agent.stop_reason = None;
+                return Some(Ok(Vec::new()));
+            }
+            _ => {}
+        }
+
+        // Enforce strict command allowlist for `Source::Agent` before group/account/strategy handlers.
+        if matches!(env.source, Source::Agent(_)) {
+            let allowed = matches!(
+                env.command,
+                Command::PlaceOrder(_)
+                    | Command::PlaceBracket(_)
+                    | Command::ModifyOrder { .. }
+                    | Command::CancelOrder { .. }
+                    | Command::CancelAll { .. }
+                    | Command::Flatten { .. }
+            );
+            if !allowed {
+                return Some(Err(deny(
+                    "this command is never allowed from an agent (decision 0040)",
+                )));
+            }
+        }
+        None
+    }
+
+    /// Enforce [`AgentLimits`] for an order-mutating command from `Source::Agent`.
+    pub(super) fn agent_gate(
+        &mut self,
+        now: UtcMillis,
+        _agent_id: AgentId,
+        account: &AccountId,
+        cmd: &Command,
+    ) -> Result<(), Reject> {
+        // CancelOrder, CancelAll, and Flatten are risk-reducing — allowed even when stopped
+        // (but still restricted to simulated accounts under allow_live == false).
+        let is_reducing = matches!(
+            cmd,
+            Command::CancelOrder { .. } | Command::CancelAll { .. } | Command::Flatten { .. }
+        );
+
+        // Paper/sim-only enforcement (M2: allow_live is hard-false; Unknown treated as live).
+        let kind = self.effective_account_kind(account);
+        if kind != AccountKind::Simulated {
+            return Err(deny(format!(
+                "agent trading is restricted to paper/sim accounts (account {account} is {kind:?})"
+            )));
+        }
+        if is_reducing {
+            return Ok(());
+        }
+
+        if self.agent.stopped {
+            let reason = self
+                .agent
+                .stop_reason
+                .as_deref()
+                .unwrap_or("agent trading is stopped");
+            return Err(deny(format!("agent stopped: {reason}")));
+        }
+
+        // Roll daily PnL tracker on UTC day change.
+        let today = CivilDate::from_utc(now);
+        if self.agent.day != Some(today) {
+            self.agent.day = Some(today);
+            self.agent.realised_today = Money::ZERO;
+        }
+
+        // Check daily loss before accepting new risk.
+        if self.agent_total_pnl_today() <= Money(-self.agent.limits.max_daily_loss.0) {
+            let reason = format!(
+                "agent daily loss limit (${:.2}) reached",
+                self.agent.limits.max_daily_loss.to_f64()
+            );
+            self.trip_stop_agent(now, reason.clone(), false);
+            return Err(deny(reason));
+        }
+
+        match cmd {
+            Command::PlaceOrder(spec) => {
+                self.check_agent_rate(now, false)?;
+                self.check_agent_order(account, spec)?;
+            }
+            Command::PlaceBracket(b) => {
+                self.check_agent_rate(now, false)?;
+                self.check_agent_order(account, &b.entry)?;
+            }
+            Command::ModifyOrder {
+                order, qty, price, ..
+            } => {
+                self.check_agent_rate(now, true)?;
+                if let Some(existing) = self.orders.get(order) {
+                    if !self
+                        .agent
+                        .limits
+                        .allowed_products
+                        .contains(&existing.contract.product)
+                    {
+                        return Err(deny("product is not in agent allowed_products"));
+                    }
+                    let new_qty = qty.unwrap_or(existing.qty);
+                    if new_qty.0 > self.agent.limits.max_order_qty {
+                        return Err(deny(format!(
+                            "order qty {} exceeds agent max_order_qty {}",
+                            new_qty.0, self.agent.limits.max_order_qty
+                        )));
+                    }
+                    if let Some(p) = price {
+                        self.check_agent_notional(existing.contract, new_qty, Some(*p))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_agent_rate(&mut self, now: UtcMillis, is_modify: bool) -> Result<(), Reject> {
+        let cutoff = now.0 - RATE_WINDOW_MS;
+        let (q, limit, label) = if is_modify {
+            (
+                &mut self.agent.modifies,
+                self.agent.limits.max_modifies_per_min,
+                "max_modifies_per_min",
+            )
+        } else {
+            (
+                &mut self.agent.submits,
+                self.agent.limits.max_submits_per_min,
+                "max_submits_per_min",
+            )
+        };
+        while q.front().is_some_and(|t| t.0 <= cutoff) {
+            q.pop_front();
+        }
+        if q.len() as u32 >= limit {
+            return Err(deny(format!(
+                "agent rate limit {label} ({limit}/min) reached"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_agent_order(&self, account: &AccountId, spec: &OrderSpec) -> Result<(), Reject> {
+        if !self
+            .agent
+            .limits
+            .allowed_products
+            .contains(&spec.contract.product)
+        {
+            return Err(deny(format!(
+                "product {:?} is not in agent allowed_products",
+                spec.contract.product
+            )));
+        }
+        if spec.qty.0 <= 0 {
+            return Err(deny("order qty must be positive"));
+        }
+        if spec.qty.0 > self.agent.limits.max_order_qty {
+            return Err(deny(format!(
+                "order qty {} exceeds agent max_order_qty {}",
+                spec.qty.0, self.agent.limits.max_order_qty
+            )));
+        }
+        // Worst-case position check: current signed position + open working orders on same side + new qty.
+        let cur_pos = self
+            .accounts
+            .get(account)
+            .and_then(|a| a.positions.get(&spec.contract))
+            .map_or(0, |p| p.qty());
+        let open_same_side: i64 = self
+            .orders
+            .values()
+            .filter(|o| {
+                o.is_open()
+                    && &o.account == account
+                    && o.contract == spec.contract
+                    && o.side == spec.side
+            })
+            .map(|o| o.remaining().0)
+            .sum();
+        let projected = match spec.side {
+            Side::Buy => (cur_pos + open_same_side + spec.qty.0).abs(),
+            Side::Sell => (cur_pos - open_same_side - spec.qty.0).abs(),
+        };
+        if projected > self.agent.limits.max_position {
+            return Err(deny(format!(
+                "projected position {projected} exceeds agent max_position {}",
+                self.agent.limits.max_position
+            )));
+        }
+        let ref_price = match spec.kind {
+            crate::types::OrderKind::Limit { price } => Some(price),
+            crate::types::OrderKind::Stop { trigger } => Some(trigger),
+            crate::types::OrderKind::StopLimit { limit, .. } => Some(limit),
+            crate::types::OrderKind::Market => None,
+        };
+        self.check_agent_notional(spec.contract, spec.qty, ref_price)?;
+        Ok(())
+    }
+
+    fn check_agent_notional(
+        &self,
+        contract: ContractKey,
+        qty: Qty,
+        order_price: Option<Price>,
+    ) -> Result<(), Reject> {
+        let Some(prod) = lines_feed::catalog::get(contract.product) else {
+            return Ok(());
+        };
+        let px = order_price.or_else(|| self.marks.get(&contract).and_then(|m| m.price()));
+        let Some(px) = px else {
+            return Ok(());
+        };
+        let price_f = prod.price.scale.to_f64(px).abs();
+        let pv = prod.point_value.num as f64 / prod.point_value.den.max(1) as f64;
+        let qty_f = qty.0 as f64 / 10f64.powi(prod.qty.decimals as i32);
+        let notional = price_f * pv * qty_f;
+        let cap = self.agent.limits.max_notional.to_f64();
+        if notional > cap {
+            return Err(deny(format!(
+                "order notional ${notional:.2} exceeds agent max_notional ${cap:.2}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record a successful agent command for rate-limiting and order ownership tracking.
+    pub(super) fn agent_record(&mut self, now: UtcMillis, cmd: &Command, ids: &[OrderId]) {
+        match cmd {
+            Command::PlaceOrder(_) | Command::PlaceBracket(_) => {
+                self.agent.submits.push_back(now);
+                for &id in ids {
+                    self.agent.orders.insert(id);
+                }
+            }
+            Command::ModifyOrder { .. } => {
+                self.agent.modifies.push_back(now);
+            }
+            _ => {}
+        }
+    }
+
+    /// Attribute a fill on an agent-owned order to daily PnL and auto-trip `StopAgent` if
+    /// `max_daily_loss` is breached (decision 0040 §4).
+    pub(super) fn agent_on_fill(
+        &mut self,
+        order: &crate::order::Order,
+        price: Price,
+        qty: Qty,
+        realised: Money,
+        fee: Money,
+        now: UtcMillis,
+    ) {
+        if !self.agent.orders.contains(&order.id) {
+            return;
+        }
+        let today = CivilDate::from_utc(now);
+        if self.agent.day != Some(today) {
+            self.agent.day = Some(today);
+            self.agent.realised_today = Money::ZERO;
+        }
+        self.agent.realised_today = Money(self.agent.realised_today.0 + realised.0 - fee.0);
+
+        // Track net agent position & average entry price for unrealised PnL calculation.
+        let key = (order.account.clone(), order.contract);
+        let signed = match order.side {
+            Side::Buy => qty.0,
+            Side::Sell => -qty.0,
+        };
+        let cur = self.agent.net_qty.get(&key).copied().unwrap_or(0);
+        let next = cur + signed;
+        if next == 0 {
+            self.agent.net_qty.remove(&key);
+            self.agent.avg_price.remove(&key);
+        } else {
+            let prev_avg = self
+                .agent
+                .avg_price
+                .get(&key)
+                .copied()
+                .unwrap_or(price.0 as f64);
+            let new_avg = if cur == 0 || cur.signum() != next.signum() {
+                price.0 as f64
+            } else if cur.signum() == signed.signum() {
+                (prev_avg * cur.abs() as f64 + price.0 as f64 * signed.abs() as f64)
+                    / next.abs() as f64
+            } else {
+                prev_avg
+            };
+            self.agent.net_qty.insert(key.clone(), next);
+            self.agent.avg_price.insert(key, new_avg);
+        }
+
+        if !self.agent.stopped
+            && self.agent_total_pnl_today() <= Money(-self.agent.limits.max_daily_loss.0)
+        {
+            let reason = format!(
+                "agent daily loss limit (${:.2}) breached",
+                self.agent.limits.max_daily_loss.to_f64()
+            );
+            self.trip_stop_agent(now, reason, false);
+        }
+    }
+
+    fn agent_total_pnl_today(&self) -> Money {
+        let mut total = self.agent.realised_today.0;
+        for ((_, contract), &qty) in &self.agent.net_qty {
+            if qty == 0 {
+                continue;
+            }
+            let Some(&avg) = self.agent.avg_price.get(&(
+                self.agent
+                    .net_qty
+                    .keys()
+                    .find(|(_, c)| c == contract)
+                    .map(|(a, _)| a.clone())
+                    .unwrap_or_else(|| AccountId::new("")),
+                *contract,
+            )) else {
+                continue;
+            };
+            let Some(last) = self.marks.get(contract).and_then(|m| m.price()) else {
+                continue;
+            };
+            let Some(prod) = lines_feed::catalog::get(contract.product) else {
+                continue;
+            };
+            let diff_px = (last.0 as f64 - avg) * prod.price.scale.num() as f64
+                / prod.price.scale.den().max(1) as f64;
+            let pv = prod.point_value.num as f64 / prod.point_value.den.max(1) as f64;
+            let qty_f = qty as f64 / 10f64.powi(prod.qty.decimals as i32);
+            let unrealised_dollars = diff_px * pv * qty_f;
+            total += (unrealised_dollars * Money::UNITS_PER_WHOLE as f64).round() as i128;
+        }
+        Money(total)
+    }
+
+    /// Trip the agent kill switch, cancel all open agent orders, and optionally flatten
+    /// agent-held positions.
+    fn trip_stop_agent(&mut self, now: UtcMillis, reason: String, flatten: bool) -> Vec<OrderId> {
+        self.agent.stopped = true;
+        self.agent.stop_reason = Some(reason);
+        let open_agent_orders: Vec<(AccountId, OrderId)> = self
+            .agent
+            .orders
+            .iter()
+            .filter_map(|&id| {
+                self.orders
+                    .get(&id)
+                    .filter(|o| o.is_open())
+                    .map(|o| (o.account.clone(), id))
+            })
+            .collect();
+        let mut cancelled = Vec::with_capacity(open_agent_orders.len());
+        for (account, order) in open_agent_orders {
+            let _ =
+                self.submit_internal(now, Source::Rule, Command::CancelOrder { account, order });
+            cancelled.push(order);
+        }
+        if flatten {
+            let positions: Vec<(AccountId, ContractKey)> = self
+                .agent
+                .net_qty
+                .iter()
+                .filter(|(_, q)| **q != 0)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for (account, contract) in positions {
+                let _ = self.submit_internal(
+                    now,
+                    Source::Rule,
+                    Command::Flatten {
+                        account,
+                        contract: Some(contract),
+                    },
+                );
+            }
+        }
+        cancelled
+    }
+}

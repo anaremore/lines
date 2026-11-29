@@ -22,6 +22,7 @@
 //!
 //! No GPUI. Live brokers come later through decision 0014's private connector.
 
+pub mod agent;
 pub mod broker;
 pub mod command;
 pub mod core;
@@ -43,6 +44,7 @@ pub mod strategy;
 pub mod trigger;
 pub mod types;
 
+pub use agent::{AgentId, AgentLimits, AgentState};
 pub use broker::{
     Admit, Broker, BrokerCaps, BrokerEvent, BrokerRequest, BrokerSnapshot, ContractSelection,
     Origin, PaneContext, RequestContext,

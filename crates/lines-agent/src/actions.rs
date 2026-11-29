@@ -1,0 +1,270 @@
+//! Paper/sim acting proposals, in-app order approval gate, and [`ActionProvider`] (decision 0040, M2).
+//!
+//! Every order-mutating action from an agent goes through:
+//! 1. [`ActionProvider::prepare_place_order`] (validates paper/sim account, symbol, captures reference price).
+//! 2. [`OrderApprovalGate::request`] (shows in-app approval card with TTL; click-outside / Esc / timeout denies).
+//! 3. [`ActionProvider::execute_action`] (re-checks market price drift vs `max_drift_ticks`, then
+//!    dispatches `Source::Agent` to `TradingCore`, where fail-closed `AgentLimits` enforce independently).
+//!
+//! `stop_agent` is the emergency kill switch and executes immediately without waiting on approval.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::oneshot;
+
+use crate::approval::ApprovalOutcome;
+use crate::ipc::PeerInfo;
+
+/// Default and maximum TTL for an in-app order approval card.
+pub const DEFAULT_ORDER_TTL_SECS: u64 = 30;
+pub const MIN_ORDER_TTL_SECS: u64 = 5;
+pub const MAX_ORDER_TTL_SECS: u64 = 60;
+/// Default maximum market price drift (in ticks) allowed between proposal and approval.
+pub const DEFAULT_MAX_DRIFT_TICKS: u32 = 8;
+
+/// Arguments parsed from MCP `stage_order`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StageOrderArgs {
+    pub account: String,
+    pub symbol: String,
+    pub side: String,
+    pub kind: String,
+    pub qty: String,
+    pub price: Option<String>,
+    pub stop_price: Option<String>,
+    pub ttl_secs: Option<u64>,
+    pub max_drift_ticks: Option<u32>,
+}
+
+/// Validated order proposal shown in the in-app approval card.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OrderProposal {
+    pub account: String,
+    pub account_badge: String,
+    pub symbol: String,
+    pub contract: String,
+    pub side: String,
+    pub kind: String,
+    pub qty: String,
+    pub price: Option<String>,
+    pub stop_price: Option<String>,
+    pub reference_price: Option<f64>,
+    pub max_drift_ticks: u32,
+    pub ttl_secs: u64,
+}
+
+/// One agent action awaiting explicit human approval in Lines.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ActionProposal {
+    PlaceOrder(OrderProposal),
+    CancelOrder {
+        account: String,
+        order_id: u64,
+    },
+    CancelAll {
+        account: String,
+        symbol: Option<String>,
+    },
+    Flatten {
+        account: String,
+        symbol: Option<String>,
+    },
+}
+
+/// Snapshot of a pending order/action approval shown in the in-app card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingAction {
+    pub id: u64,
+    pub peer_pid: Option<u32>,
+    pub proposal: ActionProposal,
+    pub summary: String,
+    pub requested_at: Instant,
+    pub expires_at: Instant,
+}
+
+struct ActionEntry {
+    info: PendingAction,
+    tx: oneshot::Sender<bool>,
+}
+
+/// Thread-safe bridge between the MCP server and the in-app order approval card.
+pub struct OrderApprovalGate {
+    require_approval: bool,
+    next_id: AtomicU64,
+    queue: Mutex<VecDeque<ActionEntry>>,
+}
+
+impl OrderApprovalGate {
+    pub fn require_approval() -> Self {
+        OrderApprovalGate {
+            require_approval: true,
+            next_id: AtomicU64::new(1),
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Headless / deterministic test mode: auto-approves without a UI.
+    pub fn auto_approve() -> Self {
+        OrderApprovalGate {
+            require_approval: false,
+            next_id: AtomicU64::new(1),
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub async fn request(
+        &self,
+        peer: &PeerInfo,
+        proposal: ActionProposal,
+        summary: String,
+        ttl: Duration,
+    ) -> ApprovalOutcome {
+        if !self.require_approval {
+            return ApprovalOutcome::Approved;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let (tx, rx) = oneshot::channel();
+        let info = PendingAction {
+            id,
+            peer_pid: peer.pid,
+            proposal,
+            summary,
+            requested_at: now,
+            expires_at: now + ttl,
+        };
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(ActionEntry { info, tx });
+        }
+        match tokio::time::timeout(ttl, rx).await {
+            Ok(Ok(true)) => ApprovalOutcome::Approved,
+            Ok(Ok(false)) | Ok(Err(_)) => ApprovalOutcome::Denied,
+            Err(_) => {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.retain(|e| e.info.id != id);
+                ApprovalOutcome::TimedOut
+            }
+        }
+    }
+
+    pub fn current_pending(&self) -> Option<PendingAction> {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.front().map(|e| e.info.clone())
+    }
+
+    pub fn decide(&self, id: u64, allow: bool) -> bool {
+        let entry = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = q.iter().position(|e| e.info.id == id);
+            pos.and_then(|i| q.remove(i))
+        };
+        if let Some(e) = entry {
+            let _ = e.tx.send(allow);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn deny_all_pending(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(e) = q.pop_front() {
+            let _ = e.tx.send(false);
+        }
+    }
+}
+
+/// GPUI-free execution interface implemented by `lines-app` (paper/sim only in M2).
+pub trait ActionProvider: Send + Sync {
+    /// Whether M2 paper/sim acting is currently enabled in Settings.
+    fn paper_acting_enabled(&self) -> bool;
+
+    /// Validate a `stage_order` request against active accounts/symbols and capture the current
+    /// reference price for drift checking. Does NOT submit an order.
+    fn prepare_place_order(&self, args: &StageOrderArgs)
+    -> Result<(OrderProposal, String), String>;
+
+    /// Validate a cancel/flatten request before showing the approval card.
+    fn prepare_action(&self, proposal: &ActionProposal) -> Result<String, String>;
+
+    /// Execute an already-approved action (re-checking price drift for `PlaceOrder`) via
+    /// `Source::Agent` into `TradingCore`.
+    fn execute_action(&self, proposal: &ActionProposal) -> Result<Value, String>;
+
+    /// Emergency kill switch (`Command::StopAgent`): executes immediately without UI approval.
+    fn stop_agent(&self, flatten: bool) -> Result<Value, String>;
+}
+
+/// Default read-only action provider that rejects all acting tools.
+#[derive(Default)]
+pub struct ReadOnlyActionProvider;
+
+impl ActionProvider for ReadOnlyActionProvider {
+    fn paper_acting_enabled(&self) -> bool {
+        false
+    }
+    fn prepare_place_order(
+        &self,
+        _args: &StageOrderArgs,
+    ) -> Result<(OrderProposal, String), String> {
+        Err("agent paper trading is disabled".into())
+    }
+    fn prepare_action(&self, _proposal: &ActionProposal) -> Result<String, String> {
+        Err("agent paper trading is disabled".into())
+    }
+    fn execute_action(&self, _proposal: &ActionProposal) -> Result<Value, String> {
+        Err("agent paper trading is disabled".into())
+    }
+    fn stop_agent(&self, _flatten: bool) -> Result<Value, String> {
+        Err("agent paper trading is disabled".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn order_gate_approves_denies_and_expires() {
+        let gate = std::sync::Arc::new(OrderApprovalGate::require_approval());
+        let prop = ActionProposal::CancelOrder {
+            account: "paper".into(),
+            order_id: 7,
+        };
+        // Timeout -> TimedOut (denied).
+        let res = gate
+            .request(
+                &PeerInfo { pid: Some(10) },
+                prop.clone(),
+                "Cancel #7".into(),
+                Duration::from_millis(25),
+            )
+            .await;
+        assert_eq!(res, ApprovalOutcome::TimedOut);
+        assert!(gate.current_pending().is_none());
+
+        // Explicit approve.
+        let g = gate.clone();
+        let p = prop.clone();
+        let h = tokio::spawn(async move {
+            g.request(
+                &PeerInfo { pid: Some(11) },
+                p,
+                "Cancel #7".into(),
+                Duration::from_secs(5),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let pending = gate.current_pending().unwrap();
+        assert!(gate.decide(pending.id, true));
+        assert_eq!(h.await.unwrap(), ApprovalOutcome::Approved);
+    }
+}
