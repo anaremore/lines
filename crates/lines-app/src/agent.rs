@@ -7,21 +7,28 @@
 //!   or stopped live from Settings › General › Agent access or `--agent-ipc`) and exposes the
 //!   [`ConnectionGate`] so `WindowView` can render the in-app connection approval card.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, anyhow};
 use gpui::{App, Global};
 use lines_agent::{
-    AccountSummary, AgentServer, AppMeta, BarItem, BarsSnapshot, BookLevel, ConnectionGate,
-    ControlLayer, Endpoint, FillSummary, MAX_TEXT_BYTES, OrderSummary, PendingConnection,
-    PositionSummary, QuoteSnapshot, ReadProvider, ServerConfig, StrategySummary, Untrusted,
-    WorkspaceSummary, default_endpoint, default_token_path,
+    AccountSummary, ActionProposal, ActionProvider, AgentServer, AppMeta, AuditLog, BarItem,
+    BarsSnapshot, BookLevel, ConnectionGate, ControlLayer, DEFAULT_MAX_DRIFT_TICKS,
+    DEFAULT_ORDER_TTL_SECS, Endpoint, FillSummary, MAX_ORDER_TTL_SECS, MAX_TEXT_BYTES,
+    MIN_ORDER_TTL_SECS, OrderApprovalGate, OrderProposal, OrderSummary, PendingAction,
+    PendingConnection, PositionSummary, QuoteSnapshot, ReadProvider, ServerConfig, StageOrderArgs,
+    StrategySummary, Untrusted, WorkspaceSummary, default_audit_path, default_endpoint,
+    default_token_path,
 };
-use lines_core::{ContractKey, Price, Side as BookSide};
+use lines_core::{ContractKey, Price, ProductId, Side as BookSide};
 use lines_feed::catalog;
 use lines_feed::registry::FeedRegistry;
 use lines_trading::order::{Order, OrderState};
-use lines_trading::{Money, OrderKind, Side};
+use lines_trading::{
+    AccountId, AgentId, AgentLimits, Command as TradeCommand, Money, OrderId, OrderKind, OrderSpec,
+    Side, Source as TradeSource, TradingHandle,
+};
 
 use crate::strategy_panel::StrategySource;
 use crate::trading::{AccountInfo, TradeCache, Trading};
@@ -463,11 +470,382 @@ impl ReadProvider for AppReadProvider {
     }
 }
 
-/// GPUI global owning the interactive Agent Access server and approval gate.
+/// Thread-safe, GPUI-free M2 paper/sim action provider (decision 0040).
+///
+/// Validates proposals, enforces paper/sim-only accounts and price-drift checks, and submits
+/// commands to `TradingHandle` tagged with `Source::Agent(AgentId(1))` where `TradingCore`'s
+/// fail-closed `AgentLimits` enforce independently.
+struct AppActionProvider {
+    paper_acting: Arc<AtomicBool>,
+    accounts: Arc<RwLock<Vec<AccountInfo>>>,
+    feeds: FeedRegistry,
+    trading_handle: TradingHandle,
+    allowed_products: Arc<RwLock<Vec<ProductId>>>,
+}
+
+impl AppActionProvider {
+    fn find_store(&self, symbol: &str) -> Option<Arc<lines_feed::store::ChartStore>> {
+        let want = symbol.trim();
+        if want.is_empty() {
+            return None;
+        }
+        for store in self.feeds.stores() {
+            let data = store.read();
+            if data.product.symbol.eq_ignore_ascii_case(want) {
+                return Some(store.clone());
+            }
+            if let Some(label) = data.contract_label()
+                && label.as_str().eq_ignore_ascii_case(want)
+            {
+                return Some(store.clone());
+            }
+        }
+        None
+    }
+
+    fn verify_paper_account(&self, account_id: &str) -> Result<AccountInfo, String> {
+        let list = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+        let acct = list
+            .iter()
+            .find(|a| a.id.0 == account_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown account '{account_id}'"))?;
+        if !acct.paper && acct.badge != "SIM" {
+            return Err(format!(
+                "account '{account_id}' ({}) is not paper/sim; live agent acting is disabled in M2",
+                acct.badge
+            ));
+        }
+        if let Some(reason) = &acct.read_only {
+            return Err(format!("account '{account_id}' is read-only: {reason}"));
+        }
+        Ok(acct)
+    }
+
+    fn current_ref_price(&self, symbol: &str) -> Option<(f64, lines_core::Product, ContractKey)> {
+        let store = self.find_store(symbol)?;
+        let data = store.read();
+        let prod = data.product.clone();
+        let contract = data.contract?;
+        let px = data.last_trade.or(data.bid).or(data.ask)?;
+        let px_f = prod.price.scale.to_f64(px);
+        Some((px_f, prod, contract))
+    }
+}
+
+impl ActionProvider for AppActionProvider {
+    fn paper_acting_enabled(&self) -> bool {
+        self.paper_acting.load(Ordering::Relaxed)
+    }
+
+    fn prepare_place_order(
+        &self,
+        args: &StageOrderArgs,
+    ) -> Result<(OrderProposal, String), String> {
+        let acct = self.verify_paper_account(&args.account)?;
+        let store = self
+            .find_store(&args.symbol)
+            .ok_or_else(|| format!("no active feed subscription for symbol '{}'", args.symbol))?;
+        let (prod, contract, ref_price) = {
+            let data = store.read();
+            let prod = data.product.clone();
+            let contract = data.contract.ok_or_else(|| {
+                format!("feed for '{}' has no resolved contract yet", args.symbol)
+            })?;
+            let px = data
+                .last_trade
+                .or(data.bid)
+                .or(data.ask)
+                .map(|p| prod.price.scale.to_f64(p));
+            (prod, contract, px)
+        };
+        {
+            let allowed = self
+                .allowed_products
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if !allowed.contains(&prod.id) {
+                return Err(format!(
+                    "product '{}' is not in Settings › General › Agent allowed products",
+                    prod.symbol
+                ));
+            }
+        }
+        let side = match args.side.to_lowercase().as_str() {
+            "buy" => "buy",
+            "sell" => "sell",
+            other => return Err(format!("invalid side '{other}' (expected buy or sell)")),
+        };
+        let qty = prod
+            .qty
+            .parse_decimal(&args.qty)
+            .map_err(|e| format!("invalid qty '{}': {e}", args.qty))?;
+        if qty.0 <= 0 {
+            return Err("order qty must be positive".into());
+        }
+        let kind = args.kind.to_lowercase();
+        match kind.as_str() {
+            "market" => {}
+            "limit" => {
+                let raw = args
+                    .price
+                    .as_deref()
+                    .ok_or_else(|| "limit order requires 'price'".to_owned())?;
+                prod.price
+                    .scale
+                    .parse_decimal(raw)
+                    .map_err(|e| format!("invalid limit price '{raw}': {e}"))?;
+            }
+            "stop" => {
+                let raw = args
+                    .stop_price
+                    .as_deref()
+                    .ok_or_else(|| "stop order requires 'stop_price'".to_owned())?;
+                prod.price
+                    .scale
+                    .parse_decimal(raw)
+                    .map_err(|e| format!("invalid stop_price '{raw}': {e}"))?;
+            }
+            other => {
+                return Err(format!(
+                    "invalid order kind '{other}' (expected market, limit, stop)"
+                ));
+            }
+        }
+        let ttl_secs = args
+            .ttl_secs
+            .unwrap_or(DEFAULT_ORDER_TTL_SECS)
+            .clamp(MIN_ORDER_TTL_SECS, MAX_ORDER_TTL_SECS);
+        let max_drift_ticks = args.max_drift_ticks.unwrap_or(DEFAULT_MAX_DRIFT_TICKS);
+        let contract_label = fmt_contract(contract);
+        let qty_str = fmt_qty(qty, Some(&prod));
+        let price_desc = match kind.as_str() {
+            "market" => "MKT".to_owned(),
+            "limit" => format!("LMT @ {}", args.price.as_deref().unwrap_or("")),
+            "stop" => format!("STP @ {}", args.stop_price.as_deref().unwrap_or("")),
+            _ => kind.clone(),
+        };
+        let summary = format!(
+            "{} {} {} {} on {} [{}]",
+            side.to_uppercase(),
+            qty_str,
+            contract_label,
+            price_desc,
+            acct.name,
+            acct.badge
+        );
+        let proposal = OrderProposal {
+            account: acct.id.0,
+            account_badge: acct.badge.to_owned(),
+            symbol: prod.symbol.to_owned(),
+            contract: contract_label,
+            side: side.to_owned(),
+            kind,
+            qty: qty_str,
+            price: args.price.clone(),
+            stop_price: args.stop_price.clone(),
+            reference_price: ref_price,
+            max_drift_ticks,
+            ttl_secs,
+        };
+        Ok((proposal, summary))
+    }
+
+    fn prepare_action(&self, proposal: &ActionProposal) -> Result<String, String> {
+        match proposal {
+            ActionProposal::PlaceOrder(p) => Ok(format!(
+                "{} {} {} [{}]",
+                p.side.to_uppercase(),
+                p.qty,
+                p.contract,
+                p.account_badge
+            )),
+            ActionProposal::CancelOrder { account, order_id } => {
+                let acct = self.verify_paper_account(account)?;
+                Ok(format!(
+                    "Cancel order #{order_id} on {} [{}]",
+                    acct.name, acct.badge
+                ))
+            }
+            ActionProposal::CancelAll { account, symbol } => {
+                let acct = self.verify_paper_account(account)?;
+                match symbol {
+                    Some(s) => Ok(format!(
+                        "Cancel all {s} orders on {} [{}]",
+                        acct.name, acct.badge
+                    )),
+                    None => Ok(format!(
+                        "Cancel ALL open orders on {} [{}]",
+                        acct.name, acct.badge
+                    )),
+                }
+            }
+            ActionProposal::Flatten { account, symbol } => {
+                let acct = self.verify_paper_account(account)?;
+                match symbol {
+                    Some(s) => Ok(format!("Flatten {s} on {} [{}]", acct.name, acct.badge)),
+                    None => Ok(format!(
+                        "Flatten ALL positions on {} [{}]",
+                        acct.name, acct.badge
+                    )),
+                }
+            }
+        }
+    }
+
+    fn execute_action(&self, proposal: &ActionProposal) -> Result<serde_json::Value, String> {
+        if !self.paper_acting_enabled() {
+            return Err("agent paper trading was disabled before execution".into());
+        }
+        match proposal {
+            ActionProposal::PlaceOrder(p) => {
+                let _ = self.verify_paper_account(&p.account)?;
+                let (now_px, prod, contract) = self
+                    .current_ref_price(&p.symbol)
+                    .ok_or_else(|| format!("feed for '{}' is no longer active", p.symbol))?;
+                // Price-drift check (decision 0040 M2).
+                if let Some(ref_px) = p.reference_price {
+                    let tick_f = prod.price.tick as f64 * prod.price.scale.num() as f64
+                        / prod.price.scale.den().max(1) as f64;
+                    if tick_f > 0.0 {
+                        let drift_ticks = ((now_px - ref_px).abs() / tick_f).round() as u32;
+                        if drift_ticks > p.max_drift_ticks {
+                            return Err(format!(
+                                "price drifted {drift_ticks} ticks since proposal (max {}); order aborted",
+                                p.max_drift_ticks
+                            ));
+                        }
+                    }
+                }
+                let side = if p.side == "buy" {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                };
+                let qty = prod
+                    .qty
+                    .parse_decimal(&p.qty)
+                    .map_err(|e| format!("invalid qty: {e}"))?;
+                let kind = match p.kind.as_str() {
+                    "market" => OrderKind::Market,
+                    "limit" => {
+                        let units = prod
+                            .price
+                            .scale
+                            .parse_decimal(p.price.as_deref().unwrap_or(""))
+                            .map_err(|e| format!("invalid limit price: {e}"))?;
+                        OrderKind::Limit {
+                            price: Price(units),
+                        }
+                    }
+                    "stop" => {
+                        let units = prod
+                            .price
+                            .scale
+                            .parse_decimal(p.stop_price.as_deref().unwrap_or(""))
+                            .map_err(|e| format!("invalid stop price: {e}"))?;
+                        OrderKind::Stop {
+                            trigger: Price(units),
+                        }
+                    }
+                    other => return Err(format!("unsupported order kind '{other}'")),
+                };
+                let cmd_id = self.trading_handle.submit(
+                    TradeSource::Agent(AgentId(1)),
+                    TradeCommand::PlaceOrder(OrderSpec {
+                        account: AccountId::new(&p.account),
+                        contract,
+                        side,
+                        qty,
+                        kind,
+                    }),
+                );
+                Ok(serde_json::json!({
+                    "submitted": true,
+                    "command_id": cmd_id.0,
+                    "account": p.account,
+                    "contract": p.contract,
+                    "side": p.side,
+                    "qty": p.qty,
+                    "kind": p.kind
+                }))
+            }
+            ActionProposal::CancelOrder { account, order_id } => {
+                let _ = self.verify_paper_account(account)?;
+                let cmd_id = self.trading_handle.submit(
+                    TradeSource::Agent(AgentId(1)),
+                    TradeCommand::CancelOrder {
+                        account: AccountId::new(account),
+                        order: OrderId(*order_id),
+                    },
+                );
+                Ok(serde_json::json!({
+                    "submitted": true,
+                    "command_id": cmd_id.0,
+                    "cancelled_order_id": order_id
+                }))
+            }
+            ActionProposal::CancelAll { account, symbol } => {
+                let _ = self.verify_paper_account(account)?;
+                let contract = symbol
+                    .as_deref()
+                    .and_then(|s| self.find_store(s))
+                    .and_then(|st| st.read().contract);
+                let cmd_id = self.trading_handle.submit(
+                    TradeSource::Agent(AgentId(1)),
+                    TradeCommand::CancelAll {
+                        account: AccountId::new(account),
+                        contract,
+                    },
+                );
+                Ok(serde_json::json!({
+                    "submitted": true,
+                    "command_id": cmd_id.0
+                }))
+            }
+            ActionProposal::Flatten { account, symbol } => {
+                let _ = self.verify_paper_account(account)?;
+                let contract = symbol
+                    .as_deref()
+                    .and_then(|s| self.find_store(s))
+                    .and_then(|st| st.read().contract);
+                let cmd_id = self.trading_handle.submit(
+                    TradeSource::Agent(AgentId(1)),
+                    TradeCommand::Flatten {
+                        account: AccountId::new(account),
+                        contract,
+                    },
+                );
+                Ok(serde_json::json!({
+                    "submitted": true,
+                    "command_id": cmd_id.0
+                }))
+            }
+        }
+    }
+
+    fn stop_agent(&self, flatten: bool) -> Result<serde_json::Value, String> {
+        let cmd_id = self.trading_handle.submit(
+            TradeSource::Agent(AgentId(1)),
+            TradeCommand::StopAgent { id: None, flatten },
+        );
+        Ok(serde_json::json!({
+            "stopped": true,
+            "flatten": flatten,
+            "command_id": cmd_id.0
+        }))
+    }
+}
+
+/// GPUI global owning the interactive Agent Access server and approval gates.
 pub struct AgentRuntime {
     server: Option<AgentServer>,
     gate: Arc<ConnectionGate>,
+    order_gate: Arc<OrderApprovalGate>,
     control: Arc<ControlLayer>,
+    paper_acting: Arc<AtomicBool>,
+    allowed_products: Arc<RwLock<Vec<ProductId>>>,
+    trading_handle: TradingHandle,
     strategies: Arc<RwLock<Option<Arc<dyn StrategySource>>>>,
     workspace: Arc<RwLock<WorkspaceSummary>>,
     endpoint_override: Option<String>,
@@ -486,22 +864,46 @@ impl AgentRuntime {
     ) -> Self {
         let strategies_slot = Arc::new(RwLock::new(strategies));
         let workspace_slot = Arc::new(RwLock::new(WorkspaceSummary::default()));
+        let paper_acting = Arc::new(AtomicBool::new(false));
+        let allowed_products = Arc::new(RwLock::new(Vec::new()));
+        let trading_handle = trading.handle().clone();
+
         let reader = Arc::new(AppReadProvider::new(
             trading.account_list(),
             trading.cache.clone(),
-            feeds,
+            feeds.clone(),
             strategies_slot.clone(),
             workspace_slot.clone(),
         ));
-        let control = Arc::new(ControlLayer::with_reader(
+        let actions = Arc::new(AppActionProvider {
+            paper_acting: paper_acting.clone(),
+            accounts: trading.account_list(),
+            feeds,
+            trading_handle: trading_handle.clone(),
+            allowed_products: allowed_products.clone(),
+        });
+        let order_gate = Arc::new(OrderApprovalGate::require_approval());
+        let audit = crate::data_dir::root()
+            .and_then(|dir| AuditLog::open(default_audit_path(&dir)).ok())
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::new(AuditLog::noop()));
+
+        let control = Arc::new(ControlLayer::with_providers(
             AppMeta::current(env!("CARGO_PKG_VERSION")),
             reader,
+            actions,
+            order_gate.clone(),
+            audit,
         ));
         let gate = Arc::new(ConnectionGate::require_approval());
         AgentRuntime {
             server: None,
             gate,
+            order_gate,
             control,
+            paper_acting,
+            allowed_products,
+            trading_handle,
             strategies: strategies_slot,
             workspace: workspace_slot,
             endpoint_override,
@@ -525,6 +927,40 @@ impl AgentRuntime {
         self.gate.decide(id, allow)
     }
 
+    pub fn pending_action(&self) -> Option<PendingAction> {
+        self.order_gate.current_pending()
+    }
+
+    pub fn decide_action(&self, id: u64, allow: bool) -> bool {
+        self.order_gate.decide(id, allow)
+    }
+
+    pub fn set_paper_acting(&self, enabled: bool) {
+        self.paper_acting.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.order_gate.deny_all_pending();
+        }
+    }
+
+    pub fn set_allowed_products(&self, symbols: &[String]) {
+        let ids: Vec<ProductId> = symbols
+            .iter()
+            .filter_map(|s| catalog::by_symbol(s).map(|p| p.id))
+            .collect();
+        *self
+            .allowed_products
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = ids.clone();
+        let limits = AgentLimits {
+            allowed_products: ids,
+            ..AgentLimits::default()
+        };
+        let _ = self.trading_handle.submit(
+            TradeSource::Palette,
+            TradeCommand::SetAgentLimits { limits },
+        );
+    }
+
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
@@ -541,6 +977,7 @@ impl AgentRuntime {
     pub fn set_enabled(&mut self, enabled: bool) -> Result<()> {
         if !enabled {
             self.gate.deny_all_pending();
+            self.order_gate.deny_all_pending();
             self.server = None;
             self.last_error = None;
             return Ok(());
@@ -582,6 +1019,18 @@ impl AgentRuntime {
             if let Err(e) = rt.set_enabled(enabled) {
                 tracing::error!(error = %e, "failed to toggle agent access");
             }
+        }
+    }
+
+    pub fn apply_paper_acting(cx: &mut App, enabled: bool) {
+        if let Some(rt) = cx.try_global::<AgentRuntime>() {
+            rt.set_paper_acting(enabled);
+        }
+    }
+
+    pub fn apply_allowed_products(cx: &mut App, symbols: &[String]) {
+        if let Some(rt) = cx.try_global::<AgentRuntime>() {
+            rt.set_allowed_products(symbols);
         }
     }
 }

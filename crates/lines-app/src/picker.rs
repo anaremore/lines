@@ -300,6 +300,14 @@ pub struct Settings {
     /// Off by default; every new connection requires in-app approval.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_access: bool,
+    /// Settings › General › Agent paper trading (decision 0040, M2): allow staged paper/sim
+    /// order actions behind in-app approval cards and fail-closed `AgentLimits`. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_paper_trading: bool,
+    /// Settings › General › Agent allowed products (decision 0040, M2): catalog symbols an agent
+    /// may stage paper/sim orders on. Empty by default (deny all).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_allowed_products: Vec<String>,
     /// The largest order per paper account, keyed by the account's name (or id), as
     /// Settings › Accounts › Largest order sets it (the core's `max_order_qty`). Optional: an
     /// account without one has no limit. `--max-order-qty` wins for its run.

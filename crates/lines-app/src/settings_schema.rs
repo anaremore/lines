@@ -1254,6 +1254,49 @@ fn table() -> Vec<Setting> {
             ),
             Value::Bool(false),
         ),
+        with_default(
+            s(
+                "general.agent_paper_trading",
+                Sec::General,
+                "Agent paper trading",
+                "Stage paper/sim orders with in-app approval (never live).",
+                Scope::App,
+                Normal,
+                Toggle,
+                |p, _, _| Value::Bool(p.app.agent_paper_trading),
+                Some(|p, _, v| {
+                    p.app.agent_paper_trading = want_bool(v)?;
+                    Ok(())
+                }),
+            ),
+            Value::Bool(false),
+        ),
+        with_default(
+            s(
+                "general.agent_allowed_products",
+                Sec::General,
+                "Agent allowed products",
+                "Products an agent may stage paper/sim orders on.",
+                Scope::App,
+                Normal,
+                Products,
+                |p, _, _| Value::List(p.app.agent_allowed_products.clone()),
+                Some(|p, _, v| {
+                    let Value::List(l) = v else {
+                        return Err("expected products");
+                    };
+                    let mut kept: Vec<String> = Vec::new();
+                    for sym in l {
+                        if !kept.iter().any(|k| k.eq_ignore_ascii_case(&sym)) {
+                            kept.push(sym);
+                        }
+                    }
+                    p.app.agent_allowed_products = kept;
+                    Ok(())
+                }),
+            ),
+            Value::List(Vec::new()),
+        ),
         // Appearance.
         with_default(
             s(
@@ -3139,6 +3182,8 @@ const GENERAL: &[Group] = &[group(
         line!("general.updates"),
         line!(crate::display_zone::KEY),
         line!("general.agent_access"),
+        line!("general.agent_paper_trading"),
+        line!("general.agent_allowed_products"),
     ],
 )];
 const APPEARANCE: &[Group] = &[group(
@@ -3683,6 +3728,8 @@ mod tests {
             new,
             [
                 "general.agent_access",
+                "general.agent_paper_trading",
+                "general.agent_allowed_products",
                 "appearance.light_palette",
                 "appearance.ui_font",
                 "charts.trades",

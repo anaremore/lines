@@ -43,6 +43,7 @@ use crate::types::{AccountId, CommandId, ContractSpec, Money, OrderId, OrderKind
 /// The order id a fill made outside Lines carries ([`BrokerEvent::ExternalFill`]): no order.
 pub const EXTERNAL_ORDER: OrderId = OrderId(0);
 mod accounts;
+mod agent_gate;
 mod cancels;
 mod flatten;
 mod groups;
@@ -250,6 +251,8 @@ pub struct TradingCore {
     /// Strategy instances (decision 0025), and which instance placed each order.
     strategies: BTreeMap<StrategyId, Instance>,
     strategy_orders: HashMap<OrderId, StrategyId>,
+    /// Agent hard limits, kill-switch state, and owned orders (decision 0040, M2).
+    agent: agent_gate::AgentGateState,
     /// Accounts and contracts whose manual trades have one bracket for the position.
     position_brackets: BTreeMap<(AccountId, ContractKey), position_bracket::PositionBracket>,
     /// The economic calendar for news blackouts (`None`: none loaded, never assumed clear).
@@ -333,6 +336,7 @@ impl TradingCore {
             resets: BTreeMap::new(),
             strategies: BTreeMap::new(),
             strategy_orders: HashMap::new(),
+            agent: agent_gate::AgentGateState::default(),
             position_brackets: BTreeMap::new(),
             econ: Some(lines_feed::econ::bundled()),
             news_flattened: HashSet::new(),
@@ -725,11 +729,15 @@ impl TradingCore {
     /// [`TradingCore::handle`], returning the command's result (also in its `Event::Command`).
     fn handle_result(&mut self, now: UtcMillis, env: Envelope) -> Result<Vec<OrderId>, Reject> {
         self.seen_now = self.seen_now.max(now);
-        // Group commands (`core/groups.rs`) and adding or removing paper accounts
-        // (`core/accounts.rs`).
-        let early = match self.group_command(now, &env) {
+        // Agent controls (`StopAgent`, `SetAgentLimits`, `ResumeAgent`) and strict
+        // `Source::Agent` command allowlist run BEFORE group/account/strategy handlers
+        // (decision 0040).
+        let early = match self.agent_control(now, &env) {
             Some(r) => Some(r),
-            None => self.account_command(now, &env),
+            None => match self.group_command(now, &env) {
+                Some(r) => Some(r),
+                None => self.account_command(now, &env),
+            },
         };
         if let Some(result) = early {
             if env.id.0 < INTERNAL_COMMAND_IDS {
@@ -785,6 +793,10 @@ impl TradingCore {
             if let Ok(ids) = &result {
                 self.strategy_owns(s, &env.command, ids);
             }
+        } else if matches!(env.source, Source::Agent(_))
+            && let Ok(ids) = &result
+        {
+            self.agent_record(now, &env.command, ids);
         }
         self.events.push(Event::Command {
             id: env.id,
@@ -823,6 +835,8 @@ impl TradingCore {
         // order action pauses the strategies trading the same account and contract.
         if let Source::Strategy(s) = env.source {
             self.strategy_gate(now, s, &env.command)?;
+        } else if let Source::Agent(a) = env.source {
+            self.agent_gate(now, a, &account, &env.command)?;
         } else if crate::broker::Origin::of(env.source) == crate::broker::Origin::Manual
             && env.command.is_order_action()
         {
@@ -1275,6 +1289,9 @@ impl TradingCore {
             | Command::ArmStrategy { .. }
             | Command::PauseStrategy { .. }
             | Command::StopStrategies { .. } => unreachable!("handled by strategy_control"),
+            Command::StopAgent { .. }
+            | Command::SetAgentLimits { .. }
+            | Command::ResumeAgent { .. } => unreachable!("handled by agent_control"),
             Command::CreateGroup { .. }
             | Command::RenameGroup { .. }
             | Command::DeleteGroup { .. }
@@ -2603,6 +2620,7 @@ impl TradingCore {
                     acct.positions.remove(&o.contract);
                 }
                 self.strategy_fill(&o, price, qty, fee, at);
+                self.agent_on_fill(&o, price, qty, realised, fee, at);
                 let acct = self.accounts.get_mut(&o.account)?;
                 // Guardrails: round trips, losing streaks (a fill's P&L net of its fee).
                 if let Some((date, end)) = day {

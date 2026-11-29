@@ -877,6 +877,13 @@ fn commit(
         crate::agent::AgentRuntime::apply_enabled(cx, after.app.agent_access);
         cx.refresh_windows();
     }
+    if after.app.agent_paper_trading != before.app.agent_paper_trading {
+        crate::agent::AgentRuntime::apply_paper_acting(cx, after.app.agent_paper_trading);
+        cx.refresh_windows();
+    }
+    if after.app.agent_allowed_products != before.app.agent_allowed_products {
+        crate::agent::AgentRuntime::apply_allowed_products(cx, &after.app.agent_allowed_products);
+    }
     if after.app.pnl_display != before.app.pnl_display {
         crate::pnl::display_changed();
         crate::journal_shots::set_pnl(after.app.pnl_display);

@@ -10,6 +10,7 @@ use std::time::Instant;
 use lines_core::{ContractKey, Price, Qty};
 use serde::{Deserialize, Serialize};
 
+use crate::agent::{AgentId, AgentLimits};
 use crate::strategy::{StrategyConfig, StrategyId};
 use crate::types::{
     AccountId, CommandId, OrderId, OrderKind, Side, contract_serde, opt_price_serde, qty_serde,
@@ -199,6 +200,22 @@ pub enum Command {
         id: Option<StrategyId>,
         flatten: bool,
     },
+    /// Stop agent trading immediately (kill switch, decision 0040): `always_allowed`.
+    /// Cancels open agent-placed orders, and flattens agent-held positions when `flatten` is true.
+    StopAgent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<AgentId>,
+        flatten: bool,
+    },
+    /// Update fail-closed `AgentLimits` on `TradingCore` (human-only, never callable by an agent).
+    SetAgentLimits {
+        limits: AgentLimits,
+    },
+    /// Resume agent trading after `StopAgent` (human-only, never callable by an agent).
+    ResumeAgent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<AgentId>,
+    },
     /// How manual trades on one account and contract get their exits: per entry (each entry
     /// its own bracket, the default) or one bracket for the whole position (see
     /// [`BracketMode::Position`]). Switching to `Position` with exits already working is refused
@@ -374,7 +391,10 @@ impl Command {
             Command::RemoveStrategy { .. }
             | Command::ArmStrategy { .. }
             | Command::PauseStrategy { .. }
-            | Command::StopStrategies { .. } => None,
+            | Command::StopStrategies { .. }
+            | Command::StopAgent { .. }
+            | Command::SetAgentLimits { .. }
+            | Command::ResumeAgent { .. } => None,
             Command::CreateGroup { .. }
             | Command::RenameGroup { .. }
             | Command::DeleteGroup { .. }
@@ -411,6 +431,7 @@ impl Command {
                 | Command::CancelOrder { .. }
                 | Command::CancelTrigger { .. }
                 | Command::StopStrategies { .. }
+                | Command::StopAgent { .. }
         )
     }
 
@@ -478,6 +499,8 @@ pub enum Source {
     Test,
     /// A strategy instance (decision 0025): automated, held to the strategy gate.
     Strategy(StrategyId),
+    /// A local MCP / in-app agent (decision 0040): automated, held to `AgentLimits` in `TradingCore`.
+    Agent(AgentId),
 }
 
 /// A command on its way in. `issued` is the input event's time (the click), so the
@@ -525,6 +548,9 @@ pub enum RejectCode {
     /// The strategy gate (decision 0025): the instance's state, scope or limits, or a
     /// strategy control the source may not issue.
     Strategy,
+    /// The agent gate (decision 0040): `AgentLimits`, live-account block, stopped state, or a
+    /// forbidden command from `Source::Agent`.
+    Agent,
 }
 
 impl Reject {
