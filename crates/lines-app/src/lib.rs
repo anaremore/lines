@@ -443,10 +443,25 @@ pub enum OsAppearanceKind {
     Light,
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum SubCmd {
+    /// Run the local MCP stdio bridge to a running Lines instance (decision 0040).
+    Mcp {
+        /// Override the local IPC endpoint (Windows named pipe or Unix socket path).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Override the per-run session token file path.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
+}
+
 /// Lines: futures charting terminal.
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Cli {
+    #[command(subcommand)]
+    cmd: Option<SubCmd>,
     /// Where market data comes from, this run only. Without it the run has every enabled
     /// source at once (Coinbase and Kraken unless turned off in Settings, plus any extension):
     /// each pane shows the one serving its symbol. Headless, backtest and strategy runs, and
@@ -1057,6 +1072,14 @@ struct Cli {
     /// (logical px), showing the color under it.
     #[arg(long, value_name = "X,Y", requires = "color_picker", value_parser = parse_xy)]
     dropper: Option<(f32, f32)>,
+    /// Enable the local-only agent IPC listener for `lines mcp` (off by default, decision 0040;
+    /// interactive runs only).
+    #[arg(long)]
+    agent_ipc: bool,
+    /// Override the local IPC endpoint used with `--agent-ipc` (Windows named pipe or Unix
+    /// socket path).
+    #[arg(long, requires = "agent_ipc")]
+    agent_endpoint: Option<String>,
 }
 
 /// `X,Y` in logical px (`--dropper`).
@@ -1979,6 +2002,26 @@ where
     }
     // --help/--version print and exit 0; usage errors print and exit 2, as before.
     let cli = parse_cli(args, &ext).unwrap_or_else(|e| e.exit());
+    // `lines mcp` (decision 0040): thin stdio ↔ local-IPC proxy, exits before GPUI initializes.
+    if let Some(SubCmd::Mcp {
+        endpoint,
+        token_file,
+    }) = cli.cmd
+    {
+        let config = persist::config_dir();
+        let _ = data_dir::init_from_env(config.as_deref(), false);
+        let dir = data_dir::root()
+            .ok_or_else(|| anyhow!("cannot determine Lines data directory for agent IPC"))?;
+        let ep = match endpoint {
+            Some(raw) => lines_agent::Endpoint::from_override(&raw)?,
+            None => lines_agent::default_endpoint(&dir)?,
+        };
+        let token_path = token_file.unwrap_or_else(|| lines_agent::default_token_path(&dir));
+        return lines_agent::run_stdio_bridge(lines_agent::BridgeConfig {
+            endpoint: ep,
+            token_path,
+        });
+    }
     #[cfg(feature = "screenshot")]
     if let Some(path) = &cli.econ_fred_fixture {
         econ_refresh::apply_fixture(path, cli.at.unwrap_or_else(lines_feed::now_utc))?;
@@ -2025,6 +2068,30 @@ where
     for n in &data_notices {
         tracing::warn!("{n}");
     }
+    // Optional local-only agent IPC listener (decision 0040): interactive runs only, off by
+    // default; never bound in screenshot, bench, headless or backtest runs. Dropped after
+    // `app.run(...)` exits so the token file (and Unix socket) are cleaned up cleanly.
+    let _agent_server = if interactive && cli.agent_ipc {
+        let dir = data_dir::root()
+            .ok_or_else(|| anyhow!("cannot determine Lines data directory for --agent-ipc"))?;
+        let ep = match &cli.agent_endpoint {
+            Some(raw) => lines_agent::Endpoint::from_override(raw)?,
+            None => lines_agent::default_endpoint(&dir)?,
+        };
+        let token_path = lines_agent::default_token_path(&dir);
+        let control = Arc::new(lines_agent::ControlLayer::new(
+            lines_agent::AppMeta::current(env!("CARGO_PKG_VERSION")),
+        ));
+        Some(lines_agent::AgentServer::start(
+            lines_agent::ServerConfig {
+                endpoint: ep,
+                token_path,
+            },
+            control,
+        )?)
+    } else {
+        None
+    };
     // The economic calendar refreshed last run (roadmap 8b), before any trading core starts
     // reading the calendar. The interactive app only: other runs keep the bundled one.
     if interactive && cli.econ_calendar.is_none() {
