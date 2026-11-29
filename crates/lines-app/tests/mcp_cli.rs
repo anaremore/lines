@@ -191,3 +191,74 @@ fn lines_mcp_respects_in_app_approval_gate_allow_and_deny() {
     assert!(ok_status.success());
     drop(server);
 }
+
+#[test]
+fn lines_mcp_drains_all_piped_responses_after_immediate_stdin_eof() {
+    let dir = lines_core::scratch::Scratch::new("mcp-cli-pipe");
+    let token_path = dir.join("agent.token");
+    #[cfg(windows)]
+    let endpoint = Endpoint::NamedPipe(format!(
+        r"\\.\pipe\lines-mcp-cli-pipe-{}",
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    let endpoint = Endpoint::UnixSocket(dir.join("agent.sock"));
+
+    let ctl = Arc::new(ControlLayer::new(AppMeta::current("0.3.31-pipe-test")));
+    let server = AgentServer::start(
+        ServerConfig {
+            endpoint: endpoint.clone(),
+            token_path: token_path.clone(),
+        },
+        ctl,
+    )
+    .expect("start agent server");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lines"))
+        .args([
+            "mcp",
+            "--endpoint",
+            &endpoint.display(),
+            "--token-file",
+            &token_path.display().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn `lines mcp`");
+
+    {
+        // Write all 6 lines and close stdin immediately (same as piping in PowerShell/bash).
+        let mut stdin = child.stdin.take().unwrap();
+        for req in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_workspace_summary","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_accounts","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_quote","arguments":{"symbol":"ES"}}}),
+        ] {
+            writeln!(stdin, "{req}").unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "`lines mcp` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let ids: Vec<i64> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            v["id"].as_i64().unwrap()
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+    drop(server);
+}
