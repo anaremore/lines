@@ -760,6 +760,54 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
     if let Some(p) = v.iter_mut().find(|s| s.name == "popout") {
         p.windows = 2;
     }
+    // A connector's attribution (`crate::attribution`), with the example source's synthetic
+    // logos: the strip under the footer and under a popped-out pane, both themes (quick); its
+    // card on Connections with the server list open (unavailable options dimmed, with their
+    // reason); and About › Notices.
+    for (name, quick, theme) in [
+        ("attribution-popout", true, "dark"),
+        ("attribution-popout-light", true, "light"),
+    ] {
+        let mut sc = s(
+            name,
+            quick,
+            end,
+            vec![
+                "--workspace".into(),
+                ws("popout.json"),
+                "--size".into(),
+                "1400x800".into(),
+                "--theme".into(),
+                theme.into(),
+                "--example-connection".into(),
+                "none".into(),
+                "--attribute-as".into(),
+                "example".into(),
+            ],
+        );
+        sc.windows = 2;
+        v.push(sc);
+    }
+    for (name, quick, theme, page) in [
+        (
+            "attribution-connections-light",
+            true,
+            "light",
+            "connections --settings-set conn-open:example.server",
+        ),
+        ("attribution-notices", false, "dark", "about"),
+    ] {
+        let mut sc = s(
+            name,
+            quick,
+            end,
+            args(&format!(
+                "--layout chart --size 1000x700 --theme {theme} --example-connection none --attribute-as example --settings {page}"
+            )),
+        );
+        sc.windows = 2;
+        v.push(sc);
+    }
     // The option chain's ticket (decision 0028), on the synthetic SPY chain: positions and
     // orders on their rows, and each way it says no.
     let held = "option 2026-11-09 682 call; buy 2 @ 1.89; ack; option 2026-11-09 686 put; sell 1 @ 3.00; ack; option 2026-11-09 683 call; buy 3 @ 1.18; ack; sell 2 @ 1.40; ack";

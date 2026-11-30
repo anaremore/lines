@@ -514,6 +514,8 @@ impl Render for PaneWindow {
         div()
             .size_full()
             .relative()
+            .flex()
+            .flex_col()
             .bg(t.bg)
             .track_focus(&self.focus)
             // The UI font (`crate::fonts`): every text in the window inherits it.
@@ -521,7 +523,9 @@ impl Render for PaneWindow {
             .capture_key_down(cx.listener(Self::on_key_capture))
             .child(
                 div()
-                    .size_full()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
                     .relative()
                     .on_mouse_down(
                         MouseButton::Right,
@@ -536,6 +540,11 @@ impl Render for PaneWindow {
                     )
                     .children(controls),
             )
+            // A connector's logos strip, as in main windows (`crate::attribution`).
+            .children(crate::attribution::strip(
+                &t,
+                f32::from(window.viewport_size().width),
+            ))
             .children(menu)
     }
 }
@@ -561,9 +570,12 @@ pub fn open(id: PaneId, handle: PaneHandle, place: Option<&Placement>, cx: &mut 
             icon: crate::window_icon(),
             window_min_size: (handle.kind() == crate::layout::PaneKind::Dom).then(|| {
                 // The trading panel's least size, at the zoom it opens with.
+                // With the room a connector's logos strip takes (`crate::attribution`).
                 gpui::size(
                     crate::zoom::ui(crate::trade_bar::MIN_DOM_WIDTH),
-                    crate::zoom::ui(crate::trade_bar::MIN_DOM_PANE_H),
+                    crate::zoom::ui(
+                        crate::trade_bar::MIN_DOM_PANE_H + crate::attribution::min_h_100(),
+                    ),
                 )
             }),
             ..Default::default()
@@ -579,7 +591,7 @@ pub fn open(id: PaneId, handle: PaneHandle, place: Option<&Placement>, cx: &mut 
     let floor = if env.track_visibility && dom {
         (
             crate::zoom::f(crate::trade_bar::MIN_DOM_WIDTH),
-            crate::zoom::f(crate::trade_bar::MIN_DOM_PANE_H),
+            crate::zoom::f(crate::trade_bar::MIN_DOM_PANE_H + crate::attribution::min_h_100()),
         )
     } else {
         (0.0, 0.0)

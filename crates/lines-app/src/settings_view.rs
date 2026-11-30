@@ -443,6 +443,7 @@ pub fn check_shot(section: &str, set: &[String]) -> anyhow::Result<()> {
     }
     for s in set.iter().filter(|s| {
         !s.starts_with("account=")
+            && !s.starts_with(CONN_OPEN)
             && *s != "trading.brackets=edit"
             && !s.starts_with("keys:")
             && !s.starts_with("groups:")
@@ -455,6 +456,10 @@ pub fn check_shot(section: &str, set: &[String]) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `--settings-set conn-open:SOURCE.KEY`: a source's option list open (Settings › Connections).
+#[cfg(feature = "screenshot")]
+const CONN_OPEN: &str = "conn-open:";
 
 /// `--settings-set` infix after a list setting's key (`appearance.time_zone=list:Q`): its
 /// list, open, with the rest typed in it.
@@ -517,6 +522,21 @@ pub fn open_for_screenshot(
         for s in &set {
             if let Some(g) = s.strip_prefix("groups:") {
                 v.groups.shot(g);
+                continue;
+            }
+            // `conn-open:SOURCE.KEY`: a source's option list open on Settings › Connections.
+            if let Some(at) = s.strip_prefix(CONN_OPEN) {
+                if let Some((src, key)) = at.split_once('.')
+                    && let Some(f) = crate::connections::rows()
+                        .into_iter()
+                        .filter(|r| r.name == src)
+                        .flat_map(|r| r.fields)
+                        .find(|f| f.key == key)
+                {
+                    v.conn.toggle_open(src, f.key);
+                } else {
+                    tracing::warn!("--settings-set {s}: no such source setting");
+                }
                 continue;
             }
             if s.starts_with("keys:") {
@@ -1809,6 +1829,14 @@ impl SettingsWindow {
         if ((self.section == Section::Groups && self.query.trim().is_empty()) || self.groups.busy())
             && self.groups.key(ev, cx)
         {
+            cx.notify();
+            return;
+        }
+        // A source's option list open takes every key (↑/↓, Enter picks, Esc closes).
+        if self.conn.open.is_some() {
+            if let Some(a) = self.conn.list_key(ev) {
+                self.conn_action(a, cx);
+            }
             cx.notify();
             return;
         }
@@ -3683,9 +3711,14 @@ impl SettingsWindow {
                     })));
                 }
             }
+            // Only a value the field offers (never an unavailable option, whatever pressed it).
             Action::Set(name, key, value) => {
-                self.conn_commit(crate::connections_view::Commit::Plain(name, key, value), cx)
+                self.conn.open = None;
+                if crate::connections::settable(&name, key, &value) {
+                    self.conn_commit(crate::connections_view::Commit::Plain(name, key, value), cx)
+                }
             }
+            Action::Open(name, key) => self.conn.toggle_open(&name, key),
             // The calendar's Refresh now: its refresher, not a feed.
             Action::Test(name) if name == crate::econ_refresh::NAME => {
                 crate::econ_refresh::refresh_now()
@@ -4212,6 +4245,10 @@ impl Render for SettingsWindow {
                     k if k == schema::PLUGINS_LIST => {
                         out.push(crate::plugins_view::list(&v.plugins, &v.theme, cx))
                     }
+                    // Settings › About › Notices: connectors' attribution, then Lines' own.
+                    k if k == schema::NOTICES_LIST => {
+                        out.push(crate::attribution::notices(&v.theme))
+                    }
                     // Settings › Groups: the groups and new paper accounts.
                     k if k == schema::GROUPS_LIST => {
                         out.push(crate::groups_view::list(&v.groups, &v.theme, cx))
@@ -4543,6 +4580,8 @@ impl Render for SettingsWindow {
                             .child("Ctrl+Z undo · Ctrl+R reset"),
                     ),
             )
+            // A connector's logos strip, as in every window (`crate::attribution`).
+            .children(crate::attribution::strip(&t, self.win_w))
     }
 }
 

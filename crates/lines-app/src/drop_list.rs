@@ -24,6 +24,8 @@ pub struct Entry {
     pub label: String,
     /// Its group's name (a header above the first row of each group).
     pub group: Option<&'static str>,
+    /// Listed but not offered: shown dimmed with this reason after its label, never picked.
+    pub unavailable: Option<&'static str>,
 }
 
 impl Entry {
@@ -31,6 +33,7 @@ impl Entry {
         Entry {
             label: label.into(),
             group: None,
+            unavailable: None,
         }
     }
 
@@ -38,6 +41,16 @@ impl Entry {
         Entry {
             label: label.into(),
             group: Some(group),
+            unavailable: None,
+        }
+    }
+
+    /// A row listed with the reason it can't be picked.
+    pub fn unavailable(label: impl Into<String>, reason: &'static str) -> Entry {
+        Entry {
+            label: label.into(),
+            group: None,
+            unavailable: Some(reason),
         }
     }
 }
@@ -101,7 +114,8 @@ impl DropList {
             self.lit = k;
             self.typing = Some(String::new());
             Outcome::None
-        } else if k >= self.entries.len() {
+        } else if k >= self.entries.len() || self.entries[k].unavailable.is_some() {
+            // An unavailable row is never picked (a click or Enter on it does nothing).
             Outcome::None
         } else if self.multi {
             Outcome::Toggle(k)
@@ -244,6 +258,26 @@ mod tests {
         assert_eq!(l.lit, 3);
         assert_eq!(l.key("enter", None, t), Outcome::Pick(3));
         assert_eq!(l.key("escape", None, t), Outcome::Close);
+    }
+
+    /// A row listed with a reason (not offered yet) is never picked: not by a click, not by
+    /// Enter; the rows around it are.
+    #[test]
+    fn an_unavailable_row_is_never_picked() {
+        let t = Instant::now();
+        let e = vec![
+            Entry::new("Test"),
+            Entry::unavailable("Production", "after setup"),
+            Entry::new("Paper"),
+        ];
+        let mut l = DropList::new(e, false, false, Some(0));
+        assert_eq!(l.choose(1), Outcome::None, "a click on it");
+        l.key("down", None, t);
+        assert_eq!(l.lit, 1, "the keyboard can reach it, to read it");
+        assert_eq!(l.key("enter", None, t), Outcome::None, "Enter on it");
+        l.key("down", None, t);
+        assert_eq!(l.key("enter", None, t), Outcome::Pick(2));
+        assert_eq!(l.choose(0), Outcome::Pick(0));
     }
 
     #[test]

@@ -498,16 +498,30 @@ pub fn sync_plain(saved: &Plain) {
     *plain().write().unwrap_or_else(|e| e.into_inner()) = saved.clone();
 }
 
-/// A plain setting's value: saved, else a choice's first value.
+/// The plain settings as last synced (what feeds read).
+pub fn saved_plain() -> Plain {
+    plain().read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A plain setting's value: saved, else a choice's first value (an option list's first
+/// available one; a saved option that isn't available reads as that too).
 pub fn plain_value(saved: &Plain, source: &str, field: &Field) -> Option<String> {
     saved
         .get(source)
         .and_then(|m| m.get(field.key))
+        .filter(|v| !matches!(field.kind, FieldKind::Options(_)) || field.kind.allows(v))
         .cloned()
-        .or_else(|| match field.kind {
-            FieldKind::Choice(c) => c.first().map(|v| (*v).to_owned()),
-            _ => None,
-        })
+        .or_else(|| field.kind.default_value().map(str::to_owned))
+}
+
+/// Whether the page may store `value` for `source`'s field `key`: a field it lists, and a
+/// value its kind allows (never an unavailable option).
+pub fn settable(source: &str, key: &str, value: &str) -> bool {
+    rows()
+        .iter()
+        .filter(|r| r.name == source)
+        .flat_map(|r| r.fields.iter())
+        .any(|f| f.key == key && f.kind.allows(value))
 }
 
 /// The app's store for sources' settings (installed at startup).
@@ -578,9 +592,64 @@ pub fn needs(source: &str, fields: &[Field]) -> Option<&'static str> {
         .map(|f| f.label)
 }
 
-/// An example source for screenshots of the page (`--example-connection`): an API key and a
-/// choice, never connected. Public code names no real connector (decision 0020).
+/// An example source for screenshots of the page (`--example-connection`): an API key, a
+/// choice, a server list with options not offered yet, and the attribution a vendor may
+/// require (synthetic logos drawn here, never real artwork); never connected. Public code
+/// names no real connector (decision 0020).
 pub struct Example;
+
+/// The example's provider: Coinbase's sessions under an id of its own, so no other feed's
+/// data counts as the example's.
+struct ExampleProvider;
+
+impl lines_feed::provider::Provider for ExampleProvider {
+    fn id(&self) -> &'static str {
+        "example"
+    }
+    fn protocol(&self) -> String {
+        "example-1".into()
+    }
+    fn capabilities(&self) -> lines_core::Capabilities {
+        lines_feed::coinbase::CoinbaseProvider.capabilities()
+    }
+    fn supports(&self, product: &lines_core::Product) -> bool {
+        lines_feed::coinbase::CoinbaseProvider.supports(product)
+    }
+    fn new_session(
+        &self,
+        product: &lines_core::Product,
+        contract: Option<lines_core::ContractKey>,
+    ) -> Result<Box<dyn lines_feed::provider::ProviderSession>, lines_feed::provider::SessionError>
+    {
+        lines_feed::coinbase::CoinbaseProvider.new_session(product, contract)
+    }
+}
+
+/// A synthetic logo for the example (never a real vendor's artwork): a word-mark-like row of
+/// rounded blocks in `ink`, `w`×`h` px, as PNG bytes (made once, kept for the run).
+fn example_logo(w: u32, h: u32, ink: [u8; 4], blocks: &[(u32, u32)]) -> &'static [u8] {
+    let mut img = image::RgbaImage::new(w, h);
+    let pad = h / 5;
+    for &(x0, x1) in blocks {
+        for y in pad..h - pad {
+            for x in x0.min(w)..x1.min(w) {
+                img.put_pixel(x, y, image::Rgba(ink));
+            }
+        }
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    match img.write_to(&mut out, image::ImageFormat::Png) {
+        Ok(()) => Box::leak(out.into_inner().into_boxed_slice()),
+        Err(_) => &[],
+    }
+}
+
+/// The example's options list: one server offered, the others listed for later.
+pub const EXAMPLE_SERVERS: &[extension::Choice] = &[
+    extension::Choice::new("Example Test"),
+    extension::Choice::unavailable("Example Live", "after setup"),
+    extension::Choice::unavailable("Example Colo", "after setup"),
+];
 
 impl extension::SourceExtension for Example {
     fn api_version(&self) -> u32 {
@@ -593,7 +662,7 @@ impl extension::SourceExtension for Example {
         "An example source (screenshots of Settings › Connections)."
     }
     fn provider(&self) -> Arc<dyn lines_feed::provider::Provider> {
-        Arc::new(lines_feed::coinbase::CoinbaseProvider)
+        Arc::new(ExampleProvider)
     }
     fn default_product(&self) -> lines_core::ProductId {
         lines_feed::catalog::BTC_USD
@@ -623,16 +692,102 @@ impl extension::SourceExtension for Example {
                 env: None,
                 keychain: None,
             },
+            Field {
+                key: "server",
+                label: "Server",
+                kind: FieldKind::Options(EXAMPLE_SERVERS),
+                required: false,
+                env: None,
+                keychain: None,
+            },
         ]
     }
     fn plan(&self) -> Option<String> {
         Some("Example only: real-time futures with depth".to_owned())
+    }
+    fn attribution(&self) -> Option<extension::Attribution> {
+        let year = lines_core::calendar::CivilDate::from_utc(lines_feed::now_utc()).year;
+        let word = [(0, 34), (40, 58), (64, 100), (106, 120)];
+        let mark = [(0, 20), (26, 70), (76, 96)];
+        Some(extension::Attribution {
+            logos: vec![
+                extension::Logo {
+                    dark: example_logo(120, 16, [190, 194, 206, 255], &word),
+                    light: example_logo(120, 16, [32, 34, 44, 255], &word),
+                    alt: "Example Feed",
+                },
+                extension::Logo {
+                    dark: example_logo(96, 16, [236, 234, 244, 255], &mark),
+                    light: example_logo(96, 16, [40, 70, 160, 255], &mark),
+                    alt: "Powered by Example",
+                },
+            ],
+            notices: vec![
+                format!(
+                    "The Example Feed™ software is Copyright © {year} by Example Data, Inc. \
+                     (a fictional company).  All rights reserved."
+                ),
+                "Example Feed™ is a trademark of Example Data, Inc.  All rights reserved."
+                    .to_owned(),
+            ],
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use extension::SourceExtension as _;
+
+    /// An option list's unavailable entries are listed but never stored: the page refuses
+    /// them (whatever pressed them), and one saved anyway (an older build, a hand edit) reads
+    /// as the first available option, which is also the default.
+    #[test]
+    fn unavailable_options_are_never_chosen() {
+        extension::register(Arc::new(Example)).unwrap();
+        assert!(settable("example", "server", "Example Test"));
+        assert!(!settable("example", "server", "Example Live"));
+        assert!(!settable("example", "server", "Nowhere"));
+        assert!(settable("example", "dataset", "Equities"));
+        assert!(!settable("example", "nope", "x"), "no such field");
+        assert!(
+            !settable("nobody", "server", "Example Test"),
+            "no such source"
+        );
+        let server = Example
+            .fields()
+            .into_iter()
+            .find(|f| f.key == "server")
+            .unwrap();
+        let mut saved = Plain::new();
+        assert_eq!(
+            plain_value(&saved, "example", &server).as_deref(),
+            Some("Example Test")
+        );
+        saved
+            .entry("example".into())
+            .or_default()
+            .insert("server".into(), "Example Colo".into());
+        assert_eq!(
+            plain_value(&saved, "example", &server).as_deref(),
+            Some("Example Test"),
+            "a saved unavailable option reads as the default"
+        );
+    }
+
+    /// The example's attribution: synthetic logos that decode, its notices with this year.
+    #[test]
+    fn the_example_requires_logos_and_notices() {
+        let a = Example.attribution().unwrap();
+        assert_eq!(a.logos.len(), 2);
+        for l in &a.logos {
+            for png in [l.dark, l.light] {
+                assert!(image::load_from_memory(png).is_ok(), "{}", l.alt);
+            }
+        }
+        let year = lines_core::calendar::CivilDate::from_utc(lines_feed::now_utc()).year;
+        assert!(a.notices[0].contains(&format!("© {year} ")));
+    }
 
     /// A login refused this run reads as refused, with the provider's reason, after its panes
     /// moved away (no feed left), and before another feed's failure (one symbol's).

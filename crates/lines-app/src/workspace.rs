@@ -1468,7 +1468,14 @@ impl WindowView {
             0.0
         };
         let foot = footer_h() * self.footer_rows.max(1) as f32;
-        Rect::new(0.0, 0.0, w, (h - self.bar_h() - foot - replay).max(0.0))
+        // A connector's logos strip under the footer, only while owed (`crate::attribution`).
+        let attribution = crate::attribution::strip_h();
+        Rect::new(
+            0.0,
+            0.0,
+            w,
+            (h - self.bar_h() - foot - replay - attribution).max(0.0),
+        )
     }
 
     fn focus_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
@@ -5248,6 +5255,10 @@ impl Render for WindowView {
                 b.update(cx, |b, _| b.theme = t);
             }))
             .child(footer)
+            .children(crate::attribution::strip(
+                &t,
+                f32::from(window.viewport_size().width),
+            ))
             .children(menu)
             .children(self.prompt_overlay(cx))
             .children(self.agent_approval_overlay(cx))
@@ -5509,11 +5520,13 @@ pub fn open_window(
     Ok(handle)
 }
 
-/// A main window's least size: a tab bar, a footer and two DOM panes, at the UI zoom it opens
+/// A main window's least size: a tab bar, a footer, the logos strip a connector may require
+/// and two DOM panes, at the UI zoom it opens
 /// with, within the work area (`crate::window_size`).
 fn main_min_size(cx: &App) -> gpui::Size<Pixels> {
     let (w, h) = crate::window_size::scaled(
-        (MIN_WINDOW_W, MIN_WINDOW_H),
+        // And the room a connector's logos strip takes (`crate::attribution`).
+        (MIN_WINDOW_W, MIN_WINDOW_H + crate::attribution::min_h_100()),
         crate::zoom::get(),
         crate::window_size::primary_work_area(cx),
     );
@@ -6184,6 +6197,29 @@ pub(crate) fn refresh_trigger_status(cx: &mut App) {
             for w in ws.windows.clone() {
                 let _ = w.update(cx, |_, _, cx| cx.notify());
             }
+        }
+    }
+    // A connector's logos strip (`crate::attribution`): every window, popped-out panes' too.
+    if crate::attribution::refresh(cx) {
+        let ws = cx.global::<Workspace>();
+        let (mains, panes) = (ws.windows.clone(), ws.pane_windows.clone());
+        for w in mains {
+            let _ = w.update(cx, |_, _, cx| cx.notify());
+        }
+        for w in panes {
+            let _ = w.update(cx, |_, _, cx| cx.notify());
+        }
+        if let Some(w) = cx
+            .try_global::<crate::settings_view::SettingsWindowGlobal>()
+            .and_then(|g| g.0)
+        {
+            let _ = w.update(cx, |_, _, cx| cx.notify());
+        }
+        if let Some(w) = cx
+            .try_global::<crate::download_view::DownloadWindowGlobal>()
+            .and_then(|g| g.0)
+        {
+            let _ = w.update(cx, |_, _, cx| cx.notify());
         }
     }
     let Some(trading) = crate::trading::Trading::try_global(cx) else {

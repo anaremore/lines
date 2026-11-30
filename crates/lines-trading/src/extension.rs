@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-pub use lines_feed::extension::{Field, FieldKind};
+pub use lines_feed::extension::{Attribution, Choice, Field, FieldKind, Logo};
 
 use crate::broker::{Broker, BrokerCaps};
 use crate::types::AccountId;
@@ -110,6 +110,11 @@ pub trait BrokerExtension: Send + Sync {
     /// fee on such a fill, labelled as an estimate; a fee it does report is kept as given.
     fn reports_fees(&self) -> bool {
         false
+    }
+    /// Logos and notices Lines must show for this broker ([`Attribution`]): read once at
+    /// startup; shown while its venue reports it connected.
+    fn attribution(&self) -> Option<Attribution> {
+        None
     }
 }
 

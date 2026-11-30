@@ -108,3 +108,4 @@ Every Settings row shows a brief description, always (at most 60 characters; own
 - **Roll back**: Go back to the version the last update replaced, with the settings, workspaces and trading files it had. Waits while anything is trading.
 - **Latency HUD**: Feed, paint, order and ack latency in chart headers.
 - **Settings and logs folder**: Export diagnostics (palette) bundles the logs with secrets removed.
+- **Notices**: Copyright, trademark and license notices: first those a connector (a data source or broker added to this build) requires, with its logos, then Lines' own. A connector that requires its logos on screen also gets a strip at the bottom of every window while Lines shows its data or is connected to it; its Notices link opens this page.

@@ -117,6 +117,8 @@ pub fn list<V: 'static>(
             el = el.child(sep(t));
         }
         let lit = k == l.lit;
+        // Listed but not offered: dimmed, its reason beside it, no hover, never picked.
+        let unavailable = (!custom).then(|| l.entries[k].unavailable).flatten();
         let label = match (custom, &l.typing) {
             (true, Some(text)) => format!("Custom: {text}▏"),
             (true, None) => "Custom…".to_owned(),
@@ -159,13 +161,20 @@ pub fn list<V: 'static>(
                     gpui::transparent_black()
                 })
                 .when(lit, |d| d.bg(lit_bg))
-                .cursor_pointer()
-                .hover(move |s| s.bg(lit_bg).border_color(accent))
-                .text_color(t.text_main)
+                .when(unavailable.is_none(), |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(lit_bg).border_color(accent))
+                })
+                .text_color(if unavailable.is_some() {
+                    t.text_dim
+                } else {
+                    t.text_main
+                })
                 .relative()
                 .children(row_marker(&label, layer))
                 .child(div().w(crate::zoom::ui(12.0)).flex_none().child(mark))
                 .child(label)
+                .children(unavailable.map(|why| div().child(format!("· {why}"))))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v: &mut V, _: &gpui::MouseDownEvent, window, cx| {

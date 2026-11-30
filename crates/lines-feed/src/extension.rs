@@ -53,13 +53,94 @@ pub struct Field {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldKind {
     Text,
-    /// One of these values (the first is the default).
+    /// One of these values (the first is the default), side by side.
     Choice(&'static [&'static str]),
+    /// One of these values from a list (a server, a region), some perhaps not offered yet: an
+    /// option with a reason shows dimmed with it and can't be chosen. The first available one
+    /// is the default, and a saved value that isn't available reads as that default. The
+    /// field's environment variable still overrides whatever is chosen (tests, headless runs).
+    Options(&'static [Choice]),
     /// `"on"` or `"off"` (absent: off).
     Switch,
     /// Kept in the OS keychain, never displayed, only masked (decisions 0030 §4 and 0035); never in the settings file,
     /// workspaces, logs or diagnostics.
     Secret,
+}
+
+/// One value of a [`FieldKind::Options`] list.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// The stored value, also what the list shows.
+    pub value: &'static str,
+    /// `Some(reason)`: listed but not offered ("after setup"): dimmed with the reason, never
+    /// chosen or stored.
+    pub unavailable: Option<&'static str>,
+}
+
+impl Choice {
+    /// An option that can be chosen.
+    pub const fn new(value: &'static str) -> Choice {
+        Choice {
+            value,
+            unavailable: None,
+        }
+    }
+
+    /// An option listed with the reason it can't be chosen yet.
+    pub const fn unavailable(value: &'static str, reason: &'static str) -> Choice {
+        Choice {
+            value,
+            unavailable: Some(reason),
+        }
+    }
+}
+
+impl FieldKind {
+    /// Whether `value` may be stored for a field of this kind: a choice's or an option's value
+    /// (an unavailable option never), `on`/`off` for a switch, anything for text.
+    pub fn allows(&self, value: &str) -> bool {
+        match self {
+            FieldKind::Text | FieldKind::Secret => true,
+            FieldKind::Choice(c) => c.contains(&value),
+            FieldKind::Options(o) => o
+                .iter()
+                .any(|c| c.value == value && c.unavailable.is_none()),
+            FieldKind::Switch => matches!(value, "on" | "off"),
+        }
+    }
+
+    /// The value in force with nothing (allowed) saved: a choice's first, an option list's
+    /// first available.
+    pub fn default_value(&self) -> Option<&'static str> {
+        match self {
+            FieldKind::Choice(c) => c.first().copied(),
+            FieldKind::Options(o) => o.iter().find(|c| c.unavailable.is_none()).map(|c| c.value),
+            _ => None,
+        }
+    }
+}
+
+/// A logo a connector must show while Lines shows its data or is connected to it (a vendor's
+/// attribution terms): PNG bytes the connector embeds, one for dark themes and one for light,
+/// and the words that stand for it (its alt text).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Logo {
+    /// PNG for a dark background.
+    pub dark: &'static [u8],
+    /// PNG for a light background.
+    pub light: &'static [u8],
+    pub alt: &'static str,
+}
+
+/// What a connector requires Lines to show for it (a source's or a broker's): its logos, in a
+/// strip at the bottom of every window while any pane shows its data or it is connected, and
+/// on its card in Settings › Connections; and its notices (copyright, trademarks), listed in
+/// Settings › About › Notices before Lines' own. Lines draws it; a connector never draws.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attribution {
+    pub logos: Vec<Logo>,
+    /// One paragraph each, in order (with the current year already in, where one is needed).
+    pub notices: Vec<String>,
 }
 
 /// Where sources' settings are kept: the app installs one ([`set_settings_store`]). Plain
@@ -222,6 +303,12 @@ pub trait SourceExtension: Send + Sync + 'static {
     fn plan(&self) -> Option<String> {
         None
     }
+    /// Logos and notices Lines must show for this source ([`Attribution`]): read once at
+    /// startup. Its data is this source's while its provider's id matches (live, or a replay of
+    /// a recording made from it).
+    fn attribution(&self) -> Option<Attribution> {
+        None
+    }
 }
 
 fn table() -> &'static RwLock<Vec<Arc<dyn SourceExtension>>> {
@@ -320,5 +407,34 @@ impl std::ops::Deref for ExtensionSource {
     type Target = dyn SourceExtension;
     fn deref(&self) -> &Self::Target {
         &*self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a field stores: a choice's values, an option list's available ones only, on/off
+    /// for a switch; the default is the first (available) value.
+    #[test]
+    fn a_field_allows_only_what_it_offers() {
+        const SERVERS: &[Choice] = &[
+            Choice::unavailable("Production", "after setup"),
+            Choice::new("Test"),
+            Choice::new("Paper"),
+        ];
+        let o = FieldKind::Options(SERVERS);
+        assert!(o.allows("Test") && o.allows("Paper"));
+        assert!(!o.allows("Production"), "listed, not offered");
+        assert!(!o.allows("Other"));
+        assert_eq!(o.default_value(), Some("Test"), "the first available");
+        const LATER: &[Choice] = &[Choice::unavailable("Later", "after setup")];
+        let none = FieldKind::Options(LATER);
+        assert_eq!(none.default_value(), None);
+        let c = FieldKind::Choice(&["Off", "Test"]);
+        assert!(c.allows("Off") && !c.allows("Live"));
+        assert_eq!(c.default_value(), Some("Off"));
+        assert!(FieldKind::Switch.allows("on") && !FieldKind::Switch.allows("yes"));
+        assert!(FieldKind::Text.allows("anything"));
     }
 }
