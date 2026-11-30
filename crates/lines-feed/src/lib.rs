@@ -303,7 +303,9 @@ pub fn new_store(config: &FeedConfig) -> Result<Arc<ChartStore>> {
         p.product,
         p.contract,
         p.provider.capabilities(),
-        p.provider.id(),
+        // Whose data it is: a stored session replays under the native provider, but its data
+        // is the source's it was stored from (connectors' attribution, the header's word).
+        extension::origin(&config.source).unwrap_or(p.provider.id()),
         config.bar_period_ms,
         config.max_bars,
     ));

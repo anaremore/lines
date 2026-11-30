@@ -391,6 +391,45 @@ pub fn by_provider(id: &str) -> Option<Arc<dyn SourceExtension>> {
         .cloned()
 }
 
+/// Screenshots: every replay's data counts as this registered source's (`--attribute-as`).
+fn replays_as() -> &'static RwLock<Option<String>> {
+    static R: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Screenshots only: replays started from now on show as source `name`'s data (its provider
+/// id on their stores), as a recording made from it would; `None` stops it.
+pub fn set_replays_as(name: Option<&str>) {
+    *replays_as().write() = name.map(str::to_owned);
+}
+
+/// The extension source a stored path (`…/store-v1/<source>/…`, decision 0019: the store keeps
+/// each source's data, downloaded days included, under its name) was stored from. Pure.
+pub fn stored_source(path: &std::path::Path) -> Option<&str> {
+    path.ancestors().find_map(|a| {
+        let parent = a.parent()?.file_name()?;
+        (parent == "store-v1")
+            .then(|| a.file_name()?.to_str())
+            .flatten()
+    })
+}
+
+/// Whose data a source's feed holds, when that isn't its decoding provider: the registered
+/// extension a stored session replayed from was stored from (its provider id), or the one
+/// screenshots attribute replays to. `None`: its provider's own.
+pub fn origin(source: &crate::Source) -> Option<&'static str> {
+    let crate::Source::Replay { path, .. } = source else {
+        return None;
+    };
+    let named = replays_as().read().clone();
+    let name = match named {
+        Some(n) => n,
+        None if crate::disk::is_stored(path) => stored_source(path)?.to_owned(),
+        None => return None,
+    };
+    by_name(&name).map(|e| e.provider().id())
+}
+
 /// A handle on a registered extension, for [`crate::Source::Extension`].
 #[derive(Clone)]
 pub struct ExtensionSource(pub Arc<dyn SourceExtension>);
@@ -416,6 +455,20 @@ mod tests {
 
     /// What a field stores: a choice's values, an option list's available ones only, on/off
     /// for a switch; the default is the first (available) value.
+    /// A stored path names the source its data was stored from (`store-v1/<source>/…`), at
+    /// any depth below it; elsewhere, none.
+    #[test]
+    fn a_stored_path_names_its_source() {
+        let p = std::path::Path::new("data/store-v1/acme/ES-2026Z");
+        assert_eq!(stored_source(p), Some("acme"));
+        assert_eq!(stored_source(&p.join("2026-11-05.lseg")), Some("acme"));
+        assert_eq!(stored_source(std::path::Path::new("data/store-v1")), None);
+        assert_eq!(
+            stored_source(std::path::Path::new("recordings/x.lfr")),
+            None
+        );
+    }
+
     #[test]
     fn a_field_allows_only_what_it_offers() {
         const SERVERS: &[Choice] = &[

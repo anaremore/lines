@@ -5258,6 +5258,7 @@ impl Render for WindowView {
             .children(crate::attribution::strip(
                 &t,
                 f32::from(window.viewport_size().width),
+                window.scale_factor(),
             ))
             .children(menu)
             .children(self.prompt_overlay(cx))

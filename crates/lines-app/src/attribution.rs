@@ -11,11 +11,14 @@
 //! - **Settings › About › Notices**: each connector's logos and notices, then Lines' own. The
 //!   strip's link and the palette ("Settings: Notices…") open it.
 //!
-//! Images are decoded once at startup (scaled to [`ART_H`] px tall, kept as GPUI render images),
-//! never in a pane's paint. A logo that can't be decoded shows as its words, never as nothing.
+//! Images are decoded once at startup (full size, premultiplied). Each is drawn at its own
+//! aspect ratio, sized by height: resampled once from the full-size art to the exact device
+//! pixels it takes ([`device_box`]) and kept per size, so the GPU draws it 1:1 (never stretched,
+//! never scaled twice). Never in a pane's paint. A logo that can't be decoded shows as its
+//! words, never as nothing.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseButton, ParentElement, RenderImage, Styled,
@@ -27,13 +30,13 @@ use lines_trading::extension::BrokerExtension;
 use crate::theme::Theme;
 
 /// The strip's height at 100 % (`crate::zoom`): a logo row with 4 px above and below.
-pub const STRIP_H_100: f32 = 26.0;
-/// A logo's height in the strip, at 100 %.
-pub const STRIP_LOGO_H: f32 = 18.0;
+pub const STRIP_H_100: f32 = 30.0;
+/// A logo's height in the strip, at 100 % (a word-mark's small text stays legible at 1.0).
+pub const STRIP_LOGO_H: f32 = 22.0;
 /// A logo's height on a connection card and in Notices, at 100 %.
-pub const PAGE_LOGO_H: f32 = 18.0;
-/// Decoded artwork is scaled to this many pixels tall (crisp at 2× and more, small to keep).
-pub const ART_H: u32 = 48;
+pub const PAGE_LOGO_H: f32 = 22.0;
+/// Sizes of one logo kept at once (zoom and DPI changes add one each).
+const KEPT_SIZES: usize = 8;
 /// Most connectors that can be marked shown at once (a bit each).
 const MAX_MARKS: usize = 64;
 
@@ -45,11 +48,79 @@ pub const LINES_NOTICES: &[&str] = &[
      (IBM Plex fonts: SIL Open Font License 1.1; Lucide icons: ISC License, and MIT License for those from Feather).",
 ];
 
-/// One theme's artwork: the decoded image and its width over its height.
+/// Renditions made so far: (device width, height) → image.
+type Renditions = Vec<((u32, u32), Arc<RenderImage>)>;
+
+/// One theme's artwork: the full-size image, premultiplied (`None`: not decodable), and the
+/// device-pixel renditions made from it so far.
 #[derive(Clone)]
 struct Art {
-    image: Option<Arc<RenderImage>>,
-    aspect: f32,
+    full: Option<Arc<image::RgbaImage>>,
+    sizes: Arc<Mutex<Renditions>>,
+}
+
+impl Art {
+    fn none() -> Art {
+        Art {
+            full: None,
+            sizes: Arc::default(),
+        }
+    }
+
+    /// Its width over its height (1 when not decodable).
+    fn aspect(&self) -> f32 {
+        self.full
+            .as_ref()
+            .map_or(1.0, |f| f.width() as f32 / f.height() as f32)
+    }
+
+    /// Drawn `h` logical px tall at device `scale`: the rendition for its [`device_box`] (made
+    /// once per size, from the full-size art) and that box in logical px.
+    fn at(&self, h: f32, scale: f32) -> Option<(Arc<RenderImage>, (f32, f32))> {
+        let full = self.full.as_ref()?;
+        let (dw, dh) = device_box((full.width(), full.height()), h, scale);
+        let logical = (dw as f32 / scale, dh as f32 / scale);
+        let mut sizes = self.sizes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, img)) = sizes.iter().find(|(k, _)| *k == (dw, dh)) {
+            return Some((img.clone(), logical));
+        }
+        let img = Arc::new(rendition(full, dw, dh));
+        if sizes.len() >= KEPT_SIZES {
+            sizes.remove(0);
+        }
+        sizes.push(((dw, dh), img.clone()));
+        Some((img, logical))
+    }
+}
+
+/// The device pixels a logo of `src` (width, height) takes drawn `h` logical px tall at
+/// device `scale`: its height rounded to whole pixels, its width from the source's own aspect
+/// ratio (rounded), never 0. Pure: the box never stretches the art.
+pub fn device_box(src: (u32, u32), h: f32, scale: f32) -> (u32, u32) {
+    let dh = (h * scale).round().max(1.0) as u32;
+    let dw = ((dh as f64 * src.0 as f64 / src.1.max(1) as f64).round() as u32).max(1);
+    (dw, dh)
+}
+
+/// `full` (premultiplied) resampled once to `w`×`h` device pixels, straight alpha, BGRA.
+fn rendition(full: &image::RgbaImage, w: u32, h: u32) -> RenderImage {
+    let mut out = if (w, h) == full.dimensions() {
+        full.clone()
+    } else {
+        image::imageops::resize(full, w, h, image::imageops::FilterType::Lanczos3)
+    };
+    for p in out.pixels_mut() {
+        let a = u32::from(p.0[3]);
+        for c in &mut p.0[..3] {
+            // Fully transparent: no color to restore.
+            if let Some(v) = (u32::from(*c) * 255 + a / 2).checked_div(a) {
+                *c = v.min(255) as u8;
+            }
+        }
+        // GPUI draws BGRA.
+        p.0.swap(0, 2);
+    }
+    RenderImage::new(vec![image::Frame::new(out)])
 }
 
 /// A logo, decoded for both themes.
@@ -83,72 +154,35 @@ fn table() -> &'static RwLock<Vec<Arc<Mark>>> {
 /// Which marks the strip shows now (bit `i`: `marks()[i]`), set by [`refresh`].
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 
-/// Screenshots (`--attribute-as`): the replay's data counts as this source's.
-fn attribute_as_name() -> &'static RwLock<Option<String>> {
-    static A: OnceLock<RwLock<Option<String>>> = OnceLock::new();
-    A.get_or_init(Default::default)
-}
-
-/// Screenshots: show the replay's data as source `name`'s (a recording made from it would
-/// be), so its strip and notices can be shown without connecting to it.
+/// Screenshots: show replays' data as source `name`'s (a recording made from it would be:
+/// its provider id on their stores, so its strip, notices and header word), without
+/// connecting to it.
 pub fn attribute_as(name: &str) {
-    *attribute_as_name()
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned());
+    lines_feed::extension::set_replays_as(Some(name));
 }
 
-/// Decode a PNG once: scaled to [`ART_H`] px tall (never up), converted to GPUI's BGRA.
+/// Decode a PNG once, at full size, premultiplied (so resampling never fringes an edge with
+/// transparent pixels' color).
 fn decode(png: &[u8], what: &str) -> Art {
-    let img = match image::load_from_memory_with_format(png, image::ImageFormat::Png) {
+    let mut img = match image::load_from_memory_with_format(png, image::ImageFormat::Png) {
         Ok(i) => i.into_rgba8(),
         Err(e) => {
             tracing::warn!("{what}: logo not decoded ({e}); its words show instead");
-            return Art {
-                image: None,
-                aspect: 1.0,
-            };
+            return Art::none();
         }
     };
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return Art {
-            image: None,
-            aspect: 1.0,
-        };
+    if img.width() == 0 || img.height() == 0 {
+        return Art::none();
     }
-    let aspect = w as f32 / h as f32;
-    let mut img = if h > ART_H {
-        // Scaled premultiplied, so transparent pixels' color never fringes an edge.
-        let mut pre = img;
-        for p in pre.pixels_mut() {
-            let a = u16::from(p.0[3]);
-            for c in &mut p.0[..3] {
-                *c = ((u16::from(*c) * a + 127) / 255) as u8;
-            }
-        }
-        let nw = ((ART_H as f32 * aspect).round() as u32).max(1);
-        let mut out =
-            image::imageops::resize(&pre, nw, ART_H, image::imageops::FilterType::Triangle);
-        for p in out.pixels_mut() {
-            let a = u32::from(p.0[3]);
-            for c in &mut p.0[..3] {
-                // Fully transparent: no color to restore.
-                if let Some(v) = (u32::from(*c) * 255 + a / 2).checked_div(a) {
-                    *c = v.min(255) as u8;
-                }
-            }
-        }
-        out
-    } else {
-        img
-    };
-    // GPUI draws BGRA.
     for p in img.pixels_mut() {
-        p.0.swap(0, 2);
+        let a = u16::from(p.0[3]);
+        for c in &mut p.0[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
     }
     Art {
-        image: Some(Arc::new(RenderImage::new(vec![image::Frame::new(img)]))),
-        aspect,
+        full: Some(Arc::new(img)),
+        sizes: Arc::default(),
     }
 }
 
@@ -198,9 +232,7 @@ pub fn install(sources: &[Arc<dyn SourceExtension>], brokers: &[Arc<dyn BrokerEx
         v.truncate(MAX_MARKS);
     }
     *table().write().unwrap_or_else(|e| e.into_inner()) = v;
-    *attribute_as_name()
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    lines_feed::extension::set_replays_as(None);
     SHOWN.store(0, Ordering::Relaxed);
 }
 
@@ -210,13 +242,13 @@ pub fn marks() -> Vec<Arc<Mark>> {
 }
 
 /// Which marks are owed now, as bits (pure): `providers` are the running feeds' provider ids
-/// (`None`: a feed busy this instant, which keeps what `prev` said), `connected` each mark's
-/// broker state.
+/// (whose data they hold: a stored session replays under the source it was stored from,
+/// `lines_feed::extension::origin`; `None`: a feed busy this instant, which keeps what `prev`
+/// said), `connected` each mark's broker state.
 pub fn owed(
     marks: &[Arc<Mark>],
     providers: &[Option<&str>],
     connected: &dyn Fn(&Mark) -> bool,
-    attribute_as: Option<&str>,
     prev: u64,
 ) -> u64 {
     let mut bits = 0u64;
@@ -224,7 +256,7 @@ pub fn owed(
         let bit = 1u64 << i;
         let data = m.provider.is_some_and(|p| {
             providers.iter().any(|f| match f {
-                Some(f) => *f == p || attribute_as == Some(m.owner.as_str()),
+                Some(f) => *f == p,
                 // Busy: never hide a strip that is owed on a guess.
                 None => prev & bit != 0,
             })
@@ -258,10 +290,6 @@ pub(crate) fn refresh(cx: &gpui::App) -> bool {
                 .and_then(|b| b.accounts().status())
                 .is_some_and(|s| s.connected)
         },
-        attribute_as_name()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_deref(),
         prev,
     );
     SHOWN.swap(bits, Ordering::Relaxed) != bits
@@ -316,14 +344,15 @@ fn unique_logos(marks: &[Arc<Mark>]) -> Vec<LogoArt> {
     out
 }
 
-/// One logo `h` px tall (at 100 %) in the theme's variant, or its words if it has no image.
-fn logo(l: &LogoArt, t: &Theme, h: f32) -> AnyElement {
+/// One logo `h` px tall (at 100 %) in the theme's variant at its own aspect ratio, drawn 1:1
+/// on device `scale`, or its words if it has no image.
+fn logo(l: &LogoArt, t: &Theme, h: f32, scale: f32) -> AnyElement {
     let art = if t.is_dark() { &l.dark } else { &l.light };
-    match &art.image {
-        Some(img) => gpui::img(img.clone())
+    match art.at(crate::zoom::f(h), scale) {
+        Some((img, (w, h))) => gpui::img(img)
             .flex_none()
-            .h(crate::zoom::ui(h))
-            .w(crate::zoom::ui(h * art.aspect))
+            .w(gpui::px(w))
+            .h(gpui::px(h))
             .into_any_element(),
         None => div()
             .flex_none()
@@ -333,14 +362,14 @@ fn logo(l: &LogoArt, t: &Theme, h: f32) -> AnyElement {
     }
 }
 
-fn logo_row(logos: &[LogoArt], t: &Theme, h: f32) -> gpui::Div {
+fn logo_row(logos: &[LogoArt], t: &Theme, h: f32, scale: f32) -> gpui::Div {
     div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(crate::zoom::ui(12.0))
-        .children(logos.iter().map(|l| logo(l, t, h)))
+        .children(logos.iter().map(|l| logo(l, t, h, scale)))
 }
 
 /// Open Settings › About at Notices (the strip's link; the palette has its own row).
@@ -351,9 +380,10 @@ pub fn open_notices(cx: &mut gpui::App) {
     );
 }
 
-/// The strip for the bottom of a window `width` logical px wide, or `None` while none is owed
-/// (nothing drawn, no room kept). The same in every window; narrow, its logos get smaller.
-pub(crate) fn strip(t: &Theme, width: f32) -> Option<AnyElement> {
+/// The strip for the bottom of a window `width` logical px wide at device `scale`, or `None`
+/// while none is owed (nothing drawn, no room kept). The same in every window; narrow, its
+/// logos get smaller.
+pub(crate) fn strip(t: &Theme, width: f32, scale: f32) -> Option<AnyElement> {
     let bits = SHOWN.load(Ordering::Relaxed);
     if bits == 0 {
         return None;
@@ -372,9 +402,9 @@ pub(crate) fn strip(t: &Theme, width: f32) -> Option<AnyElement> {
         .iter()
         .map(|l| {
             if t.is_dark() {
-                l.dark.aspect
+                l.dark.aspect()
             } else {
-                l.light.aspect
+                l.light.aspect()
             }
         })
         .collect();
@@ -409,17 +439,21 @@ pub(crate) fn strip(t: &Theme, width: f32) -> Option<AnyElement> {
             .bg(t.panel)
             .border_t_1()
             .border_color(t.axis_line)
-            .child(logo_row(&logos, t, h).flex_nowrap())
+            .child(logo_row(&logos, t, h, scale).flex_nowrap())
             .child(link)
             .into_any_element(),
     )
 }
 
 /// The logos on `owner`'s card in Settings › Connections (`None`: it requires none).
-pub(crate) fn card_logos(owner: &str, t: &Theme) -> Option<AnyElement> {
+pub(crate) fn card_logos(owner: &str, t: &Theme, scale: f32) -> Option<AnyElement> {
     let marks: Vec<Arc<Mark>> = marks().into_iter().filter(|m| m.owner == owner).collect();
     let logos = unique_logos(&marks);
-    (!logos.is_empty()).then(|| logo_row(&logos, t, PAGE_LOGO_H).mt_2().into_any_element())
+    (!logos.is_empty()).then(|| {
+        logo_row(&logos, t, PAGE_LOGO_H, scale)
+            .mt_2()
+            .into_any_element()
+    })
 }
 
 /// The notices in the order Notices lists them: each connector's (logos, paragraphs), one
@@ -446,7 +480,7 @@ pub fn notice_entries(marks: &[Arc<Mark>]) -> Vec<(Vec<LogoArt>, Vec<String>)> {
 }
 
 /// Settings › About › Notices: each connector's logos and notices, then Lines' own.
-pub(crate) fn notices(t: &Theme) -> AnyElement {
+pub(crate) fn notices(t: &Theme, scale: f32) -> AnyElement {
     let mut out = div()
         .flex()
         .flex_col()
@@ -458,7 +492,7 @@ pub(crate) fn notices(t: &Theme) -> AnyElement {
     for (logos, paragraphs) in notice_entries(&marks()) {
         let mut block = div().flex().flex_col().gap_1();
         if !logos.is_empty() {
-            block = block.child(logo_row(&logos, t, PAGE_LOGO_H).mb_1());
+            block = block.child(logo_row(&logos, t, PAGE_LOGO_H, scale).mb_1());
         }
         for p in paragraphs {
             block = block.child(div().child(p));
@@ -506,26 +540,15 @@ mod tests {
             source_mark("other", "other-feed", &["B"]),
         ];
         let never = |_: &Mark| false;
-        assert_eq!(owed(&m, &[], &never, None, 0), 0, "nothing running");
-        assert_eq!(owed(&m, &[Some("coinbase")], &never, None, 0), 0);
-        assert_eq!(owed(&m, &[Some("acme-feed")], &never, None, 0), 0b01);
+        assert_eq!(owed(&m, &[], &never, 0), 0, "nothing running");
+        assert_eq!(owed(&m, &[Some("coinbase")], &never, 0), 0);
+        assert_eq!(owed(&m, &[Some("acme-feed")], &never, 0), 0b01);
         assert_eq!(
-            owed(
-                &m,
-                &[Some("other-feed"), Some("acme-feed")],
-                &never,
-                None,
-                0
-            ),
+            owed(&m, &[Some("other-feed"), Some("acme-feed")], &never, 0),
             0b11
         );
-        assert_eq!(owed(&m, &[None], &never, None, 0b10), 0b10, "busy keeps");
-        assert_eq!(owed(&m, &[None], &never, None, 0), 0);
-        assert_eq!(
-            owed(&m, &[Some("cqg")], &never, Some("other"), 0),
-            0b10,
-            "a replay shown as `other`'s"
-        );
+        assert_eq!(owed(&m, &[None], &never, 0b10), 0b10, "busy keeps");
+        assert_eq!(owed(&m, &[None], &never, 0), 0);
     }
 
     /// A broker's mark is owed while its venue reports it connected, and only then.
@@ -555,8 +578,8 @@ mod tests {
             Some(Arc::new(B)),
             Attribution::default(),
         ))];
-        assert_eq!(owed(&m, &[Some("acme-feed")], &|_| false, None, 0), 0);
-        assert_eq!(owed(&m, &[], &|_| true, None, 0), 1);
+        assert_eq!(owed(&m, &[Some("acme-feed")], &|_| false, 0), 0);
+        assert_eq!(owed(&m, &[], &|_| true, 0), 1);
     }
 
     /// Notices: each connector's, in registration order, one entry for connectors that say
@@ -596,19 +619,36 @@ mod tests {
         assert_eq!(logo_h_for(300.0, 1.0, &[]), STRIP_LOGO_H);
     }
 
-    /// Artwork is decoded once, scaled to ART_H tall (never up), its aspect kept; bytes that
-    /// aren't a PNG keep the logo's words instead.
+    /// Every logo is drawn at its source's own aspect ratio (within 1 device px), sized by its
+    /// height: the vendor's 863×115 and 230×35 art, at the strip's and pages' heights, every
+    /// zoom and DPI; the rendition is made from the full-size art at exactly that box.
     #[test]
-    fn art_is_decoded_scaled_and_never_lost() {
+    fn a_logo_keeps_its_source_aspect_ratio() {
+        for src in [(863u32, 115u32), (230, 35), (120, 16)] {
+            for h in [STRIP_LOGO_H, PAGE_LOGO_H, 8.0, 13.5, 17.6, 26.4] {
+                for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                    let (w, dh) = device_box(src, h, scale);
+                    let exact = dh as f64 * src.0 as f64 / src.1 as f64;
+                    assert!(
+                        (w as f64 - exact).abs() <= 1.0,
+                        "{src:?} at {h}×{scale}: {w}×{dh}"
+                    );
+                    assert!((dh as f32 - h * scale).abs() <= 0.5);
+                }
+            }
+        }
         let a = decode(png(863, 115, [1, 2, 3, 255]), "t");
-        let img = a.image.expect("decoded");
+        assert!((a.aspect() - 863.0 / 115.0).abs() < 1e-4);
+        let (img, (w, h)) = a.at(22.0, 1.0).expect("decoded");
         let size = img.size(0);
-        assert_eq!(i32::from(size.height), ART_H as i32);
-        assert!((a.aspect - 863.0 / 115.0).abs() < 1e-3);
-        // BGRA, as GPUI draws it.
+        assert_eq!((i32::from(size.width), i32::from(size.height)), (165, 22));
+        assert_eq!((w, h), (165.0, 22.0), "drawn 1:1");
+        let (again, _) = a.at(22.0, 1.0).unwrap();
+        assert!(Arc::ptr_eq(&img, &again), "made once per size");
+        // Straight alpha, BGRA, as GPUI draws it.
         assert_eq!(&img.as_bytes(0).unwrap()[..4], &[3, 2, 1, 255]);
-        let small = decode(png(230, 35, [0, 0, 0, 255]), "t");
-        assert_eq!(i32::from(small.image.unwrap().size(0).height), 35);
-        assert!(decode(b"not a png", "t").image.is_none());
+        let (_, (w2, h2)) = a.at(22.0, 2.0).unwrap();
+        assert_eq!((w2, h2), (165.0, 22.0), "44 device px tall at 2×");
+        assert!(decode(b"not a png", "t").at(22.0, 1.0).is_none());
     }
 }

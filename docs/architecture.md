@@ -156,7 +156,8 @@ cargo run -p lines-app --features screenshot -- --replay recordings/x.lfr \
 #   --settings-size WxH (the window's size, default 860x620; raised to the 640x420 minimum).
 #   --example-connection KEY|none (an example source: an API key, a choice, a server list with options not offered yet,
 #   and the synthetic logos and notices a vendor may require), --attribute-as SOURCE (the replay's data shows as that
-#   registered source's: its logos strip under every window's footer and its notices, as while connected to it), e.g.
+#   registered source's, as a recording made from it would: its provider id in the chart header, its logos strip under
+#   every window's footer and its notices, as while connected to it), e.g.
 #   lines --replay recordings/synth-es-2026-11-05.lfr --screenshot out.png --example-connection none --attribute-as example --settings about
 #   --econ-calendar FILE (an economic calendar in the bundled file's format, read instead of the bundled one by
 #   the app and its trading cores: synthetic releases on synthetic data). Trading scripts: `guard news warn|block|flatten`.

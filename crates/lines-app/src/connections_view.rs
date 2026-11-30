@@ -625,7 +625,13 @@ fn env_override(f: &Field) -> Option<&'static str> {
 }
 
 /// The page: one card per source (`connections::rows`).
-pub(crate) fn list(page: &ConnPage, t: &Theme, cx: &mut Context<SettingsWindow>) -> AnyElement {
+/// `scale`: the window's device scale (logos are drawn 1:1).
+pub(crate) fn list(
+    page: &ConnPage,
+    t: &Theme,
+    scale: f32,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
     page.controls.borrow_mut().clear();
     let mut ctl = Ctl { page, next: 0 };
     let settings = crate::picker_view::settings(cx);
@@ -1011,7 +1017,7 @@ pub(crate) fn list(page: &ConnPage, t: &Theme, cx: &mut Context<SettingsWindow>)
             card = card.child(line(f.label, content, t));
         }
         // The logos its connector requires on its connection screen (`crate::attribution`).
-        if let Some(logos) = crate::attribution::card_logos(&name, t) {
+        if let Some(logos) = crate::attribution::card_logos(&name, t, scale) {
             card = card.child(logos);
         }
         if row.broker.is_some() {
