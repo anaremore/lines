@@ -747,8 +747,13 @@ pub struct ChartView {
     drawings: ChartDrawings,
     /// Note texts shaped (by drawing id; re-shaped only when the text changes).
     note_lines: HashMap<u64, (String, lines_core::style::TextStyle, ShapedLine)>,
-    /// The note being typed, shaped once per key.
-    note_entry_line: Option<(String, ShapedLine)>,
+    /// The note being typed (its text, caret and selection), shaped once per key.
+    note_entry_line: Option<(crate::text_edit::TextEdit, ShapedLine)>,
+    /// Where the note being typed drew its box and its text last frame (window px), for a
+    /// press on the box to place the caret (`crate::text_field::offset_at`).
+    note_entry_at: Option<(Bounds<Pixels>, Bounds<Pixels>)>,
+    /// A press on the note being typed is held: moves select.
+    note_drag: bool,
     /// Measure readouts (`None`: the temporary one; else a pinned measure's id), shaped once
     /// per distinct reading.
     /// The per-tool drawing styles last read from the settings (new defaults saved on any
@@ -1100,6 +1105,8 @@ impl ChartView {
             dropper_fixture: None,
             note_lines: HashMap::new(),
             note_entry_line: None,
+            note_entry_at: None,
+            note_drag: false,
             zoom_generation: crate::zoom::generation(),
             measure_lines: HashMap::new(),
         };
@@ -1601,6 +1608,37 @@ impl ChartView {
         if let Some((src, key)) = shot.ask {
             m.asking = Some((src, key));
         }
+        // A field being typed (`--plugin-typing`), from its value as the menu shows it.
+        if let Some((src, key, range)) = &shot.typing {
+            let start = items.iter().find_map(|it| match it {
+                Item::Field {
+                    cmd:
+                        MenuCmd::Plugin(crate::study_menu::PluginCmd::Edit {
+                            source,
+                            key: k,
+                            text,
+                        }),
+                    ..
+                }
+                | Item::Step {
+                    typed:
+                        Some(MenuCmd::Plugin(crate::study_menu::PluginCmd::Edit {
+                            source,
+                            key: k,
+                            text,
+                        })),
+                    ..
+                } if source == src && k == key => Some(text.clone()),
+                _ => None,
+            });
+            if let Some(text) = start {
+                m.typing = Some(crate::study_menu::Typing {
+                    source: src.clone(),
+                    key,
+                    edit: crate::plugin_settings::shot_edit(&text, range),
+                });
+            }
+        }
         self.study_menu = Some(m);
         if let Some((r, tab)) = style {
             self.open_study_style(r, cx);
@@ -1769,6 +1807,14 @@ impl ChartView {
         self.run_menu(cmd, cx);
     }
 
+    /// A press or drag on the studies menu's field being typed (`crate::text_field`).
+    pub fn menu_field_mouse(&mut self, m: crate::text_edit::Mouse, cx: &mut Context<Self>) {
+        if let Some(menu) = self.study_menu.as_mut() {
+            menu.field_mouse(m);
+        }
+        cx.notify();
+    }
+
     /// A press outside the studies menu's open list: it closes (the menu stays).
     pub fn menu_drop_close(&mut self, cx: &mut Context<Self>) {
         if let Some(m) = self.study_menu.as_mut() {
@@ -1782,17 +1828,13 @@ impl ChartView {
             return;
         };
         let k = &ev.keystroke;
-        let mods = k.modifiers;
-        let text = k
-            .key_char
-            .as_deref()
-            .filter(|_| !mods.control && !mods.alt && !mods.platform);
         let items = self.menu_items(&m, cx);
         let query = m.query.clone();
         let mut cmd = None;
         // Ctrl+V / Shift+Insert, Ctrl+C, Ctrl+X on what the keys type into.
         if !crate::field_clip::with(k, cx, |op, pasted| m.clip(&items, op, pasted)) {
-            cmd = m.key(&items, &k.key, text);
+            let key = crate::text_edit::Key::of(k);
+            cmd = m.key_at(&items, &key, std::time::Instant::now());
         }
         // An open list keeps its lit row in view.
         if let Some(d) = &m.drop {
@@ -2094,6 +2136,23 @@ impl ChartView {
             return;
         }
         popover::clear_dismissing();
+        // A press on the note being typed places its caret (two: a word, three: all); a drag
+        // from it selects.
+        if ev.button == MouseButton::Left
+            && let (Some((b, at)), Some((_, line))) = (self.note_entry_at, &self.note_entry_line)
+            && b.contains(&ev.position)
+        {
+            let at = crate::text_field::offset_at(line, at.left(), px(0.0), ev.position.x);
+            self.drawings.note_mouse(crate::text_edit::Mouse::Down {
+                at,
+                shift: ev.modifiers.shift,
+                clicks: ev.click_count,
+            });
+            self.note_drag = true;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let Some(region) = self.region(ev.position) else {
             return;
         };
@@ -2472,7 +2531,6 @@ impl ChartView {
         // A note takes what the layout types: AltGr arrives as Ctrl+Alt on Windows, Option
         // characters with Alt on macOS; plain Ctrl or Cmd shortcuts are never text.
         let note_text = !m.platform && (!m.control || m.alt);
-        let typed = k.key_char.as_deref().filter(|_| note_text);
         if self.drawings.typing()
             && crate::field_clip::with(k, cx, |op, pasted| self.drawings.clip(op, pasted))
         {
@@ -2480,12 +2538,12 @@ impl ChartView {
             cx.notify();
             return;
         }
-        if ((self.drawings.typing() && note_text)
+        if ((self.drawings.typing() && (note_text || crate::text_edit::is_edit_key(k)))
             || (!m.control
                 && !m.platform
                 && self.tf_entry.is_none()
                 && matches!(k.key.as_str(), "escape" | "enter" | "delete" | "backspace")))
-            && self.drawings.key(&k.key, typed) == chart_draw::Key::Handled
+            && self.drawings.key_with(&crate::text_edit::Key::of(k)) == chart_draw::Key::Handled
         {
             cx.stop_propagation();
             cx.notify();
@@ -4147,6 +4205,20 @@ impl ChartView {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A drag from the note being typed selects its text.
+        if self.note_drag {
+            if ev.pressed_button == Some(MouseButton::Left)
+                && let (Some((_, at)), Some((_, line))) =
+                    (self.note_entry_at, &self.note_entry_line)
+            {
+                let at = crate::text_field::offset_at(line, at.left(), px(0.0), ev.position.x);
+                self.drawings
+                    .note_mouse(crate::text_edit::Mouse::Drag { at });
+                cx.notify();
+                return;
+            }
+            self.note_drag = false;
+        }
         // The label column's edge: dragged (absolute, from where the drag began: the edge
         // follows the pointer), or hovered (its resize cursor).
         if let Some((from, w0)) = self.column_drag {
@@ -4293,6 +4365,9 @@ impl ChartView {
 
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.column_drag = None;
+        if std::mem::take(&mut self.note_drag) {
+            return;
+        }
         // Released off the legend button it was pressed on: nothing.
         self.legend_press = None;
         // The release of a press that closed a popover does nothing here (no drawing finished).
@@ -8280,39 +8355,55 @@ impl ChartView {
             let d = &self.drawings;
             self.note_lines.retain(|id, _| d.note_text(*id).is_some());
         }
+        self.note_entry_at = None;
         if let Some((d, text)) = self.drawings.note_entry() {
-            // The note being typed: re-shaped only when a key changed it.
+            // The note being typed (`crate::text_field`): re-shaped only when a key or a
+            // press changed its text or selection.
             if self
                 .note_entry_line
                 .as_ref()
-                .is_none_or(|(s, _)| s.strip_suffix('▏') != Some(text))
+                .is_none_or(|(e, _)| e.text() != text.text() || e.selection() != text.selection())
             {
-                let shown = format!("{text}▏");
+                let edit = text.clone();
                 // A note is a drawing: typed at the size it is drawn at, which doesn't zoom.
-                let line = self.shape_sized(&shown, t.text_main, LABEL_PX_100, false, window);
-                self.note_entry_line = Some((shown, line));
+                let line = crate::text_field::shape(
+                    window,
+                    px(LABEL_PX_100),
+                    &SharedString::from(edit.text().to_owned()),
+                    crate::fonts::ui(),
+                    (t.text_main, t.text_selection_fg),
+                    edit.selection(),
+                );
+                self.note_entry_line = Some((edit, line));
             }
             let Some((_, line)) = &self.note_entry_line else {
                 return;
             };
-            let w = f32::from(line.width) + 2.0 * NOTE_PAD;
+            let w = f32::from(line.width) + crate::text_field::CARET_W + 2.0 * NOTE_PAD;
             let b = Bounds::new(
                 point(px(ox + d.p0.0 + 2.0), px(oy + d.p0.1)),
                 size(px(w), px(box_h)),
             );
             window.paint_quad(fill(b, t.panel));
             window.paint_quad(gpui::outline(b, t.accent, gpui::BorderStyle::Solid));
-            let _ = line.paint(
+            let at = Bounds::new(
                 point(
                     px(ox + d.p0.0 + 2.0 + NOTE_PAD),
                     px(oy + d.p0.1 + NOTE_PAD * 0.5),
                 ),
-                line_h,
-                TextAlign::Left,
-                None,
+                size(line.width + px(crate::text_field::CARET_W), line_h),
+            );
+            // Its own caret (the text's): the edit drawn now, not the one shaped.
+            crate::text_field::paint(
                 window,
                 cx,
+                at,
+                line,
+                px(0.0),
+                (text.caret(), text.selection()),
+                (t.text_selection_bg, t.caret),
             );
+            self.note_entry_at = Some((b, at));
         }
         for i in 0..self.drawings.pinned_measures().len() {
             let (k, stats) = self.drawings.pinned_measures()[i];

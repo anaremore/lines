@@ -1275,8 +1275,11 @@ pub fn key_route(cmd: Option<Command>, menu_open: bool, prompt_open: bool) -> Ke
     }
 }
 
-pub fn runs_while_typing(_k: &Keystroke, cmd: Command) -> bool {
-    !matches!(cmd, Command::Draw(_))
+/// Whether a key bound to `cmd` runs it while a pane takes typed text: not the drawing keys,
+/// nor a text field's caret and selection keys (`text_edit::is_edit_key`: Ctrl+Shift+Right
+/// selects a word there, it doesn't split the pane).
+pub fn runs_while_typing(k: &Keystroke, cmd: Command) -> bool {
+    !matches!(cmd, Command::Draw(_)) && !crate::text_edit::is_edit_key(k)
 }
 
 /// Palette entries whose label holds every word of `query` (any order, any case), in the
@@ -1542,6 +1545,10 @@ mod tests {
             Command::Focus(Direction::Left)
         ));
         assert!(runs_while_typing(&k("f1"), Command::ShowKeys));
+        // A field's caret and selection keys are the field's (Ctrl+Shift+Right selects a word).
+        let split = k(&format!("{}-shift-right", ctrl()));
+        assert_eq!(command_for(&split), Some(Command::Split(Axis::Row)));
+        assert!(!runs_while_typing(&split, Command::Split(Axis::Row)));
         assert_eq!(cmd("shift-f10"), Some(Command::Menu));
         assert_eq!(c("shift-s"), Some(Command::SaveAs));
         assert_eq!(c("o"), Some(Command::Open));

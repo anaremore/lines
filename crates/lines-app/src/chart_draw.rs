@@ -30,6 +30,7 @@ use lines_core::{PriceFormat, UtcMillis, Viewport};
 use crate::draw_tools::{BarsPrices, NoBars, PREVIEW, ToolMaps};
 use crate::drawings_store::{MAX_NOTE, ProductDrawings};
 use crate::style_editor::{Outcome, StyleEditor};
+use crate::text_edit::{Mouse, TextEdit};
 use crate::theme::{Theme, drawing_dash};
 
 /// Whether a press on the plot is the Shift+drag ruler's: Shift without Ctrl/Cmd or Alt, no
@@ -116,7 +117,7 @@ pub struct ChartDrawings {
     /// The temporary measure being moved or resized by a drag on it.
     measure_drag: Option<MeasureDrag>,
     /// A note being typed at an anchor.
-    note: Option<(Anchor, String)>,
+    note: Option<(Anchor, TextEdit)>,
     /// A brush stroke being drawn.
     stroke: Option<Stroke>,
     /// Each tool's style for new drawings (the saved defaults; the restyle keys change them
@@ -349,7 +350,14 @@ impl ChartDrawings {
     /// copy, if any.
     pub fn clip(&mut self, op: crate::field_clip::Clip, pasted: Option<&str>) -> Option<String> {
         let (_, text) = self.note.as_mut()?;
-        crate::field_clip::apply(text, op, pasted, MAX_NOTE, |_| true)
+        text.clip(op, pasted, MAX_NOTE, |_| true)
+    }
+
+    /// A press or drag on the note being typed, at a text offset (the chart hit-tests it).
+    pub fn note_mouse(&mut self, m: Mouse) {
+        if let Some((_, text)) = self.note.as_mut() {
+            text.mouse(m);
+        }
     }
 
     /// Typing a note: every key goes to it.
@@ -858,7 +866,7 @@ impl ChartDrawings {
                     self.stroke = Some(st);
                 }
                 (1, _) if tool == Tool::Note => {
-                    self.note = Some((at, String::new()));
+                    self.note = Some((at, TextEdit::default()));
                     self.tool = None;
                 }
                 (1, _) => {
@@ -1018,7 +1026,7 @@ impl ChartDrawings {
 
     fn commit_note(&mut self) {
         if let Some((at, text)) = self.note.take() {
-            let text = text.trim();
+            let text = text.text().trim();
             if !text.is_empty() {
                 let mut d = Drawing::new(Tool::Note, at, at, self.default_style(Tool::Note));
                 d.text = text.chars().take(MAX_NOTE).collect();
@@ -1027,9 +1035,16 @@ impl ChartDrawings {
         }
     }
 
-    /// Keys for the drawings: note typing, the clear confirmation, Enter to pin a measure,
-    /// Delete for the selection, Esc. `text`: the key's character, without Ctrl/Alt/Cmd.
+    /// [`Self::key_with`] for a key with no modifier (`text`: the character it types).
+    #[cfg(test)]
     pub fn key(&mut self, key: &str, text: Option<&str>) -> Key {
+        self.key_with(&crate::text_edit::Key::plain(key, text))
+    }
+
+    /// Keys for the drawings: note typing (`crate::text_edit`: caret, selection and word
+    /// keys), the clear confirmation, Enter to pin a measure, Delete for the selection, Esc.
+    pub fn key_with(&mut self, k: &crate::text_edit::Key) -> Key {
+        let key = k.key;
         if self.confirm_clear {
             match key {
                 "enter" => {
@@ -1046,15 +1061,8 @@ impl ChartDrawings {
             match key {
                 "enter" => self.commit_note(),
                 "escape" => self.note = None,
-                "backspace" => {
-                    s.pop();
-                }
                 _ => {
-                    if let Some(c) = text.filter(|c| !c.chars().any(char::is_control))
-                        && s.chars().count() < MAX_NOTE
-                    {
-                        s.push_str(c);
-                    }
+                    s.key(k, MAX_NOTE, |_| true);
                 }
             }
             return Key::Handled;
@@ -1438,8 +1446,8 @@ impl ChartDrawings {
     }
 
     /// The note being typed: where, and its text so far.
-    pub fn note_entry(&self) -> Option<(Projected, &str)> {
-        Some((self.note_drawn?, self.note.as_ref()?.1.as_str()))
+    pub fn note_entry(&self) -> Option<(Projected, &TextEdit)> {
+        Some((self.note_drawn?, &self.note.as_ref()?.1))
     }
 
     /// Pinned measures on screen: drawn index and reading.

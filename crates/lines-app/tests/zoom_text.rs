@@ -1,8 +1,8 @@
 //! UI zoom (`crate::zoom`): no pane renders text at a size the zoom doesn't scale. Element
 //! trees size text through the window's rem or `zoom::ui`; painted text through `Glyphs::new`,
 //! `zoom::f` or a `*_px()` helper. Counted as unscaled: a literal `text_size(px(..))`, a
-//! `Glyphs::fixed`, and a `shape_line`/`shape_sized` given a `px(..)` constant or a `*_100`
-//! size. That is the bug the owner found in the Positions pane (#114): text that stays at
+//! `Glyphs::fixed`, and a `shape_line`/`shape_sized`/`text_field::shape` given a `px(..)`
+//! constant or a `*_100` size. That is the bug the owner found in the Positions pane (#114): text that stays at
 //! 100 % while the rest zooms. A size wrapped in `zoom::f`/`zoom::ui`/`zoom::get` counts as
 //! scaled. Not caught here (review by hand): a fixed-height or fixed-width container around
 //! zoomed text, and a size passed in through a local variable.
@@ -37,7 +37,7 @@ const NOT_YET: &[(&str, &str, usize)] = &[
 fn unscaled(src: &str) -> usize {
     let mut n = src.matches("text_size(px(").count() + src.matches("text_size(gpui::px(").count();
     n += src.matches("Glyphs::fixed(").count();
-    for call in ["shape_line(", "shape_sized("] {
+    for call in ["shape_line(", "shape_sized(", "text_field::shape("] {
         for (i, _) in src.match_indices(call) {
             // The call's arguments (enough to reach the size).
             let args: String = src[i + call.len()..].chars().take(160).collect();

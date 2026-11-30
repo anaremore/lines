@@ -111,6 +111,8 @@ mod tabstate;
 mod tabstrip;
 mod tape_view;
 mod text;
+mod text_edit;
+mod text_field;
 mod theme;
 mod tool_panel;
 mod tooltip;
@@ -757,6 +759,12 @@ struct Cli {
     /// `demo.symbol`); in the Studies menu, `--studies-menu drop:levels:ID:Label`.
     #[arg(long, requires = "screenshot")]
     plugin_open: Option<String>,
+    /// Screenshot: a plugin's text or number field being typed from its value, in the Studies
+    /// menu (with `--studies-menu edit:levels:ID`) or Settings › Plugins: `ID.KEY` (the caret
+    /// at the end), `ID.KEY@A` (the caret at byte A) or `ID.KEY@A..B` (bytes A to B selected),
+    /// e.g. `--plugin-typing demo.feed_url@17..21`.
+    #[arg(long, requires = "screenshot")]
+    plugin_typing: Option<String>,
     /// Screenshot: open a context menu, as a right click would: `pane`, `tab`, `order` (the
     /// focused chart's first working order, a stop if any) or `study:SPEC` (a legend row's, as
     /// `--legend-hover` names it); `:Label` with that row's submenu
@@ -2472,6 +2480,7 @@ where
                 plugin_set: cli.plugin_set.clone(),
                 plugin_ask: cli.plugin_ask.clone(),
                 plugin_open: cli.plugin_open.clone(),
+                plugin_typing: cli.plugin_typing.clone(),
                 context_menu: cli.context_menu.clone(),
                 update_shot: cli.update_shot.clone(),
                 ui_zoom: cli.ui_zoom,

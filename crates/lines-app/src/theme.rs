@@ -100,6 +100,13 @@ pub struct Theme {
     /// A control that is on (a chip in force, the style editor's chosen option) or a value in
     /// force under a flag (Settings' locked chips), with `text_main` on it.
     pub element_selected: Hsla,
+    /// A text field's selected text (`crate::text_field`): its fill, opaque, with
+    /// `text_selection_fg` on it at AA, standing apart from the panel and the window
+    /// background so a selection is seen (tested).
+    pub text_selection_bg: Hsla,
+    pub text_selection_fg: Hsla,
+    /// A text field's 1 px caret: 3:1 on `panel` and `bg` (a part meant to be seen; tested).
+    pub caret: Hsla,
     /// A dimmed control's dashed edge (Settings' disabled buttons): 3:1 on `panel` and `bg`
     /// (WCAG 1.4.11), and quieter than `control_edge`, so it never reads as enabled (tested).
     pub border_disabled: Hsla,
@@ -726,6 +733,9 @@ impl Theme {
             ghost_selected: c(0x2b2b49),
             element_hover: c(0x272843),
             element_selected: c(0x2e2e50),
+            text_selection_bg: c(0x4a3f99),
+            text_selection_fg: c(0xffffff),
+            caret: c(brand::PAPER),
             border_disabled: c(0x64697e),
             hollow: HollowBodies::Up,
             bid_bar: c(up).opacity(0.16),
@@ -795,6 +805,9 @@ impl Theme {
             ghost_selected: c(0xd6cff2),
             element_hover: c(0xd9d5f1),
             element_selected: c(0xcfc9f0),
+            text_selection_bg: c(0xb7aaf5),
+            text_selection_fg: c(brand::INK),
+            caret: c(brand::INK),
             border_disabled: c(0x858296),
             hollow: HollowBodies::Up,
             bid_bar: c(up).opacity(0.12),
@@ -1465,6 +1478,44 @@ mod tests {
                         "{}: {} ({s:.2}) must stand further from panel than {} ({w:.2})",
                         t.name, strong.0, weak.0
                     ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{}",
+            failures.join(
+                "
+"
+            )
+        );
+    }
+
+    /// A text field's selection and caret (`crate::text_field`), in every theme and palette:
+    /// the selected text at AA on its fill, the fill opaque and apart from both grounds a field
+    /// sits on (as far as `ghost_selected`), and the caret 3:1 on them (WCAG 1.4.11).
+    #[test]
+    fn text_selection_and_caret_are_seen() {
+        let mut failures = Vec::new();
+        for t in Theme::all() {
+            assert_eq!(t.text_selection_bg.a, 1.0, "{}: opaque", t.name);
+            let r = contrast(t.text_selection_fg, t.text_selection_bg);
+            if r < 4.5 {
+                failures.push(format!("{}: selected text = {r:.2}", t.name));
+            }
+            for (ground, g) in [("panel", t.panel), ("bg", t.bg)] {
+                let s = contrast(t.text_selection_bg, g);
+                if s < 1.25 {
+                    failures.push(format!("{}: selection on {ground} = {s:.2}", t.name));
+                }
+                let c = contrast(t.caret, g);
+                if c < 3.0 {
+                    failures.push(format!("{}: caret on {ground} = {c:.2}", t.name));
+                }
+                // The text beside a selection still reads on the ground.
+                let m = contrast(t.text_main, g);
+                if m < 4.5 {
+                    failures.push(format!("{}: text on {ground} = {m:.2}", t.name));
                 }
             }
         }
