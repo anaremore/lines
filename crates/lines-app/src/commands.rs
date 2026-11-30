@@ -1541,9 +1541,15 @@ mod tests {
         ));
         // Other workspace keys are unchanged while typing.
         assert!(runs_while_typing(
-            &k("alt-left"),
-            Command::Focus(Direction::Left)
+            &k("alt-up"),
+            Command::Focus(Direction::Up)
         ));
+        // Alt+Left moves focus on Windows and Linux; on macOS Option+Left is the field's word
+        // move while typing.
+        assert_eq!(
+            runs_while_typing(&k("alt-left"), Command::Focus(Direction::Left)),
+            !cfg!(target_os = "macos")
+        );
         assert!(runs_while_typing(&k("f1"), Command::ShowKeys));
         // A field's caret and selection keys are the field's (Ctrl+Shift+Right selects a word).
         let split = k(&format!("{}-shift-right", ctrl()));
