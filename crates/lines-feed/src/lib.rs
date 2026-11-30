@@ -351,6 +351,17 @@ pub fn spawn(config: FeedConfig) -> Result<FeedHandle> {
     })
 }
 
+/// An extension's `connect` failed. A connector that knows the session would fail says so with
+/// a [`provider::SessionError`] (e.g. `LogonRejected`: a login it won't attempt again), which
+/// the feed treats as the session's own error (not retried when it isn't retryable); anything
+/// else is a transport failure (retried with backoff).
+fn connect_error(e: anyhow::Error) -> ConnectionError {
+    match e.downcast_ref::<provider::SessionError>() {
+        Some(s) => ConnectionError::Session(s.clone()),
+        None => ConnectionError::Transport(e),
+    }
+}
+
 /// A live source refused the login (not a recording of one).
 fn refuses_logon(e: &connection::ConnectionError) -> bool {
     matches!(
@@ -596,7 +607,7 @@ pub async fn run_feed(
                     let t = extension::BoxedTransport(t);
                     drive(t, rec, session, &store, &opts, &mut shutdown, sink).await
                 }
-                Err(e) => Err(ConnectionError::Transport(e)),
+                Err(e) => Err(connect_error(e)),
             },
             Source::Kraken {
                 spot_url,
@@ -1024,6 +1035,26 @@ pub fn stale_after(provider: &str) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connector that refuses to connect with a session error (a login it knows would be
+    /// refused) stops the feed like the session would; any other failure is retried.
+    #[test]
+    fn an_extension_connect_session_error_is_the_sessions() {
+        let refused = provider::SessionError::LogonRejected {
+            code: 13,
+            text: "refused".into(),
+        };
+        let e = connect_error(anyhow::Error::new(refused.clone()).context("connect"));
+        assert!(
+            matches!(&e, ConnectionError::Session(s) if *s == refused),
+            "{e:?}"
+        );
+        assert!(!e.is_retryable());
+        assert!(refuses_logon(&e));
+        let e = connect_error(anyhow::anyhow!("connection reset"));
+        assert!(matches!(e, ConnectionError::Transport(_)));
+        assert!(e.is_retryable());
+    }
 
     /// A live feed that finds its contract locked by a day being downloaded stores again once
     /// the lock frees, at its next try (feed time), not only after a reconnect.
