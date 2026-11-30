@@ -18,6 +18,7 @@ mod color_picker;
 mod commands;
 mod connections;
 mod connections_view;
+mod console;
 mod data_dir;
 #[cfg(feature = "screenshot")]
 mod demo_broker;
@@ -466,6 +467,10 @@ enum SubCmd {
 struct Cli {
     #[command(subcommand)]
     cmd: Option<SubCmd>,
+    /// Windows: open a console window for this run's logs (for a shortcut; closing it closes
+    /// Lines). Started from a terminal, Lines prints there without it. No effect elsewhere.
+    #[arg(long)]
+    console: bool,
     /// Where market data comes from, this run only. Without it the run has every enabled
     /// source at once (Coinbase and Kraken unless turned off in Settings, plus any extension):
     /// each pane shows the one serving its symbol. Headless, backtest and strategy runs, and
@@ -1989,7 +1994,10 @@ fn run_backtest(cli: &Cli, ext: &Extensions, name: &str) -> Result<()> {
 /// Run Lines with the process's command line. The public `lines` binary passes
 /// `Extensions::new()`; official builds pass their own sources (decision 0020).
 pub fn run(ext: Extensions) -> Result<()> {
-    run_with_args(std::env::args_os(), ext)
+    let args: Vec<OsString> = std::env::args_os().collect();
+    // Before anything prints: a GUI-subsystem exe on Windows starts with no console.
+    console::attach(&args);
+    run_with_args(args, ext)
 }
 
 /// [`run`] with an explicit command line (`args[0]` is the program name).
@@ -2012,6 +2020,8 @@ where
     }
     // --help/--version print and exit 0; usage errors print and exit 2, as before.
     let cli = parse_cli(args, &ext).unwrap_or_else(|e| e.exit());
+    // `--console` acted in `run` (`console::attach`), before the command line was parsed.
+    let _ = cli.console;
     // `lines mcp` (decision 0040): thin stdio ↔ local-IPC proxy, exits before GPUI initializes.
     if let Some(SubCmd::Mcp {
         endpoint,
