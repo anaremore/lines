@@ -472,9 +472,45 @@ pub fn secret(source: &str, key: &str) -> Result<Option<String>, String> {
         Backend::Os => match os_entry(source, key)?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(keychain_error(e)),
         },
     }
+}
+
+/// What the page says when Linux has no keychain to use.
+const NO_SECRET_SERVICE: &str = "no Secret Service is running (GNOME Keyring or KWallet): \
+     start one to save secrets here, or set the source's environment variable";
+
+/// The keychain's error in words. On Linux the keychain is the Secret Service over D-Bus,
+/// which a bare system (a server, WSL) often doesn't run: every call then fails with D-Bus's
+/// own message, which says nothing to a trader. That detail goes to the log at debug level.
+fn keychain_error(e: keyring::Error) -> String {
+    let text = e.to_string();
+    if cfg!(target_os = "linux") && no_secret_service(&e) {
+        tracing::debug!("keychain: {text}");
+        NO_SECRET_SERVICE.to_owned()
+    } else {
+        text
+    }
+}
+
+/// Whether a keychain error means no Secret Service is there: D-Bus knows no service for
+/// `org.freedesktop.secrets` (none installed: `ServiceUnknown`; none running:
+/// `NameHasNoOwner`), or there is no session bus at all (the `secret-service` crate's
+/// `Unavailable`). Other failures (a refused or timed-out activation, a sandbox's denial) keep
+/// their own message: a service exists there, so "start one" would be wrong.
+fn no_secret_service(e: &keyring::Error) -> bool {
+    let keyring::Error::PlatformFailure(inner) = e else {
+        return false;
+    };
+    let text = inner.to_string();
+    [
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "no secret service provider or dbus session found",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
 }
 
 /// Save a source's secret (replacing any).
@@ -488,7 +524,7 @@ pub fn set_secret(source: &str, key: &str, value: &str) -> Result<(), String> {
         }
         Backend::Os => os_entry(source, key)?
             .set_password(value)
-            .map_err(|e| e.to_string()),
+            .map_err(keychain_error),
     }
 }
 
@@ -503,7 +539,7 @@ pub fn remove_secret(source: &str, key: &str) -> Result<(), String> {
         }
         Backend::Os => match os_entry(source, key)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(keychain_error(e)),
         },
     }
 }
@@ -799,6 +835,34 @@ impl extension::SourceExtension for Example {
 mod tests {
     use super::*;
     use extension::SourceExtension as _;
+
+    /// Linux without a Secret Service: the page says so in words (D-Bus's message, as zbus
+    /// gives it, goes to the log); any other keychain failure keeps its own message.
+    #[test]
+    fn missing_secret_service_reads_in_words() {
+        let failure = |m: &str| keyring::Error::PlatformFailure(m.to_owned().into());
+        // As keyring 3 + secret-service 4 word them (measured on WSL Ubuntu for the first).
+        let unknown = "zbus error: org.freedesktop.DBus.Error.ServiceUnknown: The name \
+                       org.freedesktop.secrets was not provided by any .service files";
+        let no_bus = "no secret service provider or dbus session found";
+        let timed_out = "zbus error: org.freedesktop.DBus.Error.TimedOut: Activation of \
+                         org.freedesktop.secrets timed out";
+        assert!(no_secret_service(&failure(unknown)));
+        assert!(no_secret_service(&failure(no_bus)));
+        assert!(!no_secret_service(&failure(timed_out)), "a service exists");
+        assert!(!no_secret_service(&failure("the collection is locked")));
+        assert!(!no_secret_service(&keyring::Error::NoEntry));
+        assert!(!no_secret_service(&keyring::Error::NoStorageAccess(
+            unknown.to_owned().into()
+        )));
+        let shown = keychain_error(failure(unknown));
+        if cfg!(target_os = "linux") {
+            assert_eq!(shown, NO_SECRET_SERVICE);
+        } else {
+            assert!(shown.contains("ServiceUnknown"), "{shown}");
+        }
+        assert!(keychain_error(failure("the collection is locked")).contains("locked"));
+    }
 
     /// An option list's unavailable entries are listed but never stored: the page refuses
     /// them (whatever pressed them), and one saved anyway (an older build, a hand edit) reads
