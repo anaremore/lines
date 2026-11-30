@@ -345,6 +345,13 @@ impl ChartDrawings {
         self.tools.set_contract(contract);
     }
 
+    /// A clipboard key (`crate::field_clip`) on the note being typed. Returns the text to
+    /// copy, if any.
+    pub fn clip(&mut self, op: crate::field_clip::Clip, pasted: Option<&str>) -> Option<String> {
+        let (_, text) = self.note.as_mut()?;
+        crate::field_clip::apply(text, op, pasted, MAX_NOTE, |_| true)
+    }
+
     /// Typing a note: every key goes to it.
     pub fn typing(&self) -> bool {
         self.note.is_some() || self.confirm_clear

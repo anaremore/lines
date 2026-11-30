@@ -20,6 +20,7 @@ use lines_indicators::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::field_clip::{self, Clip};
 use crate::footprint::{FootprintConfig, FootprintMode};
 
 use crate::levels_layer::LevelsConfig;
@@ -666,6 +667,11 @@ pub enum PluginCmd {
     /// Esc on a field: drop its refused value (the value in force shows again).
     Discard { source: String, key: &'static str },
 }
+
+/// The most characters a plugin setting takes while typed.
+const MAX_TYPED: usize = 200;
+/// The most characters a template's name takes.
+const MAX_TEMPLATE_NAME: usize = 40;
 
 /// A plugin setting being typed in the menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2195,7 +2201,7 @@ impl StudyMenu {
                 }
                 _ => {
                     if let Some(c) = text.filter(|c| !c.chars().any(char::is_control))
-                        && t.buf.chars().count() < 200
+                        && t.buf.chars().count() < MAX_TYPED
                     {
                         t.buf.push_str(c);
                     }
@@ -2221,7 +2227,7 @@ impl StudyMenu {
                 }
                 _ => {
                     if let Some(t) = text
-                        && name.chars().count() < 40
+                        && name.chars().count() < MAX_TEMPLATE_NAME
                     {
                         name.push_str(t);
                     }
@@ -2260,6 +2266,42 @@ impl StudyMenu {
             }
         }
         None
+    }
+
+    /// A clipboard key (`crate::field_clip`; `pasted`: the clipboard's text, for a paste) on
+    /// what the keys type into: an open list's "Custom…", the plugin setting being typed, a
+    /// template's name, else a plugin field under the cursor (a copy takes the value it shows,
+    /// a paste starts typing it, as Enter does) or the catalog search. Returns the text to
+    /// copy, if any.
+    pub fn clip(&mut self, items: &[Item], op: Clip, pasted: Option<&str>) -> Option<String> {
+        if let Some(d) = self.drop.as_mut() {
+            return d.list.clip(op, pasted);
+        }
+        if let Some(t) = self.typing.as_mut() {
+            return field_clip::apply(&mut t.buf, op, pasted, MAX_TYPED, |_| true);
+        }
+        if let Some(name) = self.naming.as_mut() {
+            return field_clip::apply(name, op, pasted, MAX_TEMPLATE_NAME, |_| true);
+        }
+        let field = match items.get(self.cursor) {
+            Some(Item::Field { cmd, .. })
+            | Some(Item::Step {
+                typed: Some(cmd), ..
+            }) => Some(cmd),
+            _ => None,
+        };
+        if let Some(cmd @ MenuCmd::Plugin(PluginCmd::Edit { text, .. })) = field {
+            return match op {
+                Clip::Copy => (!text.is_empty()).then(|| text.clone()),
+                Clip::Paste => {
+                    let _ = self.local(cmd.clone());
+                    self.clip(items, op, pasted)
+                }
+                // Nothing typed to cut: the value stays until a typed one replaces it.
+                Clip::Cut => None,
+            };
+        }
+        field_clip::apply(&mut self.query, op, pasted, usize::MAX, |_| true)
     }
 
     /// After the query changed: move the cursor to the first matching catalog entry.

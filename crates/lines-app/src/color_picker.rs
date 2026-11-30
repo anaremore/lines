@@ -142,6 +142,36 @@ impl Custom {
         Event::Changed
     }
 
+    /// A clipboard key (`crate::field_clip`) on the hex field: a paste of a whole color
+    /// (`#rrggbb` or `rrggbb`, its first line) takes it as six typed digits do, anything else
+    /// changes nothing; a copy takes the field as shown (`#RRGGBB`); a cut copies and empties
+    /// it for typing. Other zones take none. Returns what changed and the text to copy.
+    pub fn clip(
+        &mut self,
+        op: crate::field_clip::Clip,
+        pasted: Option<&str>,
+    ) -> (Event, Option<String>) {
+        use crate::field_clip::Clip;
+        if self.zone != Zone::Hex {
+            return (Event::Nothing, None);
+        }
+        let shown = (!self.hex.is_empty()).then(|| format!("#{}", self.hex.to_ascii_uppercase()));
+        match op {
+            Clip::Paste => (
+                pasted
+                    .and_then(|p| Rgb::parse(crate::field_clip::first_line(p)))
+                    .map_or(Event::Nothing, |rgb| self.set_color(rgb)),
+                None,
+            ),
+            Clip::Copy => (Event::Nothing, shown),
+            Clip::Cut => {
+                self.hex.clear();
+                self.typing = true;
+                (Event::Nothing, shown)
+            }
+        }
+    }
+
     /// A key (`key` as GPUI names it; `text` the character typed).
     pub fn key(&mut self, key: &str, shift: bool, text: Option<&str>) -> Event {
         let step: i32 = if shift { 10 } else { 1 };
@@ -327,6 +357,30 @@ mod tests {
         assert_eq!(rgb_to_hsv(rgb(0xff0000)), (0, 100, 100));
         assert_eq!(rgb_to_hsv(rgb(0x00ff00)), (120, 100, 100));
         assert_eq!(from_hsv(240, 100, 100), rgb(0x0000ff));
+    }
+
+    /// The hex field takes a pasted color whole (with or without `#`, a trailing newline) and
+    /// copies the color as shown; anything else pastes nothing, and other zones take none.
+    #[test]
+    fn the_hex_field_takes_a_pasted_color() {
+        use crate::field_clip::Clip;
+        let mut p = Custom::open(false, Color::Palette(1), rgb(0xff0000), Some(100));
+        assert_eq!(p.clip(Clip::Paste, Some("#00ff00")), (Event::Nothing, None));
+        p.zone = Zone::Hex;
+        assert_eq!(
+            p.clip(Clip::Copy, None),
+            (Event::Nothing, Some("#FF0000".into()))
+        );
+        assert_eq!(p.clip(Clip::Paste, Some("#1A2b3c\r\n")).0, Event::Changed);
+        assert_eq!(p.color(), rgb(0x1a2b3c));
+        assert_eq!(p.clip(Clip::Paste, Some("00ff00")).0, Event::Changed);
+        assert_eq!(p.color(), rgb(0x00ff00));
+        for bad in ["#12345", "not a color", ""] {
+            assert_eq!(p.clip(Clip::Paste, Some(bad)).0, Event::Nothing, "{bad}");
+        }
+        assert_eq!(p.color(), rgb(0x00ff00));
+        assert_eq!(p.clip(Clip::Cut, None).1, Some("#00FF00".into()));
+        assert!(p.typing && p.hex.is_empty());
     }
 
     /// Owner request: ↑↓ move between the zones, ←→ change the value (Shift by ten), every

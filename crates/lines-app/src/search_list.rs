@@ -96,6 +96,13 @@ impl Pick {
         }
     }
 
+    /// A clipboard key (`crate::field_clip`) on the search. Returns the text to copy, if any.
+    pub fn clip(&mut self, op: crate::field_clip::Clip, pasted: Option<&str>) -> Option<String> {
+        let out = crate::field_clip::apply(&mut self.query, op, pasted, usize::MAX, |_| true);
+        self.refilter();
+        out
+    }
+
     pub fn key(&mut self, key: &str, ch: Option<&str>) -> PickKey {
         match key {
             "escape" => PickKey::Cancel,
@@ -178,5 +185,15 @@ mod tests {
         let mut p = Pick::new(search, None);
         p.type_text("zzz");
         assert_eq!(p.key("enter", None), PickKey::Ignored, "nothing to choose");
+    }
+
+    #[test]
+    fn a_paste_searches_and_a_cut_clears() {
+        use crate::field_clip::Clip;
+        let mut p = Pick::new(search, None);
+        assert_eq!(p.clip(Clip::Paste, Some("segoe\r\nother")), None);
+        assert_eq!((p.query.as_str(), p.hits.clone()), ("segoe", vec![2]));
+        assert_eq!(p.clip(Clip::Cut, None), Some("segoe".into()));
+        assert_eq!(p.hits, vec![0, 1, 2, 3, 4]);
     }
 }

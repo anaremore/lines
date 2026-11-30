@@ -1789,7 +1789,11 @@ impl ChartView {
             .filter(|_| !mods.control && !mods.alt && !mods.platform);
         let items = self.menu_items(&m, cx);
         let query = m.query.clone();
-        let cmd = m.key(&items, &k.key, text);
+        let mut cmd = None;
+        // Ctrl+V / Shift+Insert, Ctrl+C, Ctrl+X on what the keys type into.
+        if !crate::field_clip::with(k, cx, |op, pasted| m.clip(&items, op, pasted)) {
+            cmd = m.key(&items, &k.key, text);
+        }
         // An open list keeps its lit row in view.
         if let Some(d) = &m.drop {
             crate::drop_view::reveal(&d.scroll, &d.list, false);
@@ -2324,6 +2328,27 @@ impl ChartView {
             return;
         }
         if self.styling() {
+            // Ctrl+V, Ctrl+C, Ctrl+X: the color picker's hex field (`StyleEditor::clip`).
+            if let Some(op) = crate::field_clip::Clip::of(k) {
+                let pasted = match op {
+                    crate::field_clip::Clip::Paste => crate::field_clip::read(cx),
+                    _ => None,
+                };
+                let mut copied = None;
+                self.style_edit(
+                    |e| {
+                        let (o, c) = e.clip(op, pasted.as_deref());
+                        copied = c;
+                        o
+                    },
+                    cx,
+                );
+                if let Some(text) = copied {
+                    crate::field_clip::write(cx, text);
+                }
+                cx.stop_propagation();
+                return;
+            }
             // The style editor takes its keys; Undo and Redo still work on a drawing (the
             // workspace leaves them to a pane taking text, so they run here).
             match editor_key(k) {
@@ -2448,6 +2473,13 @@ impl ChartView {
         // characters with Alt on macOS; plain Ctrl or Cmd shortcuts are never text.
         let note_text = !m.platform && (!m.control || m.alt);
         let typed = k.key_char.as_deref().filter(|_| note_text);
+        if self.drawings.typing()
+            && crate::field_clip::with(k, cx, |op, pasted| self.drawings.clip(op, pasted))
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if ((self.drawings.typing() && note_text)
             || (!m.control
                 && !m.platform

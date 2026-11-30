@@ -468,6 +468,10 @@ impl GroupPage {
         }
         if let Some((field, buf)) = self.typing.as_mut() {
             let field = *field;
+            let (max, allow) = limits(field);
+            if crate::field_clip::key(k, buf, max, allow, cx) {
+                return true;
+            }
             match k.key.as_str() {
                 "enter" => {
                     let _ = self.commit_typing(cx);
@@ -483,11 +487,6 @@ impl GroupPage {
                 "escape" => self.typing = None,
                 "backspace" => {
                     buf.pop();
-                }
-                "v" if (m.control || m.platform) && !m.alt => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        push_text(buf, field, text.trim());
-                    }
                 }
                 _ => {
                     if let Some(c) = k.key_char.as_deref().filter(|_| !m.control && !m.alt) {
@@ -576,18 +575,19 @@ impl GroupPage {
     }
 }
 
-/// Typed text into a field: no control characters, a name at most [`MAX_NAME`] characters, a
-/// balance its digits and separators only.
-fn push_text(buf: &mut String, field: Field, text: &str) {
-    for c in text.chars().filter(|c| !c.is_control()) {
-        match field {
-            Field::Balance if !(c.is_ascii_digit() || c == ',') => continue,
-            Field::Balance if buf.len() >= 12 => break,
-            _ if buf.chars().count() >= MAX_NAME => break,
-            _ => {}
-        }
-        buf.push(c);
+/// What a field takes: at most so many characters, each one `allow` takes (a name at most
+/// [`MAX_NAME`] characters, a balance 12 of its digits and separators).
+fn limits(field: Field) -> (usize, fn(char) -> bool) {
+    match field {
+        Field::Balance => (12, |c| c.is_ascii_digit() || c == ','),
+        _ => (MAX_NAME, |_| true),
     }
+}
+
+/// Typed text into a field: no control characters, within its [`limits`].
+fn push_text(buf: &mut String, field: Field, text: &str) {
+    let (max, allow) = limits(field);
+    crate::field_clip::type_with(buf, text, max, allow);
 }
 
 /// The members with `account` added at the end, or taken out.

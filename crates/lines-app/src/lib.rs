@@ -42,6 +42,7 @@ mod econ_ui;
 mod econ_view;
 mod eyedropper;
 mod feeds;
+mod field_clip;
 mod fonts;
 mod footer;
 mod footprint;

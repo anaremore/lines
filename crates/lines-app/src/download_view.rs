@@ -344,6 +344,11 @@ impl DownloadWindow {
         }
         let k = &ev.keystroke;
         let m = k.modifiers;
+        if crate::field_clip::with(k, cx, |op, pasted| self.model.clip(op, pasted)) {
+            self.refresh_contents();
+            cx.notify();
+            return;
+        }
         match k.key.as_str() {
             "tab" => self.model.next_field(m.shift),
             "left" => self.model.step(-1),

@@ -1437,6 +1437,11 @@ impl JournalView {
         let k = &ev.keystroke;
         let m = k.modifiers;
         if let Some(ed) = &mut self.tags {
+            if crate::field_clip::with(k, cx, |op, pasted| ed.clip(op, pasted)) {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             // AltGr (Ctrl+Alt on Windows) types characters such as @ { €; other modified
             // keys are commands and still work while editing.
             let alt_gr = m.control && m.alt && k.key_char.is_some();

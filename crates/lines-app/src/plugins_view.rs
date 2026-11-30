@@ -157,6 +157,9 @@ impl PluginPage {
             return true;
         }
         if let Some(e) = self.edit.as_mut() {
+            if crate::field_clip::key(k, &mut e.buf, usize::MAX, |_| true, cx) {
+                return true;
+            }
             match k.key.as_str() {
                 "enter" => {
                     let e = self.edit.take().expect("edit");
@@ -168,12 +171,6 @@ impl PluginPage {
                 }
                 "backspace" => {
                     e.buf.pop();
-                }
-                "v" if (m.control || m.platform) && !m.alt => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        e.buf
-                            .extend(text.trim().chars().filter(|c| !c.is_control()));
-                    }
                 }
                 _ => {
                     if let Some(c) = k.key_char.as_deref().filter(|_| !m.control && !m.alt) {

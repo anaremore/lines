@@ -334,23 +334,20 @@ impl ConnPage {
         }
     }
 
-    /// A key while a field is typed: `Some` when Enter finishes it. Ctrl+V pastes.
+    /// A key while a field is typed: `Some` when Enter finishes it. Ctrl+V pastes; Ctrl+C and
+    /// Ctrl+X copy and cut a plain field (a secret never goes to the clipboard).
     pub(crate) fn key(&mut self, ev: &KeyDownEvent, cx: &App) -> Option<Commit> {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        if crate::field_clip::with(k, cx, |op, pasted| self.clip(op, pasted)) {
+            return None;
+        }
         let edit = self.edit.as_mut()?;
         match k.key.as_str() {
             "enter" => return self.finish(),
             "escape" => self.edit = None,
             "backspace" => {
                 edit.buf.pop();
-            }
-            "v" if (m.control || m.platform) && !m.alt => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    // One line: a pasted key often carries a newline; no control characters.
-                    edit.buf
-                        .extend(text.trim().chars().filter(|c| !c.is_control()));
-                }
             }
             _ => {
                 if let Some(c) = k.key_char.as_deref().filter(|_| !m.control && !m.alt) {
@@ -359,6 +356,21 @@ impl ConnPage {
             }
         }
         None
+    }
+
+    /// A clipboard key (`crate::field_clip`) on the field being typed: a paste types into any
+    /// field; a copy or a cut only takes a plain one (a secret never goes to the clipboard and
+    /// stays as typed). Returns the text to copy, if any.
+    pub(crate) fn clip(
+        &mut self,
+        op: crate::field_clip::Clip,
+        pasted: Option<&str>,
+    ) -> Option<String> {
+        let edit = self.edit.as_mut()?;
+        if edit.field.kind == FieldKind::Secret && op != crate::field_clip::Clip::Paste {
+            return None;
+        }
+        crate::field_clip::apply(&mut edit.buf, op, pasted, usize::MAX, |_| true)
     }
 
     /// Enter or Save: what the edit writes. An empty secret writes nothing (Remove clears
@@ -928,6 +940,24 @@ mod tests {
             Some(Commit::Clear("acme".into(), "k"))
         );
         assert_eq!(ConnPage::default().finish(), None);
+    }
+
+    /// A secret takes a paste but never goes to the clipboard: Copy and Cut return nothing and
+    /// leave what was typed; a plain field copies and cuts.
+    #[test]
+    fn a_secret_is_pasted_into_but_never_copied() {
+        use crate::field_clip::Clip;
+        let mut p = edit(FieldKind::Secret, "db-");
+        assert_eq!(p.clip(Clip::Paste, Some("key-1234\n")), None);
+        let buf = |p: &ConnPage| p.edit.as_ref().map(|e| e.buf.clone());
+        assert_eq!(buf(&p).as_deref(), Some("db-key-1234"));
+        assert_eq!(p.clip(Clip::Copy, None), None);
+        assert_eq!(p.clip(Clip::Cut, None), None);
+        assert_eq!(buf(&p).as_deref(), Some("db-key-1234"));
+        let mut p = edit(FieldKind::Text, "GLBX");
+        assert_eq!(p.clip(Clip::Copy, None), Some("GLBX".into()));
+        assert_eq!(p.clip(Clip::Cut, None), Some("GLBX".into()));
+        assert_eq!(buf(&p).as_deref(), Some(""));
     }
 
     /// Decisions 0030 §4 and 0035: Remove deletes a saved secret only on a second press; leaving the

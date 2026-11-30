@@ -15,6 +15,9 @@ pub const TYPE_AHEAD: Duration = Duration::from_millis(700);
 /// scrolls inside, the lit row kept in view.
 pub const MAX_H: f32 = 240.0;
 
+/// The most characters "Custom…" takes.
+const MAX_CUSTOM: usize = 16;
+
 /// One row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -107,6 +110,13 @@ impl DropList {
         }
     }
 
+    /// A clipboard key (`crate::field_clip`) on "Custom…" being typed; the rows take none.
+    /// Returns the text to copy, if any.
+    pub fn clip(&mut self, op: crate::field_clip::Clip, pasted: Option<&str>) -> Option<String> {
+        let text = self.typing.as_mut()?;
+        crate::field_clip::apply(text, op, pasted, MAX_CUSTOM, |_| true)
+    }
+
     /// A key (`key` as GPUI names it, `ch` the text it types) at `now`.
     pub fn key(&mut self, key: &str, ch: Option<&str>, now: Instant) -> Outcome {
         if let Some(text) = self.typing.as_mut() {
@@ -118,7 +128,7 @@ impl DropList {
                 }
                 _ => {
                     if let Some(c) = ch.filter(|c| !c.chars().any(char::is_control))
-                        && text.len() < 16
+                        && text.chars().count() < MAX_CUSTOM
                     {
                         text.push_str(c);
                     }
@@ -262,6 +272,28 @@ mod tests {
         // Space in a one-pick list types nothing.
         let mut one = list(false, false);
         assert_eq!(one.key("space", Some(" "), t), Outcome::None);
+    }
+
+    #[test]
+    fn custom_takes_the_clipboard_keys() {
+        use crate::field_clip::Clip;
+        let t = Instant::now();
+        let mut l = list(false, true);
+        // The rows take none.
+        assert_eq!(l.clip(Clip::Copy, None), None);
+        assert_eq!(l.clip(Clip::Paste, Some("7m")), None);
+        assert_eq!(l.typing, None);
+        l.key("end", None, t);
+        l.key("enter", None, t);
+        l.clip(Clip::Paste, Some(" 45m\n"));
+        assert_eq!(l.clip(Clip::Copy, None), Some("45m".into()));
+        l.clip(Clip::Paste, Some(&"9".repeat(40)));
+        assert_eq!(
+            l.typing.as_ref().map(|s| s.chars().count()),
+            Some(MAX_CUSTOM)
+        );
+        assert!(l.clip(Clip::Cut, None).is_some());
+        assert_eq!(l.typing.as_deref(), Some(""));
     }
 
     #[test]
