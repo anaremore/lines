@@ -843,9 +843,23 @@ fn line(label: &str, content: AnyElement, t: &Theme) -> AnyElement {
                 .flex_wrap()
                 .items_center()
                 .gap_1()
+                // The rest of the row: long content (an answer, a reason) wraps at the card's
+                // edge instead of running past it.
+                .flex_1()
                 .min_w_0()
                 .child(content),
         )
+        .into_any_element()
+}
+
+/// Text that takes a line's whole width and wraps at the card's edge (a plan, an answer).
+fn wrapped(text: String, color: gpui::Hsla) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .whitespace_normal()
+        .text_color(color)
+        .child(text)
         .into_any_element()
 }
 
@@ -1065,11 +1079,7 @@ pub(crate) fn list(
                     )
                     .child(switch),
             )
-            .child(line(
-                "Plan",
-                div().child(row.plan.clone()).into_any_element(),
-                t,
-            ));
+            .child(line("Plan", wrapped(row.plan.clone(), t.text_main), t));
         for f in &row.fields {
             let editing = page
                 .edit
@@ -1320,15 +1330,19 @@ pub(crate) fn list(
             };
         }
         let busy = testing || running.is_some();
-        if let Some((words, bad)) = page.results.get(&name).filter(|_| !busy) {
-            test_row = test_row.child(
-                div()
-                    .min_w_0()
-                    .text_color(if *bad { t.destructive } else { t.text_main })
-                    .child(words.clone()),
-            );
-        }
         card = card.child(line("", test_row.into_any_element(), t));
+        // The answer on its own full-width line, so a long one wraps inside the card instead
+        // of running past its edge beside the buttons.
+        if let Some((words, bad)) = page.results.get(&name).filter(|_| !busy) {
+            card = card.child(line(
+                "",
+                wrapped(
+                    words.clone(),
+                    if *bad { t.destructive } else { t.text_main },
+                ),
+                t,
+            ));
+        }
         out = out.child(card);
     }
     // Controls come and go (a Remove drops two): keep the keyboard on one that exists.
