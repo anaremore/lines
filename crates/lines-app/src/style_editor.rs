@@ -955,6 +955,26 @@ impl StyleEditor {
         }
     }
 
+    /// A clipboard key (`crate::field_clip`) on the open color picker's hex field
+    /// (`color_picker::Custom::clip`); nothing else takes one. Returns what it did and the text
+    /// to copy.
+    pub fn clip(
+        &mut self,
+        op: crate::field_clip::Clip,
+        pasted: Option<&str>,
+    ) -> (Outcome, Option<String>) {
+        if self.dropper || self.custom.is_none() {
+            return (Outcome::Nothing, None);
+        }
+        let mut copied = None;
+        let out = self.custom_event(|p| {
+            let (e, c) = p.clip(op, pasted);
+            copied = c;
+            e
+        });
+        (out, copied)
+    }
+
     /// A key. `text`: the typed character (no Ctrl/Alt/Cmd).
     pub fn key(&mut self, key: &str, shift: bool, text: Option<&str>) -> Outcome {
         if self.dropper {

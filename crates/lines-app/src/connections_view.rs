@@ -334,23 +334,26 @@ impl ConnPage {
         }
     }
 
-    /// A key while a field is typed: `Some` when Enter finishes it. Ctrl+V pastes.
+    /// A key while a field is typed: `Some` when Enter finishes it. Ctrl+V pastes; Ctrl+C and
+    /// Ctrl+X copy and cut a plain field (a secret never goes to the clipboard).
     pub(crate) fn key(&mut self, ev: &KeyDownEvent, cx: &App) -> Option<Commit> {
         let k = &ev.keystroke;
         let m = k.modifiers;
         let edit = self.edit.as_mut()?;
+        let secret = edit.field.kind == FieldKind::Secret;
+        if crate::field_clip::with(k, cx, |op, pasted| {
+            if secret && op != crate::field_clip::Clip::Paste {
+                return None;
+            }
+            crate::field_clip::apply(&mut edit.buf, op, pasted, usize::MAX, |_| true)
+        }) {
+            return None;
+        }
         match k.key.as_str() {
             "enter" => return self.finish(),
             "escape" => self.edit = None,
             "backspace" => {
                 edit.buf.pop();
-            }
-            "v" if (m.control || m.platform) && !m.alt => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    // One line: a pasted key often carries a newline; no control characters.
-                    edit.buf
-                        .extend(text.trim().chars().filter(|c| !c.is_control()));
-                }
             }
             _ => {
                 if let Some(c) = k.key_char.as_deref().filter(|_| !m.control && !m.alt) {

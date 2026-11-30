@@ -183,6 +183,11 @@ impl PickerUi {
         };
         self.error = None;
         let entries = &self.entries;
+        if crate::field_clip::with(k, cx, |op, pasted| {
+            p.clip(op, pasted, entries, settings(cx))
+        }) {
+            return PickerKey::Handled;
+        }
         match k.key.as_str() {
             "escape" => self.picker = None,
             "enter" => return self.confirm(today, availability),

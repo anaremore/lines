@@ -370,6 +370,23 @@ impl Editor {
         self.units = units;
     }
 
+    /// What the cell being typed takes: at most so many characters, each one `allow` takes (a
+    /// stop or target a number, a name any text).
+    fn limits(&self) -> (usize, fn(char) -> bool) {
+        if self.field == Field::Name {
+            (24, |_| true)
+        } else {
+            (12, |c| c.is_ascii_digit() || c == '.')
+        }
+    }
+
+    /// A clipboard key (`crate::field_clip`) on the cell being typed. Returns the text to
+    /// copy, if any.
+    pub fn clip(&mut self, op: crate::field_clip::Clip, pasted: Option<&str>) -> Option<String> {
+        let (max, allow) = self.limits();
+        crate::field_clip::apply(self.cell()?, op, pasted, max, allow)
+    }
+
     fn cell(&mut self) -> Option<&mut String> {
         let f = self.field;
         self.rows.get_mut(self.row).map(|r| match f {
@@ -510,11 +527,10 @@ impl Editor {
                 let Some(t) = typed.filter(|t| !t.chars().any(char::is_control)) else {
                     return EditorKey::Ignored;
                 };
-                let numeric = self.field != Field::Name;
-                if numeric && !t.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                let (limit, allow) = self.limits();
+                if !t.chars().all(allow) {
                     return EditorKey::Ignored;
                 }
-                let limit = if numeric { 12 } else { 24 };
                 if let Some(c) = self.cell()
                     && c.chars().count() < limit
                 {
@@ -731,6 +747,22 @@ mod tests {
         );
         let back: BracketSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn editor_cells_take_the_clipboard_keys() {
+        use crate::field_clip::Clip;
+        let es = p(catalog::ES);
+        let presets = presets_for(&BracketSettings::new(), "paper", "ES");
+        let mut e = Editor::new(&es, BracketUnits::Points, &presets);
+        // A stop takes a pasted number's digits and point.
+        assert_eq!(e.clip(Clip::Cut, None), Some("2".into()));
+        e.clip(Clip::Paste, Some("3.25 pt\n"));
+        assert_eq!(e.rows[0].stop, "3.25");
+        e.field = Field::Name;
+        e.clip(Clip::Paste, Some(&"runner ".repeat(10)));
+        assert_eq!(e.rows[0].name.chars().count(), 24);
+        assert_eq!(e.clip(Clip::Copy, None).map(|s| s.len()), Some(24));
     }
 
     #[test]

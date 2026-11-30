@@ -683,6 +683,22 @@ impl Picker {
         self.research(entries, settings, None);
     }
 
+    /// A clipboard key (`crate::field_clip`) on the search. Returns the text to copy, if any.
+    pub fn clip(
+        &mut self,
+        op: crate::field_clip::Clip,
+        pasted: Option<&str>,
+        entries: &[Entry],
+        settings: &Settings,
+    ) -> Option<String> {
+        let before = self.query.clone();
+        let out = crate::field_clip::apply(&mut self.query, op, pasted, usize::MAX, |_| true);
+        if self.query != before {
+            self.research(entries, settings, None);
+        }
+        out
+    }
+
     pub fn backspace(&mut self, entries: &[Entry], settings: &Settings) {
         if self.query.pop().is_some() {
             self.research(entries, settings, None);

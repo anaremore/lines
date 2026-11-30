@@ -189,6 +189,21 @@ impl TagEditor {
         }
     }
 
+    /// A clipboard key (`crate::field_clip`) on the field being typed: the tag being typed or
+    /// the note. Returns the text to copy, if any.
+    pub fn clip(&mut self, op: crate::field_clip::Clip, pasted: Option<&str>) -> Option<String> {
+        let (text, max) = match self.field {
+            Field::Tags => (&mut self.input, MAX_TAG_CHARS),
+            Field::Note => (&mut self.note, MAX_NOTE_CHARS),
+        };
+        let before = text.len();
+        let out = crate::field_clip::apply(text, op, pasted, max, |_| true);
+        if self.field == Field::Note && self.note.len() != before {
+            self.note_typed = true;
+        }
+        out
+    }
+
     /// A key (`key` as GPUI names it; `typed`: the character it types, if any).
     pub fn key(&mut self, key: &str, typed: Option<&str>) -> TagKey {
         match (key, self.field) {
@@ -286,6 +301,26 @@ mod tests {
             let c = c.to_string();
             e.key(&c, Some(&c));
         }
+    }
+
+    /// Ctrl+V pastes into the field being typed (a tag, then the note after Tab); Ctrl+X cuts.
+    #[test]
+    fn the_clipboard_keys_edit_the_field_being_typed() {
+        use crate::field_clip::Clip;
+        let t = trade("a", &[], "");
+        let mut e = TagEditor::new("Tags".into(), &[&t], &[]);
+        e.clip(Clip::Paste, Some("breakout, A+\nignored"));
+        let TagKey::Changed(edits) = e.key("enter", None) else {
+            panic!("saved")
+        };
+        assert_eq!(edits[0].tags, ["breakout", "A+"]);
+        e.key("tab", None);
+        e.clip(Clip::Paste, Some("held through news"));
+        assert_eq!(e.clip(Clip::Copy, None), Some("held through news".into()));
+        let TagKey::Close(edits) = e.key("escape", None) else {
+            panic!("the pasted note saves")
+        };
+        assert_eq!(edits[0].note, "held through news");
     }
 
     /// One trade: Enter adds (commas split), Backspace on an empty input removes the last chip,

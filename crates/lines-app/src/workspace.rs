@@ -188,6 +188,11 @@ pub struct Workspace {
 
 impl gpui::Global for Workspace {}
 
+/// The most characters a workspace or tab name takes in its prompt.
+const MAX_PROMPT_NAME: usize = 40;
+/// The most characters Go to takes.
+const MAX_GO_TO: usize = 24;
+
 impl Workspace {
     pub fn new(env: PaneEnv) -> Workspace {
         Workspace {
@@ -3087,6 +3092,11 @@ impl WindowView {
         }
         match self.prompt.as_mut() {
             Some(Prompt::SaveAs { text, error } | Prompt::RenameTab { text, error, .. }) => {
+                if crate::field_clip::key(k, text, MAX_PROMPT_NAME, |_| true, cx) {
+                    *error = None;
+                    cx.notify();
+                    return;
+                }
                 match key {
                     "backspace" => {
                         text.pop();
@@ -3095,7 +3105,7 @@ impl WindowView {
                     _ => {
                         if let Some(c) = k.key_char.as_deref().filter(|_| {
                             !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform
-                        }) && text.chars().count() < 40
+                        }) && text.chars().count() < MAX_PROMPT_NAME
                         {
                             text.push_str(c);
                             *error = None;
@@ -3118,6 +3128,10 @@ impl WindowView {
                 "up" => *selected = (*selected + items.len().max(1) - 1) % items.len().max(1),
                 _ => {}
             },
+            Some(Prompt::GoTo { text, error }) if crate::field_clip::Clip::of(k).is_some() => {
+                crate::field_clip::key(k, text, MAX_GO_TO, |_| true, cx);
+                *error = None;
+            }
             Some(Prompt::GoTo { text, error }) => match key {
                 "backspace" => {
                     text.pop();
@@ -3126,7 +3140,7 @@ impl WindowView {
                 _ => {
                     if let Some(c) = k.key_char.as_deref().filter(|_| {
                         !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform
-                    }) && text.chars().count() < 24
+                    }) && text.chars().count() < MAX_GO_TO
                     {
                         text.push_str(c);
                         *error = None;
@@ -3142,6 +3156,16 @@ impl WindowView {
                 recall,
             }) => {
                 let n = shown.len().max(1);
+                let before = query.clone();
+                if crate::field_clip::key(k, query, usize::MAX, |_| true, cx) {
+                    if *query != before {
+                        recall.edited();
+                        *shown = palette_rank(items, query, history);
+                        *selected = 0;
+                    }
+                    cx.notify();
+                    return;
+                }
                 // ↑ on the first row of an empty palette (or of a recalled query) recalls an
                 // older query; otherwise ↑↓ move the selection.
                 use crate::palette_rank::Up;

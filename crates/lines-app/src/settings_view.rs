@@ -1523,6 +1523,10 @@ impl SettingsWindow {
             return;
         };
         let list = *list;
+        if crate::field_clip::with(k, cx, |op, pasted| p.clip(op, pasted)) {
+            cx.notify();
+            return;
+        }
         match p.key(k.key.as_str(), k.key_char.as_deref()) {
             search_list::PickKey::Typing | search_list::PickKey::Ignored => {}
             search_list::PickKey::Cancel => self.list_pick = None,
@@ -1694,6 +1698,10 @@ impl SettingsWindow {
         let Some(d) = self.drop.as_mut() else {
             return;
         };
+        if crate::field_clip::with(k, cx, |op, pasted| d.list.clip(op, pasted)) {
+            cx.notify();
+            return;
+        }
         let o = d
             .list
             .key(k.key.as_str(), k.key_char.as_deref(), Instant::now());
@@ -1730,6 +1738,11 @@ impl SettingsWindow {
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
+        if crate::field_clip::with(k, cx, |op, pasted| ed.clip(op, pasted)) {
+            self.editor_msg = None;
+            cx.notify();
+            return;
+        }
         match ed.key(
             k.key.as_str(),
             k.key_char.as_deref(),
@@ -1849,6 +1862,11 @@ impl SettingsWindow {
         let kind = sel.map(|i| schema::all()[i].kind);
         // A number being typed takes digits, Backspace, Enter and Esc.
         if let (Some(text), Some(i)) = (self.edit.as_mut(), sel) {
+            let number = |c: char| c.is_ascii_digit() || c == ',';
+            if crate::field_clip::key(k, text, usize::MAX, number, cx) {
+                cx.notify();
+                return;
+            }
             match key {
                 "enter" => {
                     let parsed = schema::parse_number(text);
@@ -1896,6 +1914,15 @@ impl SettingsWindow {
                 "y" if !m.control && !m.alt && !m.shift && !m.platform => self.confirm(cx),
                 "escape" => self.cancel_pending(),
                 _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        // The search: Ctrl+V pastes into it, Ctrl+C and Ctrl+X copy and cut it.
+        let query = self.query.clone();
+        if crate::field_clip::key(k, &mut self.query, usize::MAX, |_| true, cx) {
+            if self.query != query {
+                self.row = 0;
             }
             cx.notify();
             return;

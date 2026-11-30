@@ -1248,6 +1248,83 @@ fn a_sources_own_settings() {
     assert_eq!(m.typing, None);
 }
 
+/// Ctrl+V, Ctrl+C and Ctrl+X on a source's text field (the owner couldn't paste a service
+/// URL): a paste types the clipboard's first line at the end of what's typed, and on the field
+/// under the cursor starts typing it; a copy takes the typed text, or the value shown; a cut
+/// empties what's typed. Elsewhere they edit the catalog search and a template's name.
+#[test]
+fn the_clipboard_keys_on_a_sources_field() {
+    use crate::field_clip::Clip;
+    use lines_feed::levels::demo::{DemoLevels, key};
+    let set = StudySet::default();
+    let mut src = sources();
+    src[0].plugin = crate::plugin_settings::rows(&DemoLevels, None);
+    let mut m = StudyMenu {
+        editing: Some(StudyRef::Levels("demo".into())),
+        ..StudyMenu::default()
+    };
+    let items = m.items(&input(&set, &src, &[]));
+    let url = labels(&items)
+        .iter()
+        .position(|s| s.starts_with("  Feed URL"))
+        .unwrap();
+    m.cursor = url;
+    // Not typing: a copy takes the value shown, a cut changes nothing.
+    assert_eq!(
+        m.clip(&items, Clip::Copy, None),
+        Some("http://127.0.0.1:7878".into())
+    );
+    assert_eq!(m.clip(&items, Clip::Cut, None), None);
+    assert_eq!(m.typing, None);
+    // A paste starts typing the field and pastes after its text (as typing would).
+    assert_eq!(m.clip(&items, Clip::Paste, Some("/v2\r\nsecond\r\n")), None);
+    let typed = |m: &StudyMenu| m.typing.as_ref().map(|t| t.buf.clone());
+    assert_eq!(typed(&m).as_deref(), Some("http://127.0.0.1:7878/v2"));
+    // A cut empties it onto the clipboard; a paste replaces nothing more than that.
+    assert_eq!(
+        m.clip(&items, Clip::Cut, None),
+        Some("http://127.0.0.1:7878/v2".into())
+    );
+    assert_eq!(typed(&m).as_deref(), Some(""));
+    // An empty clipboard, or a blank one, pastes nothing.
+    m.clip(&items, Clip::Paste, None);
+    m.clip(&items, Clip::Paste, Some("\n \n"));
+    assert_eq!(typed(&m).as_deref(), Some(""));
+    m.clip(&items, Clip::Paste, Some("  https://levels.example/feed\n"));
+    assert_eq!(
+        m.clip(&items, Clip::Copy, None),
+        Some("https://levels.example/feed".into())
+    );
+    assert_eq!(
+        m.key(&items, "enter", None),
+        Some(MenuCmd::Plugin(PluginCmd::Set {
+            source: "demo".into(),
+            key: key::FEED_URL,
+            value: "https://levels.example/feed".into()
+        }))
+    );
+    // Capped as typing is.
+    m.local(MenuCmd::Plugin(PluginCmd::Edit {
+        source: "demo".into(),
+        key: key::FEED_URL,
+        text: String::new(),
+    }));
+    m.clip(&items, Clip::Paste, Some(&"a".repeat(500)));
+    assert_eq!(typed(&m).map(|b| b.chars().count()), Some(MAX_TYPED));
+    m.typing = None;
+    // A template's name.
+    m.naming = Some("Morn".into());
+    m.clip(&items, Clip::Paste, Some("ing\nx"));
+    assert_eq!(m.naming.as_deref(), Some("Morning"));
+    m.naming = None;
+    // Off a field: the catalog search.
+    m.cursor = 0;
+    m.clip(&items, Clip::Paste, Some("vwap\n"));
+    assert_eq!(m.query, "vwap");
+    assert_eq!(m.clip(&items, Clip::Cut, None), Some("vwap".into()));
+    assert_eq!(m.query, "");
+}
+
 /// An open list follows its item when lines are added above it (a level source learns a kind
 /// while the list is open): still open, on the same setting.
 #[test]

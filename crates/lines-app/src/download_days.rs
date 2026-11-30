@@ -338,6 +338,38 @@ impl Model {
         self.focus = fs[if back { (i + n - 1) % n } else { (i + 1) % n }];
     }
 
+    /// A clipboard key (`crate::field_clip`) on the text field in focus: a paste types the
+    /// clipboard's first line as typing would (its characters filtered, capped); a copy takes the
+    /// field, a cut empties it. Returns the text to copy, if any.
+    pub fn clip(&mut self, op: crate::field_clip::Clip, pasted: Option<&str>) -> Option<String> {
+        use crate::field_clip::Clip;
+        if !self.focus.is_text() {
+            return None;
+        }
+        let text = self.value(self.focus);
+        match op {
+            Clip::Paste => {
+                if let Some(p) = pasted {
+                    self.type_text(crate::field_clip::first_line(p));
+                }
+                None
+            }
+            Clip::Copy => (!text.is_empty()).then_some(text),
+            Clip::Cut => {
+                if self.busy() || text.is_empty() {
+                    return (!text.is_empty()).then_some(text);
+                }
+                match self.focus {
+                    Field::Symbol => self.symbol.clear(),
+                    Field::From => self.from.clear(),
+                    _ => self.to.clear(),
+                }
+                self.edited();
+                Some(text)
+            }
+        }
+    }
+
     pub fn type_text(&mut self, s: &str) {
         if self.busy() || !self.focus.is_text() {
             return;
