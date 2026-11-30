@@ -120,6 +120,33 @@ impl FieldKind {
     }
 }
 
+/// A button a source adds to its card in Settings › Connections (Connect, Disconnect, fetching
+/// a server list): the public app draws it and does the generic part of its [`ActionKind`],
+/// and the connector does its own part in [`SourceExtension::run_action`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SourceAction {
+    /// Stable key, unique within the source (`connect`): what `run_action` is given.
+    pub key: &'static str,
+    /// What the button says ("Refresh systems").
+    pub label: &'static str,
+    pub kind: ActionKind,
+}
+
+/// What the app does around a [`SourceAction`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    /// Start the source again: the connector's action first (clearing whatever stops it
+    /// logging in on its own, such as a refused login's block), then the app forgets this
+    /// run's refusal or disconnect and makes one connection attempt, as Test does.
+    Connect,
+    /// Stop the source for this run: panes on it move to the next source that has their symbol
+    /// (as after a refused login), so its connections close; then the connector's action.
+    /// Connect starts it again.
+    Disconnect,
+    /// The connector's action alone (fetch a list it offers), its words shown on the card.
+    Run,
+}
+
 /// A logo a connector must show while Lines shows its data or is connected to it (a vendor's
 /// attribution terms): PNG bytes the connector embeds, one for dark themes and one for light,
 /// and the words that stand for it (its alt text).
@@ -308,6 +335,18 @@ pub trait SourceExtension: Send + Sync + 'static {
     /// a recording made from it).
     fn attribution(&self) -> Option<Attribution> {
         None
+    }
+    /// Buttons for this source's card in Settings › Connections ([`SourceAction`]). Cheap: no
+    /// I/O (called while drawing).
+    fn actions(&self) -> Vec<SourceAction> {
+        Vec::new()
+    }
+    /// Do the connector's part of the action `key` (one of [`Self::actions`]). Called on a
+    /// worker thread, never the UI's, and only when the user presses its button, so it may
+    /// block and do I/O (fetch a server list); never on its own. `Ok(words)`: shown on the
+    /// card (empty: nothing); `Err`: shown as a failure, in plain words.
+    fn run_action(&self, key: &str) -> Result<String> {
+        bail!("{} has no action {key:?}", self.name())
     }
 }
 

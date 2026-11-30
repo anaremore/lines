@@ -446,6 +446,9 @@ pub fn check_shot(section: &str, set: &[String]) -> anyhow::Result<()> {
     for s in set.iter().filter(|s| {
         !s.starts_with("account=")
             && !s.starts_with(CONN_OPEN)
+            && !s.starts_with(CONN_SECRET)
+            && !s.starts_with(CONN_REFUSE)
+            && !s.starts_with(CONN_PRESS)
             && *s != "trading.brackets=edit"
             && !s.starts_with("keys:")
             && !s.starts_with("groups:")
@@ -462,6 +465,21 @@ pub fn check_shot(section: &str, set: &[String]) -> anyhow::Result<()> {
 /// `--settings-set conn-open:SOURCE.KEY`: a source's option list open (Settings › Connections).
 #[cfg(feature = "screenshot")]
 const CONN_OPEN: &str = "conn-open:";
+
+/// `--settings-set conn-secret:SOURCE.KEY=VALUE`: a secret saved for a source, in the run's
+/// in-memory keychain (screenshots never use the user's).
+#[cfg(feature = "screenshot")]
+const CONN_SECRET: &str = "conn-secret:";
+
+/// `--settings-set conn-refuse:SOURCE=CODE:TEXT` (`_` for spaces): the source's login refused this run with that
+/// code and text, as its provider words it (`Provider::describe_error`).
+#[cfg(feature = "screenshot")]
+const CONN_REFUSE: &str = "conn-refuse:";
+
+/// `--settings-set conn-press:SOURCE.KEY`: one of a connector's buttons pressed (the app's part
+/// only: a screenshot never runs a connector's own action, which may do I/O).
+#[cfg(feature = "screenshot")]
+const CONN_PRESS: &str = "conn-press:";
 
 /// `--settings-set` infix after a list setting's key (`appearance.time_zone=list:Q`): its
 /// list, open, with the rest typed in it.
@@ -538,6 +556,60 @@ pub fn open_for_screenshot(
                     v.conn.toggle_open(src, f.key);
                 } else {
                     tracing::warn!("--settings-set {s}: no such source setting");
+                }
+                continue;
+            }
+            if let Some(at) = s.strip_prefix(CONN_SECRET) {
+                match at.split_once('=').and_then(|(f, val)| Some((f.split_once('.')?, val))) {
+                    Some(((src, key), val)) if crate::connections::memory_keychain() => {
+                        let field = crate::connections::rows()
+                            .into_iter()
+                            .filter(|r| r.name == src)
+                            .flat_map(|r| r.fields)
+                            .find(|f| f.key == key);
+                        match field {
+                            Some(f) => {
+                                if let Err(e) = crate::connections::set_secret(src, f.key, val) {
+                                    tracing::warn!("--settings-set {CONN_SECRET}: {e}");
+                                }
+                            }
+                            None => tracing::warn!("--settings-set {CONN_SECRET}{src}.{key}: no such field"),
+                        }
+                    }
+                    _ => tracing::warn!("--settings-set {CONN_SECRET}: SOURCE.KEY=VALUE, in-memory keychain only"),
+                }
+                continue;
+            }
+            if let Some(at) = s.strip_prefix(CONN_REFUSE) {
+                let parsed = at.split_once('=').and_then(|(src, rest)| {
+                    let (code, text) = rest.split_once(':')?;
+                    Some((src, code.parse::<u32>().ok()?, text))
+                });
+                match (parsed, crate::workspace::try_env(cx)) {
+                    (Some((src, code, text)), Some(env)) => {
+                        let e = lines_feed::provider::SessionError::LogonRejected {
+                            code,
+                            text: text.replace('_', " "),
+                        };
+                        let why = match lines_feed::extension::by_name(src) {
+                            Some(ext) => lines_feed::provider::error_text(&*ext.provider(), &e),
+                            None => e.to_string(),
+                        };
+                        env.sources.refuse(src, &why);
+                    }
+                    _ => tracing::warn!("--settings-set {s}: SOURCE=CODE:TEXT"),
+                }
+                continue;
+            }
+            if let Some(at) = s.strip_prefix(CONN_PRESS) {
+                let action = at.split_once('.').and_then(|(src, key)| {
+                    let row = crate::connections::rows().into_iter().find(|r| r.name == src)?;
+                    let a = row.actions.into_iter().find(|a| a.key == key)?;
+                    Some((src, a))
+                });
+                match action {
+                    Some((src, a)) => v.conn.press(src, a, false, cx),
+                    None => tracing::warn!("--settings-set {s}: no such source button"),
                 }
                 continue;
             }
@@ -1139,7 +1211,7 @@ impl SettingsWindow {
                     .await;
                 let alive = this.update(cx, |v, cx| {
                     v.check_answers(cx);
-                    if v.conn.tick() {
+                    if v.conn.tick(cx) {
                         cx.notify();
                     }
                     let r = Self::trading_revision(cx);
@@ -3727,6 +3799,7 @@ impl SettingsWindow {
                 crate::econ_refresh::refresh_now()
             }
             Action::Test(name) => self.conn.start_test(&name, cx),
+            Action::Press(name, a) => self.conn.press(&name, a, true, cx),
             Action::Save => {
                 if let Some(c) = self.conn.finish() {
                     self.conn_commit(c, cx);

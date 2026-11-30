@@ -362,6 +362,15 @@ fn connect_error(e: anyhow::Error) -> ConnectionError {
     }
 }
 
+/// A connection's end as people read it: a session error in its provider's words
+/// ([`Provider::describe_error`]), anything else as it is.
+fn shown(provider: &dyn Provider, e: &connection::ConnectionError) -> String {
+    match e {
+        connection::ConnectionError::Session(se) => provider::error_text(provider, se),
+        other => other.to_string(),
+    }
+}
+
 /// A live source refused the login (not a recording of one).
 fn refuses_logon(e: &connection::ConnectionError) -> bool {
     matches!(
@@ -520,7 +529,10 @@ pub async fn run_feed(
             Ok(s) => s,
             Err(e) => {
                 // The reason first: whoever sees the flag reads it.
-                store.set_status(FeedStatus::Failed(e.to_string()));
+                store.set_status(FeedStatus::Failed(provider::error_text(
+                    &*plan.provider,
+                    &e,
+                )));
                 if !is_replay && matches!(e, provider::SessionError::LogonRejected { .. }) {
                     store.set_logon_refused();
                 }
@@ -657,7 +669,7 @@ pub async fn run_feed(
             Err(e) if !e.is_retryable() || is_replay => {
                 tracing::error!("feed stopped: {e:#}");
                 // The reason first: whoever sees the flag reads it.
-                store.set_status(FeedStatus::Failed(e.to_string()));
+                store.set_status(FeedStatus::Failed(shown(&*plan.provider, &e)));
                 if !is_replay && refuses_logon(&e) {
                     store.set_logon_refused();
                 }
@@ -665,7 +677,7 @@ pub async fn run_feed(
             }
             other => {
                 let reason = match other {
-                    Err(e) => e.to_string(),
+                    Err(e) => shown(&*plan.provider, &e),
                     _ => "server closed the connection".to_string(),
                 };
                 // A connection that stayed up a while resets the backoff.
@@ -1054,6 +1066,67 @@ mod tests {
         let e = connect_error(anyhow::anyhow!("connection reset"));
         assert!(matches!(e, ConnectionError::Transport(_)));
         assert!(e.is_retryable());
+    }
+
+    /// A provider that words one error its own way (and leaves the rest as they are).
+    struct Worded;
+
+    impl Provider for Worded {
+        fn id(&self) -> &'static str {
+            "worded"
+        }
+        fn protocol(&self) -> String {
+            "worded-1".into()
+        }
+        fn capabilities(&self) -> lines_core::Capabilities {
+            lines_core::Capabilities::default()
+        }
+        fn supports(&self, _: &Product) -> bool {
+            false
+        }
+        fn new_session(
+            &self,
+            _: &Product,
+            _: Option<ContractKey>,
+        ) -> Result<Box<dyn provider::ProviderSession>, provider::SessionError> {
+            Err(provider::SessionError::Unavailable("never".into()))
+        }
+        fn describe_error(&self, e: &provider::SessionError) -> Option<String> {
+            match e {
+                provider::SessionError::LogonRejected { text, .. } => Some(format!(
+                    "The server refused this login: {text}. Check the account, then Connect."
+                )),
+                // Blank words never replace the error's own.
+                provider::SessionError::LoggedOff(_) => Some("  ".into()),
+                _ => None,
+            }
+        }
+    }
+
+    /// What panes, Settings › Connections and the footer show for a connection's end: a
+    /// session error in its provider's words when it has some, else the error as it is;
+    /// transport errors as they are.
+    #[test]
+    fn a_session_error_reads_in_its_providers_words() {
+        let refused = connection::ConnectionError::Session(provider::SessionError::LogonRejected {
+            code: 13,
+            text: "permission denied".into(),
+        });
+        assert_eq!(
+            shown(&Worded, &refused),
+            "The server refused this login: permission denied. Check the account, then Connect."
+        );
+        let off = provider::SessionError::LoggedOff("bye".into());
+        assert_eq!(provider::error_text(&Worded, &off), off.to_string());
+        let proto = provider::SessionError::Protocol("bad frame".into());
+        assert_eq!(
+            provider::error_text(&Worded, &proto),
+            "protocol error: bad frame"
+        );
+        let idle = connection::ConnectionError::Idle(Duration::from_secs(30));
+        assert_eq!(shown(&Worded, &idle), idle.to_string());
+        let t = connection::ConnectionError::Transport(anyhow::anyhow!("tls: handshake"));
+        assert_eq!(shown(&Worded, &t), "tls: handshake");
     }
 
     /// A live feed that finds its contract locked by a day being downloaded stores again once

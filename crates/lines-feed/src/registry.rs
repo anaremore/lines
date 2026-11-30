@@ -237,6 +237,85 @@ impl FeedRegistry {
         }
     }
 
+    /// Stop every running feed on this source ([`source_key`]) now, whoever watches it (a
+    /// disconnect from Settings › Connections): each closes its connection and its store ends
+    /// `Stopped`; the registry forgets them, so the next subscription starts a fresh feed.
+    /// How many it stopped.
+    pub fn stop_source(&self, source_key: &str) -> usize {
+        let held: Vec<Arc<Shared>> = {
+            let mut inner = self.inner.lock();
+            let keys: Vec<SubKey> = inner
+                .feeds
+                .keys()
+                .filter(|k| k.source == source_key)
+                .cloned()
+                .collect();
+            keys.iter()
+                .filter_map(|k| inner.feeds.remove(k))
+                .filter_map(|w| w.upgrade())
+                .collect()
+        };
+        for s in &held {
+            if let Some(h) = s.handle.lock().as_ref() {
+                h.request_stop();
+            }
+        }
+        // Dropped after the lock (a last reference runs `Shared::drop`, which takes it).
+        held.len()
+    }
+
+    /// Forget this source's feeds that have ended (`Failed`, such as a refused login, or
+    /// `Stopped`), whoever still watches them, so the next subscription starts a fresh feed
+    /// (Connect, after a refused login). Running ones are left alone. How many it forgot.
+    pub fn forget_ended(&self, source_key: &str) -> usize {
+        // Upgraded under the lock, read and dropped after it (a last reference runs
+        // `Shared::drop`, which takes the lock; a store's lock is never taken under it).
+        let mine: Vec<Arc<Shared>> = self
+            .inner
+            .lock()
+            .feeds
+            .iter()
+            .filter(|(k, _)| k.source == source_key)
+            .filter_map(|(_, w)| w.upgrade())
+            .collect();
+        let ended: Vec<&Arc<Shared>> = mine
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.store.read().status,
+                    crate::store::FeedStatus::Failed(_) | crate::store::FeedStatus::Stopped
+                )
+            })
+            .collect();
+        let mut inner = self.inner.lock();
+        let mut n = 0;
+        for s in ended {
+            // Only the entry that still is this feed (a fresh one may have replaced it).
+            if inner
+                .feeds
+                .get(&s.key)
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(s)))
+            {
+                inner.feeds.remove(&s.key);
+                n += 1;
+            }
+        }
+        drop(inner);
+        n
+    }
+
+    /// Whether this store is a feed the registry runs now (not one it stopped or forgot).
+    pub fn holds(&self, store: &Arc<crate::store::ChartStore>) -> bool {
+        let held: Vec<Arc<Shared>> = self
+            .inner
+            .lock()
+            .feeds
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        held.iter().any(|s| Arc::ptr_eq(&s.store, store))
+    }
+
     /// Feeds currently running.
     pub fn running(&self) -> usize {
         self.inner
@@ -331,6 +410,52 @@ mod tests {
         // Subscribing again starts a fresh feed.
         let d = reg.subscribe(mock(None)).unwrap();
         assert!(!Arc::ptr_eq(d.store(), &store));
+    }
+
+    /// A disconnect stops a source's feeds while panes still hold them: each ends `Stopped`,
+    /// other sources' feeds run on, and the next subscription starts a fresh feed.
+    #[test]
+    fn stopping_a_source_stops_its_feeds_however_many_watch() {
+        let reg = FeedRegistry::new();
+        // The mock serves ES only: the product and its front contract are two feeds.
+        let es = catalog::get(catalog::ES).unwrap();
+        let front = crate::front_month(&es, None).unwrap();
+        let a = reg.subscribe(mock(None)).unwrap();
+        let b = reg.subscribe(mock(Some(Target::Contract(front)))).unwrap();
+        assert!(!a.same_feed(&b));
+        wait_until(|| a.store().read().status == crate::store::FeedStatus::Live);
+        let key = source_key(&mock(None).source);
+        assert_eq!(
+            reg.stop_source("coinbase wss://elsewhere"),
+            0,
+            "not its source"
+        );
+        assert_eq!(reg.stop_source(&key), 2);
+        assert_eq!(reg.running(), 0, "forgotten, though panes hold them");
+        assert!(reg.stores_of(&key).is_empty());
+        for s in [&a, &b] {
+            wait_until(|| s.store().read().status == crate::store::FeedStatus::Stopped);
+        }
+        let again = reg.subscribe(mock(None)).unwrap();
+        assert!(!again.same_feed(&a), "a fresh feed");
+        assert_eq!(reg.running(), 1);
+        assert!(reg.holds(again.store()) && !reg.holds(a.store()));
+        drop((a, b));
+        assert_eq!(
+            reg.running(),
+            1,
+            "the old feeds' ends never drop the new one"
+        );
+        // Connect: ended feeds are forgotten (a fresh one starts), running ones kept.
+        assert_eq!(reg.forget_ended(&key), 0, "it is running");
+        // The feed ends on its own (as a refused login's does) while a pane still holds it.
+        again.0.handle.lock().as_ref().unwrap().request_stop();
+        wait_until(|| again.store().read().status == crate::store::FeedStatus::Stopped);
+        assert!(reg.holds(again.store()), "held until Connect forgets it");
+        assert_eq!(reg.forget_ended(&key), 1);
+        assert!(!reg.holds(again.store()));
+        let fresh = reg.subscribe(mock(None)).unwrap();
+        assert!(!fresh.same_feed(&again));
     }
 
     /// "Start recording" on a running feed: it reconnects once with a recorder, so the file

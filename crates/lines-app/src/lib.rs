@@ -816,7 +816,10 @@ struct Cli {
     settings_search: Option<String>,
     /// Screenshot: change settings in the window first, as the trader would (`KEY=VALUE`:
     /// a number, `on`/`off`, or a choice's position from 0). A loosened guardrail shows its
-    /// confirmation. `conn-open:SOURCE.KEY` opens a source's option list on Connections.
+    /// confirmation. `conn-open:SOURCE.KEY` opens a source's option list on Connections;
+    /// `conn-secret:SOURCE.KEY=VALUE` saves a secret in the run's in-memory keychain;
+    /// `conn-refuse:SOURCE=CODE:TEXT` shows the source's login refused (in its provider's
+    /// words); `conn-press:SOURCE.KEY` presses a connector's button (the app's part only).
     /// Repeatable.
     #[arg(long, requires = "settings")]
     settings_set: Vec<String>,

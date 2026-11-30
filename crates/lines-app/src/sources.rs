@@ -51,9 +51,28 @@ pub struct Sources {
     entries: Vec<SourceEntry>,
     /// `--source` limited the run to one source: every pane uses it (as before).
     limited: bool,
-    /// Sources whose login was refused this run, with the provider's reason (shared by the
-    /// clones panes hold).
-    refused: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Sources stopped this run, their login refused (with the provider's reason) or
+    /// disconnected from Settings › Connections (shared by the clones panes hold).
+    refused: std::sync::Arc<std::sync::Mutex<Vec<(String, Stop)>>>,
+}
+
+/// Why a source lost every choice this run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stop {
+    /// Its login was refused, with the provider's reason.
+    Refused(String),
+    /// Disconnected from Settings › Connections (Connect starts it again).
+    Disconnected,
+}
+
+/// Counts disconnects (one atomic load per pane per tick: a pane on a source just
+/// disconnected moves off it).
+static DISCONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many disconnects and connects this run has had (a pane re-checks its source when it
+/// changes).
+pub fn disconnects() -> u64 {
+    DISCONNECTS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Why a pane can't open on any source (its target and the reason, for the pane).
@@ -72,22 +91,54 @@ impl Sources {
     }
 
     /// The source refused its login (`why`: the provider's reason): it loses every choice this
-    /// run. `true` the first time.
+    /// run. `true` the first time (a disconnected source keeps saying so).
     pub fn refuse(&self, name: &str, why: &str) -> bool {
         let mut r = self.refused_list();
         if r.iter().any(|(n, _)| n == name) {
             return false;
         }
-        r.push((name.to_owned(), why.to_owned()));
+        r.push((name.to_owned(), Stop::Refused(why.to_owned())));
         true
     }
 
     /// Why the source's login was refused this run (`None`: it wasn't).
     pub fn refusal(&self, name: &str) -> Option<String> {
+        self.refused_list().iter().find_map(|(n, stop)| match stop {
+            Stop::Refused(why) if n == name => Some(why.clone()),
+            _ => None,
+        })
+    }
+
+    /// Disconnect the source for this run (Settings › Connections): it loses every choice, as
+    /// after a refused login, and panes on it move off it. `true` if it wasn't already.
+    pub fn disconnect(&self, name: &str) -> bool {
+        let mut r = self.refused_list();
+        if r.iter().any(|(n, s)| n == name && *s == Stop::Disconnected) {
+            return false;
+        }
+        r.retain(|(n, _)| n != name);
+        r.push((name.to_owned(), Stop::Disconnected));
+        DISCONNECTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        true
+    }
+
+    /// Whether the source was disconnected this run.
+    pub fn disconnected(&self, name: &str) -> bool {
         self.refused_list()
             .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, why)| why.clone())
+            .any(|(n, s)| n == name && *s == Stop::Disconnected)
+    }
+
+    /// Connect pressed: forget the source's refused login or disconnect, so it can be chosen
+    /// again, and have every pane re-check its source (a pane on a feed the registry dropped
+    /// starts again). `true` if there was one to forget.
+    pub fn forget(&self, name: &str) -> bool {
+        let mut r = self.refused_list();
+        let before = r.len();
+        r.retain(|(n, _)| n != name);
+        let forgot = r.len() != before;
+        DISCONNECTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        forgot
     }
 
     /// The run's source a feed config is on (by the registry's key).
@@ -99,7 +150,7 @@ impl Sources {
             .map(|e| e.name.as_str())
     }
 
-    fn refused_list(&self) -> std::sync::MutexGuard<'_, Vec<(String, String)>> {
+    fn refused_list(&self) -> std::sync::MutexGuard<'_, Vec<(String, Stop)>> {
         self.refused
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -309,9 +360,20 @@ pub struct Pick {
     own_name: Option<String>,
     /// Sources whose login was refused this run (they lose the tag to another serving).
     refused: Vec<String>,
+    /// Of those, the ones disconnected from Settings rather than refused (the tag's words).
+    disconnected: Vec<String>,
 }
 
 impl Pick {
+    /// A refused source as the tag names it: its login refused, or disconnected.
+    fn stopped_label(&self, name: &str) -> String {
+        if self.disconnected.iter().any(|n| n == name) {
+            format!("{}: disconnected", source_label(name))
+        } else {
+            refused_label(name)
+        }
+    }
+
     /// Only the pane's own source (a run `--source` limits, and tests).
     pub fn one(own: &Availability) -> Pick {
         Pick {
@@ -319,6 +381,7 @@ impl Pick {
             others: Vec::new(),
             own_name: None,
             refused: Vec::new(),
+            disconnected: Vec::new(),
         }
     }
 
@@ -357,8 +420,8 @@ impl Pick {
         let passed = serving[..chosen.unwrap_or(serving.len())].first();
         match (chosen.map(|i| serving[i]), passed) {
             (Some(n), None) => Some(source_label(n)),
-            (Some(n), Some(r)) => Some(format!("{} ({})", source_label(n), refused_label(r))),
-            (None, r) => r.map(|r| refused_label(r)),
+            (Some(n), Some(r)) => Some(format!("{} ({})", source_label(n), self.stopped_label(r))),
+            (None, r) => r.map(|r| self.stopped_label(r)),
         }
     }
 }
@@ -436,6 +499,12 @@ pub fn pick(feed: &crate::feeds::PaneFeed, cx: &gpui::App) -> Pick {
             .iter()
             .map(|(n, _)| n.clone())
             .collect(),
+        disconnected: sources
+            .refused_list()
+            .iter()
+            .filter(|(_, s)| *s == Stop::Disconnected)
+            .map(|(n, _)| n.clone())
+            .collect(),
     }
 }
 
@@ -467,8 +536,18 @@ pub fn off_refused(
             source_label(&name)
         );
     }
+    move_off(&name, feed, sources, cx)
+}
+
+/// The pane's feed for the next source serving its symbol, off `name` (`None`: it stays).
+fn move_off(
+    name: &str,
+    feed: &crate::feeds::PaneFeed,
+    sources: &Sources,
+    cx: &gpui::App,
+) -> Option<crate::feeds::PaneFeed> {
     let target = feed.target_doc.as_ref()?.to_target().ok()?;
-    let entry = sources.for_pick(&name, &target)?;
+    let entry = sources.for_pick(name, &target)?;
     if entry.name == name {
         return None;
     }
@@ -476,6 +555,65 @@ pub fn off_refused(
     feed.retarget_on(&registry, entry, target)
         .inspect_err(|e| tracing::warn!("moving a pane off {name}: {e:#}"))
         .ok()
+}
+
+/// After a disconnect or a Connect (Settings › Connections, [`disconnects`] changed): the
+/// pane's new feed. A pane on a disconnected source moves to the next source serving its
+/// symbol, as after a refused login; one whose feed the registry no longer runs (a disconnect
+/// stopped it, or Connect forgot it after a refused login: no other source has its symbol, or
+/// `--source` limits the run) starts again on its source once that is connected. `None`: it
+/// stays as it is.
+pub fn after_disconnects(
+    feed: &crate::feeds::PaneFeed,
+    cx: &gpui::App,
+) -> Option<crate::feeds::PaneFeed> {
+    let env = crate::workspace::try_env(cx)?;
+    let sources = &env.sources;
+    let name = sources.name_of(&feed.config.source)?.to_owned();
+    let registry = crate::feeds::Feeds::registry(cx);
+    match pane_after(
+        sources,
+        &name,
+        feed.sub.is_some(),
+        registry.holds(feed.store()),
+    ) {
+        After::Stay => None,
+        After::MoveOff => move_off(&name, feed, sources, cx),
+        After::Restart => {
+            let target = feed.target_doc.as_ref()?.to_target().ok()?;
+            let entry = sources.get(&name)?;
+            feed.retarget_on(&registry, entry, target)
+                .inspect_err(|e| tracing::warn!("starting a pane on {name} again: {e:#}"))
+                .ok()
+        }
+    }
+}
+
+/// What a pane does after a disconnect or a Connect ([`after_disconnects`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum After {
+    Stay,
+    /// Its source is disconnected: to the next source serving its symbol.
+    MoveOff,
+    /// Its feed is no longer run by the registry (stopped, or forgotten by Connect) and its
+    /// source is connected again: the same symbol on the same source.
+    Restart,
+}
+
+/// [`after_disconnects`]' choice for a pane on `name` (`has_feed`: it has a subscription,
+/// not an unavailable pane; `held`: the registry still runs that feed).
+fn pane_after(sources: &Sources, name: &str, has_feed: bool, held: bool) -> After {
+    if sources.disconnected(name) {
+        return if sources.limited() {
+            After::Stay
+        } else {
+            After::MoveOff
+        };
+    }
+    if !has_feed || held || sources.refused(name) {
+        return After::Stay;
+    }
+    After::Restart
 }
 
 /// Switch a pane to `target`: on its own source if that serves it, else on the first source
@@ -768,6 +906,123 @@ mod tests {
         )
     }
 
+    /// Settings › Connections' Disconnect: the source loses every choice (as a refused one
+    /// does), the picker's tag says it was disconnected, and panes see the change; Connect
+    /// forgets it, and a refused login too.
+    #[test]
+    fn a_disconnected_source_loses_every_choice_until_connect() {
+        let mock = |name: &str, seed| {
+            entry(
+                name,
+                lines_feed::Source::CqgMock(lines_feed::cqg::mock::MockConfig {
+                    seed,
+                    ..Default::default()
+                }),
+            )
+        };
+        let s = Sources::new(vec![mock("acme", 11), mock("other", 12)], false);
+        let es = doc(catalog::ES);
+        let es_t = Target::Product(catalog::ES);
+        assert_eq!(s.for_pane(None, Some(&es)).unwrap().name, "acme");
+        let seen = disconnects();
+        assert!(s.disconnect("acme"));
+        assert!(!s.disconnect("acme"), "once");
+        assert!(disconnects() > seen, "panes re-check their source");
+        assert!(s.disconnected("acme") && s.refused("acme"));
+        assert_eq!(s.refusal("acme"), None, "not a refused login");
+        assert!(!s.refuse("acme", "later"), "it stays disconnected");
+        assert!(!s.disconnected("other"));
+        assert_eq!(s.for_pane(None, Some(&es)).unwrap().name, "other");
+        assert_eq!(s.for_pane(Some("acme"), Some(&es)).unwrap().name, "other");
+        assert_eq!(s.for_pick("acme", &es_t).unwrap().name, "other");
+        let avail = |n: &str| s.get(n).unwrap().availability.clone();
+        let p = Pick {
+            own: avail("acme"),
+            others: vec![("other".into(), avail("other"))],
+            own_name: Some("acme".into()),
+            refused: vec!["acme".into()],
+            disconnected: vec!["acme".into()],
+        };
+        assert_eq!(p.tag(&es_t).as_deref(), Some("Other (Acme: disconnected)"));
+        // Connect: chosen again.
+        let seen = disconnects();
+        assert!(s.forget("acme"));
+        assert!(disconnects() > seen);
+        assert!(!s.refused("acme") && !s.disconnected("acme"));
+        assert_eq!(s.for_pane(None, Some(&es)).unwrap().name, "acme");
+        let seen = disconnects();
+        assert!(!s.forget("acme"), "nothing to forget");
+        assert!(
+            disconnects() > seen,
+            "panes re-check all the same (a limited run's)"
+        );
+        // A refused source can be disconnected (no reason left), and Connect forgets either.
+        assert!(s.refuse("acme", "permission denied"));
+        assert!(s.disconnect("acme"));
+        assert_eq!(s.refusal("acme"), None);
+        assert!(s.forget("acme"));
+        assert!(s.refuse("acme", "permission denied"));
+        assert!(s.forget("acme"));
+        assert_eq!(s.refusal("acme"), None);
+    }
+
+    /// Disconnect, then Connect, against a feed a pane holds (the registry and the sources
+    /// together): the disconnect stops the feed and moves the pane off (or, limited, leaves
+    /// it); Connect then starts it again, once; a feed still running, or a refused source's,
+    /// is left alone.
+    #[test]
+    fn disconnect_then_connect_restarts_a_held_feed_once() {
+        let mock = |name: &str, seed| {
+            entry(
+                name,
+                lines_feed::Source::CqgMock(lines_feed::cqg::mock::MockConfig {
+                    seed,
+                    ..Default::default()
+                }),
+            )
+        };
+        let registry = lines_feed::registry::FeedRegistry::new();
+        let acme = mock("acme", 21);
+        let key = lines_feed::registry::source_key(&acme.base.source);
+        let sub = registry.subscribe(acme.base.clone()).unwrap();
+        for limited in [false, true] {
+            let s = Sources::new(vec![acme.clone(), mock("other", 22)], limited);
+            assert_eq!(
+                pane_after(&s, "acme", true, registry.holds(sub.store())),
+                After::Stay,
+                "running and connected: nothing to do"
+            );
+            assert!(s.disconnect("acme"));
+            let want = if limited { After::Stay } else { After::MoveOff };
+            assert_eq!(pane_after(&s, "acme", true, true), want);
+            s.forget("acme");
+        }
+        let s = Sources::new(vec![acme.clone(), mock("other", 22)], true);
+        s.disconnect("acme");
+        assert_eq!(registry.stop_source(&key), 1);
+        let held = registry.holds(sub.store());
+        assert!(!held);
+        assert_eq!(
+            pane_after(&s, "acme", true, held),
+            After::Stay,
+            "still disconnected"
+        );
+        // Connect: forgotten, so the pane starts its feed again; after that it is held.
+        s.forget("acme");
+        assert_eq!(pane_after(&s, "acme", true, held), After::Restart);
+        let again = registry.subscribe(acme.base.clone()).unwrap();
+        assert_eq!(
+            pane_after(&s, "acme", true, registry.holds(again.store())),
+            After::Stay,
+            "once"
+        );
+        // A refused source's dropped feed, or a pane with no feed, stays.
+        s.refuse("acme", "permission denied");
+        assert_eq!(pane_after(&s, "acme", true, false), After::Stay);
+        s.forget("acme");
+        assert_eq!(pane_after(&s, "acme", false, false), After::Stay);
+    }
+
     /// The owner's run (2026-11-10): Rithmic first, its test login refused ("logon rejected
     /// (code 13) permission denied"), so ES panes showed nothing though Databento has ES. A
     /// refused source loses every choice to the next serving the symbol, saved or not.
@@ -817,6 +1072,7 @@ mod tests {
                 .collect(),
             own_name: Some(own.to_owned()),
             refused: refused.iter().map(|n| (*n).to_owned()).collect(),
+            disconnected: Vec::new(),
         };
         let fell = Some("Databento (Rithmic: login refused)");
         assert_eq!(pick("rithmic", &["rithmic"]).tag(&es_t).as_deref(), fell);
@@ -872,6 +1128,7 @@ mod tests {
             )],
             own_name: Some("mock".into()),
             refused: Vec::new(),
+            disconnected: Vec::new(),
         };
         let btc = Target::Product(catalog::BTC_USD);
         let es = Target::Product(catalog::ES);
