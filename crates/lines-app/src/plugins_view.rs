@@ -21,13 +21,14 @@ use lines_feed::levels::{SettingKind, setting};
 use crate::drop_list::{DropList, Entry, Outcome};
 use crate::plugin_settings::{self as ps, Row};
 use crate::settings_view::SettingsWindow;
+use crate::text_edit::{Mouse, TextEdit};
 use crate::theme::Theme;
 
 /// A setting being typed.
 pub(crate) struct Edit {
     pub source: String,
     pub key: &'static str,
-    pub buf: String,
+    pub edit: TextEdit,
 }
 
 /// A choice's list, open.
@@ -98,7 +99,19 @@ impl PluginPage {
             Action::Edit(source, key, buf) => {
                 self.asking = None;
                 self.open = None;
-                self.edit = Some(Edit { source, key, buf });
+                // A press on the field being typed (beside its text) keeps what was typed.
+                if self
+                    .edit
+                    .as_ref()
+                    .is_some_and(|e| e.source == source && e.key == key)
+                {
+                    return;
+                }
+                self.edit = Some(Edit {
+                    source,
+                    key,
+                    edit: TextEdit::new(buf),
+                });
             }
             Action::Open(source, key) => {
                 self.edit = None;
@@ -136,6 +149,32 @@ impl PluginPage {
         }
     }
 
+    /// Screenshots (`--plugin-typing ID.KEY[@A..B]`): `key`'s field being typed from its
+    /// value, the caret or selection as asked.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    pub(crate) fn shot_typing(
+        &mut self,
+        source: String,
+        key: &'static str,
+        range: &Option<std::ops::Range<usize>>,
+        cx: &App,
+    ) {
+        if let Some(r) = row_of(&source, key, cx) {
+            self.edit = Some(Edit {
+                source,
+                key,
+                edit: ps::shot_edit(r.text(), range),
+            });
+        }
+    }
+
+    /// A press or drag on the field being typed (`crate::text_field`).
+    pub(crate) fn field_mouse(&mut self, m: Mouse) {
+        if let Some(e) = self.edit.as_mut() {
+            e.edit.mouse(m);
+        }
+    }
+
     /// A key on the page. `true`: handled (redraw).
     pub(crate) fn key(&mut self, ev: &KeyDownEvent, cx: &mut App) -> bool {
         let k = &ev.keystroke;
@@ -157,25 +196,17 @@ impl PluginPage {
             return true;
         }
         if let Some(e) = self.edit.as_mut() {
-            if crate::field_clip::key(k, &mut e.buf, usize::MAX, |_| true, cx) {
-                return true;
-            }
             match k.key.as_str() {
                 "enter" => {
                     let e = self.edit.take().expect("edit");
-                    let _ = ps::set(cx, &e.source, e.key, &e.buf);
+                    let _ = ps::set(cx, &e.source, e.key, e.edit.text());
                 }
                 "escape" => {
                     let e = self.edit.take().expect("edit");
                     ps::discard(&e.source, e.key);
                 }
-                "backspace" => {
-                    e.buf.pop();
-                }
                 _ => {
-                    if let Some(c) = k.key_char.as_deref().filter(|_| !m.control && !m.alt) {
-                        e.buf.extend(c.chars().filter(|c| !c.is_control()));
-                    }
+                    crate::field_clip::edit_key(k, &mut e.edit, usize::MAX, |_| true, cx);
                 }
             }
             return true;
@@ -332,15 +363,17 @@ fn value_box(
     text: String,
     placeholder: &str,
     wide: bool,
-    state: (bool, bool),
+    state: (Option<&TextEdit>, bool),
     action: Action,
     ctl: &mut Ctl<'_>,
     t: &Theme,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let (typing, refused) = state;
+    let (edit, refused) = state;
+    let typing = edit.is_some();
     let focused = ctl.take(&action);
     let empty = text.is_empty();
+    let field_id = SharedString::from(format!("{id}-typing"));
     div()
         .id(SharedString::from(id))
         .flex_none()
@@ -362,10 +395,27 @@ fn value_box(
             t.axis_line
         })
         .whitespace_nowrap()
-        .text_color(if empty { t.text_dim } else { t.text_main })
         .cursor_text()
         .on_mouse_down(MouseButton::Left, press(action, cx))
-        .child(if empty { placeholder.to_owned() } else { text })
+        .map(|d| match edit {
+            // Being typed: its caret and selection (`crate::text_field`).
+            Some(e) => d.flex().text_color(t.text_main).child(
+                {
+                    // A number sits at the right of its box, typed or not.
+                    let f = crate::text_field::field(field_id, e, t);
+                    if wide { f } else { f.align_right() }
+                }
+                .on_mouse(cx.listener(
+                    |v: &mut SettingsWindow, m: &Mouse, _, cx| {
+                        v.plugins.field_mouse(*m);
+                        cx.notify();
+                    },
+                )),
+            ),
+            None => d
+                .text_color(if empty { t.text_dim } else { t.text_main })
+                .child(if empty { placeholder.to_owned() } else { text }),
+        })
         .into_any_element()
 }
 
@@ -483,8 +533,7 @@ pub(crate) fn list(page: &PluginPage, t: &Theme, cx: &mut Context<SettingsWindow
                         (None, SettingKind::Seconds { .. }) => r.shown.clone(),
                         (None, _) => r.value.clone(),
                     };
-                    let text = typing
-                        .map_or_else(|| r.text().to_owned(), |e| format!("{}\u{258f}", e.buf));
+                    let text = r.text().to_owned();
                     div()
                         .flex()
                         .flex_row()
@@ -503,7 +552,7 @@ pub(crate) fn list(page: &PluginPage, t: &Theme, cx: &mut Context<SettingsWindow
                             text,
                             r.spec.placeholder,
                             false,
-                            (typing.is_some(), r.refused.is_some()),
+                            (typing.map(|e| &e.edit), r.refused.is_some()),
                             Action::Edit(id.clone(), key, start),
                             &mut ctl,
                             t,
@@ -519,21 +568,17 @@ pub(crate) fn list(page: &PluginPage, t: &Theme, cx: &mut Context<SettingsWindow
                         ))
                         .into_any_element()
                 }
-                SettingKind::Text | SettingKind::Url => {
-                    let text = typing
-                        .map_or_else(|| r.text().to_owned(), |e| format!("{}\u{258f}", e.buf));
-                    value_box(
-                        cid.clone(),
-                        text,
-                        r.spec.placeholder,
-                        true,
-                        (typing.is_some(), r.refused.is_some()),
-                        Action::Edit(id.clone(), key, r.text().to_owned()),
-                        &mut ctl,
-                        t,
-                        cx,
-                    )
-                }
+                SettingKind::Text | SettingKind::Url => value_box(
+                    cid.clone(),
+                    r.text().to_owned(),
+                    r.spec.placeholder,
+                    true,
+                    (typing.map(|e| &e.edit), r.refused.is_some()),
+                    Action::Edit(id.clone(), key, r.text().to_owned()),
+                    &mut ctl,
+                    t,
+                    cx,
+                ),
                 SettingKind::Secret => continue,
             };
             let from_env = r.origin == setting::Origin::Outside && r.refused.is_none();

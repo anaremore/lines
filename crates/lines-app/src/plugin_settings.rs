@@ -334,21 +334,63 @@ pub fn load(saved: &Saved) {
     }
 }
 
-/// Screenshots (`--plugin-ask ID.KEY`, `--plugin-open ID.KEY`): a switch's question asked, a
-/// choice's list open, in whichever of the two places the shot shows.
+/// Screenshots (`--plugin-ask ID.KEY`, `--plugin-open ID.KEY`, `--plugin-typing ID.KEY`): a
+/// switch's question asked, a choice's list open, a field being typed, in whichever of the two
+/// places the shot shows.
 #[derive(Clone, Debug, Default)]
 pub struct Shot {
     pub ask: Option<(String, &'static str)>,
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub open: Option<(String, &'static str)>,
+    /// A field being typed from its value, with the caret at its end or (`@A..B`, byte
+    /// offsets) that range selected (`@A`: the caret there).
+    pub typing: Option<(String, &'static str, Option<std::ops::Range<usize>>)>,
 }
 
 fn shot_state() -> &'static Mutex<Shot> {
     static S: Mutex<Shot> = Mutex::new(Shot {
         ask: None,
         open: None,
+        typing: None,
     });
     &S
+}
+
+/// `ID.KEY`, `ID.KEY@A` or `ID.KEY@A..B` (`--plugin-typing`).
+fn typing_spec(
+    spec: &str,
+) -> Result<(String, &'static str, Option<std::ops::Range<usize>>), String> {
+    let (id_key, at) = match spec.split_once('@') {
+        Some((k, at)) => (k, Some(at)),
+        None => (spec, None),
+    };
+    let (id, key) = spec_key(id_key)?;
+    let range = at
+        .map(typing_range)
+        .transpose()
+        .map_err(|_| format!("{spec}: expected ID.KEY, ID.KEY@A or ID.KEY@A..B"))?;
+    Ok((id, key, range))
+}
+
+/// `A` (the caret there) or `A..B` (selected), byte offsets.
+fn typing_range(at: &str) -> Result<std::ops::Range<usize>, std::num::ParseIntError> {
+    Ok(match at.split_once("..") {
+        Some((a, b)) => a.parse()?..b.parse()?,
+        None => {
+            let a = at.parse()?;
+            a..a
+        }
+    })
+}
+
+/// The field being typed, as `--plugin-typing` asks, from its value `text`.
+#[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+pub fn shot_edit(text: &str, range: &Option<std::ops::Range<usize>>) -> crate::text_edit::TextEdit {
+    let mut e = crate::text_edit::TextEdit::new(text);
+    if let Some(r) = range {
+        e.select(r.clone());
+    }
+    e
 }
 
 /// The screenshot's question and open list (`set_shot`).
@@ -377,12 +419,13 @@ fn spec_key(id_key: &str) -> Result<(String, &'static str), String> {
     Ok((id.to_owned(), k))
 }
 
-/// Screenshots: ask `ask`'s question, open `open`'s list.
+/// Screenshots: ask `ask`'s question, open `open`'s list, type `typing`'s field.
 #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
-pub fn set_shot(ask: Option<&str>, open: Option<&str>) -> Result<(), String> {
+pub fn set_shot(ask: Option<&str>, open: Option<&str>, typing: Option<&str>) -> Result<(), String> {
     let s = Shot {
         ask: ask.map(spec_key).transpose()?,
         open: open.map(spec_key).transpose()?,
+        typing: typing.map(typing_spec).transpose()?,
     };
     *shot_state().lock().unwrap_or_else(|e| e.into_inner()) = s;
     Ok(())
@@ -417,6 +460,22 @@ pub fn set_for_screenshot(cx: &mut gpui::App, spec: &str) -> Result<(), String> 
 mod tests {
     use super::*;
     use lines_feed::levels::demo::{DemoLevels, key};
+
+    /// `--plugin-typing`'s caret or selection: `@A`, `@A..B`; anything else is refused.
+    #[test]
+    fn plugin_typing_takes_a_caret_or_a_range() {
+        assert_eq!(typing_range("17"), Ok(17..17));
+        assert_eq!(typing_range("17..21"), Ok(17..21));
+        for bad in ["", "x", "1..", "..2", "1..x", "-1"] {
+            assert!(typing_range(bad).is_err(), "{bad}");
+        }
+        // The field typed from its value, as asked (snapped to char boundaries).
+        let e = shot_edit("http://rs-levels:8765", &Some(17..21));
+        assert_eq!((e.selection(), e.caret()), (17..21, 21));
+        let e = shot_edit("é", &Some(1..1));
+        assert_eq!(e.caret(), 0);
+        assert_eq!(shot_edit("abc", &None).caret(), 3);
+    }
 
     fn saved(pairs: &[(&str, &str)]) -> SettingValues {
         pairs

@@ -11,6 +11,8 @@
 
 use lines_trading::journal::{Edit, Trade};
 
+use crate::text_edit::{Edited, Key, Mouse, TextEdit};
+
 /// The longest tag, in characters.
 pub const MAX_TAG_CHARS: usize = 64;
 /// The longest note, in characters.
@@ -40,8 +42,10 @@ pub struct TagEditor {
     trades: Vec<Held>,
     /// The tags every trade holds, in the first trade's order.
     pub chips: Vec<String>,
-    pub input: String,
-    pub note: String,
+    /// The tag being typed (`crate::text_edit`: caret and selection).
+    pub input: TextEdit,
+    /// The note (one line, scrolled to the caret).
+    pub note: TextEdit,
     /// The trades' notes differ (the note shows empty; typing replaces them all).
     pub mixed_note: bool,
     note_typed: bool,
@@ -106,12 +110,12 @@ impl TagEditor {
             title,
             trades: held,
             chips,
-            input: String::new(),
-            note: if mixed_note {
+            input: TextEdit::default(),
+            note: TextEdit::new(if mixed_note {
                 String::new()
             } else {
                 first_note
-            },
+            }),
             mixed_note,
             note_typed: false,
             field: Field::Tags,
@@ -145,7 +149,7 @@ impl TagEditor {
                 id: h.id.clone(),
                 tags: h.tags.clone(),
                 note: if self.note_typed {
-                    self.note.clone()
+                    self.note.text().to_owned()
                 } else {
                     h.note.clone()
                 },
@@ -196,17 +200,31 @@ impl TagEditor {
             Field::Tags => (&mut self.input, MAX_TAG_CHARS),
             Field::Note => (&mut self.note, MAX_NOTE_CHARS),
         };
-        let before = text.len();
-        let out = crate::field_clip::apply(text, op, pasted, max, |_| true);
-        if self.field == Field::Note && self.note.len() != before {
+        let before = text.text().to_owned();
+        let out = text.clip(op, pasted, max, |_| true);
+        if self.field == Field::Note && self.note.text() != before {
             self.note_typed = true;
         }
         out
     }
 
-    /// A key (`key` as GPUI names it; `typed`: the character it types, if any).
+    /// A press or drag on the field being typed (`crate::text_field`).
+    pub fn mouse(&mut self, m: Mouse) {
+        match self.field {
+            Field::Tags => self.input.mouse(m),
+            Field::Note => self.note.mouse(m),
+        }
+    }
+
+    /// A key with no modifier (`key` as GPUI names it; `typed`: the character it types).
+    #[cfg(test)]
     pub fn key(&mut self, key: &str, typed: Option<&str>) -> TagKey {
-        match (key, self.field) {
+        self.key_with(&Key::plain(key, typed))
+    }
+
+    /// A key ([`Key`]: the field being typed takes its caret, selection and word keys).
+    pub fn key_with(&mut self, k: &Key) -> TagKey {
+        match (k.key, self.field) {
             ("escape", _) => TagKey::Close(self.close()),
             ("tab", _) => {
                 self.field = match self.field {
@@ -216,7 +234,7 @@ impl TagEditor {
                 TagKey::Typing
             }
             ("enter", Field::Tags) => {
-                let typed = std::mem::take(&mut self.input);
+                let typed = std::mem::take(&mut self.input).into_text();
                 let mut out = None;
                 // "a, b" adds both.
                 for part in typed.split(',') {
@@ -227,35 +245,25 @@ impl TagEditor {
                 out.map_or(TagKey::Typing, TagKey::Changed)
             }
             ("enter", Field::Note) => TagKey::Close(self.close()),
-            ("backspace", Field::Tags) => {
-                if self.input.pop().is_some() {
-                    return TagKey::Typing;
-                }
+            // Backspace on an empty tag removes the last chip (Ctrl+Backspace, a word's
+            // delete held down, never does).
+            ("backspace", Field::Tags) if self.input.is_empty() && !k.word => {
                 match self.chips.last().cloned() {
                     Some(last) => self.remove(&last).map_or(TagKey::Typing, TagKey::Changed),
                     None => TagKey::Typing,
                 }
             }
-            ("backspace", Field::Note) => {
-                self.note.pop();
-                self.note_typed = true;
-                TagKey::Typing
-            }
-            (_, field) => match typed.filter(|c| !c.chars().any(char::is_control)) {
-                Some(c) => {
-                    let (text, max) = match field {
-                        Field::Tags => (&mut self.input, MAX_TAG_CHARS),
-                        Field::Note => {
-                            self.note_typed = true;
-                            (&mut self.note, MAX_NOTE_CHARS)
-                        }
-                    };
-                    if text.chars().count() < max {
-                        text.push_str(c);
-                    }
+            (_, Field::Tags) => match self.input.key(k, MAX_TAG_CHARS, |_| true) {
+                Edited::Ignored => TagKey::Ignored,
+                _ => TagKey::Typing,
+            },
+            (_, Field::Note) => match self.note.key(k, MAX_NOTE_CHARS, |_| true) {
+                Edited::Ignored => TagKey::Ignored,
+                Edited::Changed => {
+                    self.note_typed = true;
                     TagKey::Typing
                 }
-                None => TagKey::Ignored,
+                Edited::Kept => TagKey::Typing,
             },
         }
     }
@@ -338,7 +346,7 @@ mod tests {
         };
         assert_eq!(edits[0].tags, ["chase", "A+", "late"]);
         assert_eq!(edits[0].note, "late entry");
-        assert_eq!(e.input, "");
+        assert_eq!(e.input.text(), "");
         // Backspace: the input first, then the last chip.
         typed(&mut e, "x");
         assert_eq!(e.key("backspace", None), TagKey::Typing);
@@ -372,6 +380,11 @@ mod tests {
         let mut e = TagEditor::new("Tags · 2 trades".into(), &[&a, &b], &[]);
         assert_eq!(e.chips, ["late"]);
         assert!(e.mixed_note && e.note.is_empty());
+        // Untouched by a caret move: still each trade's own note.
+        e.field = Field::Note;
+        assert_eq!(e.key("left", None), TagKey::Typing);
+        assert!(e.close().is_empty());
+        e.field = Field::Tags;
         let edits = e.add("A+").unwrap();
         assert_eq!(edits[0].tags, ["chase", "late", "A+"]);
         assert_eq!(edits[1].tags, ["late", "news", "A+"]);
@@ -388,6 +401,48 @@ mod tests {
         let edits = e.close();
         assert!(edits.iter().all(|x| x.note == "same"));
         assert_eq!(e.ids().collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    /// The tag and the note take the text field's caret and selection keys: a word in the
+    /// middle of the note replaced, a tag fixed with the caret, Backspace on a selection that
+    /// is the whole tag deletes the text (not a chip).
+    #[test]
+    fn the_fields_take_caret_and_selection_keys() {
+        use crate::text_edit::Mouse;
+        let t = trade("a", &["chase"], "held through news");
+        let mut e = TagEditor::new("Tags".into(), &[&t], &[]);
+        typed(&mut e, "brekout");
+        for _ in 0..4 {
+            e.key("left", None);
+        }
+        typed(&mut e, "a");
+        assert_eq!(e.input.text(), "breakout");
+        e.input.select_all();
+        assert_eq!(e.key("backspace", None), TagKey::Typing);
+        assert_eq!(e.chips, ["chase"], "the selection went, not a chip");
+        let ctrl = if cfg!(target_os = "macos") {
+            "alt-backspace"
+        } else {
+            "ctrl-backspace"
+        };
+        let ctrl_backspace = gpui::Keystroke::parse(ctrl).unwrap();
+        assert_eq!(
+            e.key_with(&crate::text_edit::Key::of(&ctrl_backspace)),
+            TagKey::Typing
+        );
+        assert_eq!(e.chips, ["chase"], "a word delete never removes a chip");
+        e.key("tab", None);
+        // Double-click "through": typing replaces it.
+        e.mouse(Mouse::Down {
+            at: 7,
+            shift: false,
+            clicks: 2,
+        });
+        typed(&mut e, "past");
+        let TagKey::Close(edits) = e.key("escape", None) else {
+            panic!("closed")
+        };
+        assert_eq!(edits[0].note, "held past news");
     }
 
     /// Recent tags: newest trades first, each once, a tag shown as a chip left out.

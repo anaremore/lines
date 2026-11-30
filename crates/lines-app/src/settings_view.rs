@@ -511,6 +511,9 @@ pub fn open_for_screenshot(
             v.plugins
                 .press(crate::plugins_view::Action::Open(src, key), cx);
         }
+        if let Some((src, key, range)) = shot.typing {
+            v.plugins.shot_typing(src, key, &range, cx);
+        }
         for s in &set {
             if let Some(g) = s.strip_prefix("groups:") {
                 v.groups.shot(g);

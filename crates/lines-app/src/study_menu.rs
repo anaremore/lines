@@ -20,8 +20,9 @@ use lines_indicators::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::field_clip::{self, Clip};
+use crate::field_clip::Clip;
 use crate::footprint::{FootprintConfig, FootprintMode};
+use crate::text_edit::{Key, Mouse, TextEdit};
 
 use crate::levels_layer::LevelsConfig;
 use crate::profile::{ProfileConfig, ProfileMode, ProfileSession};
@@ -678,7 +679,7 @@ const MAX_TEMPLATE_NAME: usize = 40;
 pub struct Typing {
     pub source: String,
     pub key: &'static str,
-    pub buf: String,
+    pub edit: TextEdit,
 }
 
 /// A level source on the chart, as the menu shows it.
@@ -814,8 +815,10 @@ pub enum Swatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Header(std::borrow::Cow<'static, str>),
-    /// Non-focusable text (scope, naming prompt).
+    /// Non-focusable text (scope).
     Note(String),
+    /// A template's name being typed (Enter saves, Esc cancels).
+    Naming(TextEdit),
     /// A study on the chart: the eye and gear act on it.
     Study {
         r: StudyRef,
@@ -845,7 +848,7 @@ pub enum Item {
     },
     /// A number with − / +: its value's text and each step's command (`None` at its end).
     /// `typed`: Enter (or a click on the value) types it (a plugin's numbers); `dim`: the
-    /// label is a placeholder; `typing`: being typed (the label is the text so far).
+    /// label is a placeholder; `typing`: being typed (its text, caret and selection).
     Step {
         group: &'static str,
         label: String,
@@ -853,18 +856,19 @@ pub enum Item {
         more: Option<MenuCmd>,
         typed: Option<MenuCmd>,
         dim: bool,
-        typing: bool,
+        typing: Option<TextEdit>,
         /// Its value was refused (the reason is the next item): the destructive edge.
         refused: bool,
     },
     /// A sub-heading inside an editor ("Source settings", a plugin's group).
     Section(String),
-    /// A text field (a plugin's text and URL settings): Enter or a click types it.
+    /// A text field (a plugin's text and URL settings): Enter or a click types it. `typing`:
+    /// being typed (its text, caret and selection; `text` is the value shown otherwise).
     Field {
         group: &'static str,
         text: String,
         placeholder: &'static str,
-        typing: bool,
+        typing: Option<TextEdit>,
         /// Its value was refused (the reason is the next item): the destructive edge.
         refused: bool,
         cmd: MenuCmd,
@@ -1023,7 +1027,12 @@ impl Item {
     pub fn focusable(&self) -> bool {
         !matches!(
             self,
-            Item::Header(_) | Item::Note(_) | Item::Section(_) | Item::Reason(_) | Item::Hint(_)
+            Item::Header(_)
+                | Item::Note(_)
+                | Item::Naming(_)
+                | Item::Section(_)
+                | Item::Reason(_)
+                | Item::Hint(_)
         )
     }
 }
@@ -1037,7 +1046,7 @@ pub struct StudyMenu {
     pub cursor: usize,
     pub editing: Option<StudyRef>,
     /// A template name being typed.
-    pub naming: Option<String>,
+    pub naming: Option<TextEdit>,
     /// A dropdown's list, open.
     pub drop: Option<MenuDrop>,
     /// A plugin setting being typed (Enter applies, Esc goes back).
@@ -1250,7 +1259,7 @@ fn controls_of(input: &MenuInput, r: &StudyRef, out: &mut Vec<Item>) {
                 more: $more,
                 typed: None,
                 dim: false,
-                typing: false,
+                typing: None,
                 refused: false,
             })
         };
@@ -1752,7 +1761,7 @@ impl StudyMenu {
                         (None, _) => r.value.clone(),
                     };
                     let (label, dim) = match typing {
-                        Some(t) => (format!("{}\u{258f}", t.buf), false),
+                        Some(t) => (t.edit.text().to_owned(), false),
                         None if r.text().is_empty() => (r.spec.placeholder.to_owned(), true),
                         None => (r.text().to_owned(), false),
                     };
@@ -1763,16 +1772,15 @@ impl StudyMenu {
                         more: r.step(true).map(|v| set(key, v)),
                         typed: Some(edit(key, start)),
                         dim,
-                        typing: typing.is_some(),
+                        typing: typing.map(|t| t.edit.clone()),
                         refused: r.refused.is_some(),
                     });
                 }
                 SettingKind::Text | SettingKind::Url => out.push(Item::Field {
                     group: r.spec.label,
-                    text: typing
-                        .map_or_else(|| r.text().to_owned(), |t| format!("{}\u{258f}", t.buf)),
+                    text: r.text().to_owned(),
                     placeholder: r.spec.placeholder,
-                    typing: typing.is_some(),
+                    typing: typing.map(|t| t.edit.clone()),
                     refused: r.refused.is_some(),
                     cmd: edit(key, r.text().to_owned()),
                 }),
@@ -1920,9 +1928,7 @@ impl StudyMenu {
             });
         }
         match &self.naming {
-            Some(name) => v.push(Item::Note(format!(
-                "Template name: {name}▏ (Enter saves, Esc cancels)"
-            ))),
+            Some(name) => v.push(Item::Naming(name.clone())),
             None => v.push(Item::Action {
                 label: "Save these studies as a template…".into(),
                 cmd: MenuCmd::StartSaveTemplate,
@@ -2160,20 +2166,17 @@ impl StudyMenu {
         }
     }
 
-    /// A key while the menu is open (`text`: the character typed, if printable and without
-    /// Ctrl/Alt). Returns the command to run, if any; the menu state is updated in place.
+    /// A key with no modifier while the menu is open (`text`: the character typed, if
+    /// printable). Returns the command to run, if any; the menu state is updated in place.
+    #[cfg(test)]
     pub fn key(&mut self, items: &[Item], key: &str, text: Option<&str>) -> Option<MenuCmd> {
-        self.key_at(items, key, text, std::time::Instant::now())
+        self.key_at(items, &Key::plain(key, text), std::time::Instant::now())
     }
 
-    /// [`StudyMenu::key`] at `now` (an open list's typing jumps by time).
-    pub fn key_at(
-        &mut self,
-        items: &[Item],
-        key: &str,
-        text: Option<&str>,
-        now: std::time::Instant,
-    ) -> Option<MenuCmd> {
+    /// A key ([`Key`]: a field being typed reads its Shift, Ctrl and Ctrl+A) at `now` (an open
+    /// list's typing jumps by time).
+    pub fn key_at(&mut self, items: &[Item], k: &Key, now: std::time::Instant) -> Option<MenuCmd> {
+        let (key, text) = (k.key, k.text);
         // An open list takes every key (Esc closes it, not the menu).
         if let Some(d) = self.drop.as_mut() {
             let o = d.list.key(key, text, now);
@@ -2193,18 +2196,11 @@ impl StudyMenu {
                     return Some(MenuCmd::Plugin(PluginCmd::Set {
                         source: t.source,
                         key: t.key,
-                        value: t.buf,
+                        value: t.edit.into_text(),
                     }));
                 }
-                "backspace" => {
-                    t.buf.pop();
-                }
                 _ => {
-                    if let Some(c) = text.filter(|c| !c.chars().any(char::is_control))
-                        && t.buf.chars().count() < MAX_TYPED
-                    {
-                        t.buf.push_str(c);
-                    }
+                    t.edit.key(k, MAX_TYPED, |_| true);
                 }
             }
             return None;
@@ -2218,19 +2214,12 @@ impl StudyMenu {
             match key {
                 "escape" => self.naming = None,
                 "enter" => {
-                    let name = name.trim().to_owned();
+                    let name = name.text().trim().to_owned();
                     self.naming = None;
                     return (!name.is_empty()).then_some(MenuCmd::SaveTemplate(name));
                 }
-                "backspace" => {
-                    name.pop();
-                }
                 _ => {
-                    if let Some(t) = text
-                        && name.chars().count() < MAX_TEMPLATE_NAME
-                    {
-                        name.push_str(t);
-                    }
+                    name.key(k, MAX_TEMPLATE_NAME, |_| true);
                 }
             }
             return None;
@@ -2248,7 +2237,12 @@ impl StudyMenu {
             "up" => self.step(items, -1),
             "down" | "tab" => self.step(items, 1),
             // A number's − / +.
-            "left" | "right" if matches!(items.get(self.cursor), Some(Item::Step { .. })) => {
+            "left" | "right"
+                if !k.shift
+                    && !k.word
+                    && !k.line
+                    && matches!(items.get(self.cursor), Some(Item::Step { .. })) =>
+            {
                 return self.nudge(items, self.cursor, key == "right");
             }
             "enter" => return self.activate(items, self.cursor),
@@ -2278,10 +2272,10 @@ impl StudyMenu {
             return d.list.clip(op, pasted);
         }
         if let Some(t) = self.typing.as_mut() {
-            return field_clip::apply(&mut t.buf, op, pasted, MAX_TYPED, |_| true);
+            return t.edit.clip(op, pasted, MAX_TYPED, |_| true);
         }
         if let Some(name) = self.naming.as_mut() {
-            return field_clip::apply(name, op, pasted, MAX_TEMPLATE_NAME, |_| true);
+            return name.clip(op, pasted, MAX_TEMPLATE_NAME, |_| true);
         }
         let field = match items.get(self.cursor) {
             Some(Item::Field { cmd, .. })
@@ -2301,7 +2295,17 @@ impl StudyMenu {
                 Clip::Cut => None,
             };
         }
-        field_clip::apply(&mut self.query, op, pasted, usize::MAX, |_| true)
+        crate::field_clip::apply(&mut self.query, op, pasted, usize::MAX, |_| true)
+    }
+
+    /// A press or drag on the field being typed (a plugin setting's, or the template's name),
+    /// at a text offset (`crate::text_field`).
+    pub fn field_mouse(&mut self, m: Mouse) {
+        if let Some(t) = self.typing.as_mut() {
+            t.edit.mouse(m);
+        } else if let Some(name) = self.naming.as_mut() {
+            name.mouse(m);
+        }
     }
 
     /// After the query changed: move the cursor to the first matching catalog entry.
@@ -2330,7 +2334,7 @@ impl StudyMenu {
                 None
             }
             MenuCmd::StartSaveTemplate => {
-                self.naming = Some(String::new());
+                self.naming = Some(TextEdit::default());
                 None
             }
             MenuCmd::Plugin(PluginCmd::Edit { source, key, text }) => {
@@ -2346,7 +2350,7 @@ impl StudyMenu {
                 self.typing = Some(Typing {
                     source,
                     key,
-                    buf: text,
+                    edit: TextEdit::new(text),
                 });
                 None
             }

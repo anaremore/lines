@@ -26,12 +26,24 @@ fn input<'a>(set: &'a StudySet, src: &'a [SourceInfo], templates: &'a [String]) 
     }
 }
 
+/// A field being typed: its text, the caret as `▏`, a selection in `« »`.
+fn shown(e: &TextEdit) -> String {
+    let r = e.selection();
+    let t = e.text();
+    if r.is_empty() {
+        format!("{}\u{258f}{}", &t[..r.start], &t[r.start..])
+    } else {
+        format!("{}«{}»{}", &t[..r.start], &t[r.clone()], &t[r.end..])
+    }
+}
+
 fn labels(items: &[Item]) -> Vec<String> {
     items
         .iter()
         .map(|i| match i {
             Item::Header(h) => format!("# {h}"),
             Item::Note(n) => format!("({n})"),
+            Item::Naming(e) => format!("(Template name: {})", shown(e)),
             Item::Study { label, hidden, .. } => {
                 format!("{label}{}", if *hidden { " [hidden]" } else { "" })
             }
@@ -39,8 +51,18 @@ fn labels(items: &[Item]) -> Vec<String> {
                 group, label, on, ..
             } => format!("  {group}: {label}{}", if *on { " *" } else { "" }),
             Item::Drop { group, label, .. } => format!("  {group}: {label} ▾"),
+            Item::Step {
+                group,
+                typing: Some(e),
+                ..
+            } => format!("  {group}: − {} +", shown(e)),
             Item::Step { group, label, .. } => format!("  {group}: − {label} +"),
             Item::Section(s) => format!("## {s}"),
+            Item::Field {
+                group,
+                typing: Some(e),
+                ..
+            } => format!("  {group}: [{}]", shown(e)),
             Item::Field { group, text, .. } => format!("  {group}: [{text}]"),
             Item::Reason(r) => format!("  ! {r}"),
             Item::Hint(h) => format!("  ({h})"),
@@ -648,7 +670,7 @@ fn a_closed_menu_reopens_with_its_draft() {
     assert_eq!(m.local(cmd), None);
     let items = m.items(&input(&set, &src, &[]));
     m.key(&items, "down", None);
-    m.naming = Some("scal".into());
+    m.naming = Some(TextEdit::new("scal"));
     let before = m.clone();
     assert_eq!(before.editing, Some(StudyRef::Vwap(0)));
 
@@ -1239,7 +1261,7 @@ fn a_sources_own_settings() {
         .unwrap();
     let cmd = m.activate(&items, url).unwrap();
     assert_eq!(m.local(cmd), None);
-    assert_eq!(m.typing.as_ref().map(|t| t.buf.as_str()), Some("xy"));
+    assert_eq!(m.typing.as_ref().map(|t| t.edit.text()), Some("xy"));
     let sym = labels(&items)
         .iter()
         .position(|s| s.starts_with("  Symbol"))
@@ -1278,7 +1300,7 @@ fn the_clipboard_keys_on_a_sources_field() {
     assert_eq!(m.typing, None);
     // A paste starts typing the field and pastes after its text (as typing would).
     assert_eq!(m.clip(&items, Clip::Paste, Some("/v2\r\nsecond\r\n")), None);
-    let typed = |m: &StudyMenu| m.typing.as_ref().map(|t| t.buf.clone());
+    let typed = |m: &StudyMenu| m.typing.as_ref().map(|t| t.edit.text().to_owned());
     assert_eq!(typed(&m).as_deref(), Some("http://127.0.0.1:7878/v2"));
     // A cut empties it onto the clipboard; a paste replaces nothing more than that.
     assert_eq!(
@@ -1313,9 +1335,9 @@ fn the_clipboard_keys_on_a_sources_field() {
     assert_eq!(typed(&m).map(|b| b.chars().count()), Some(MAX_TYPED));
     m.typing = None;
     // A template's name.
-    m.naming = Some("Morn".into());
+    m.naming = Some(TextEdit::new("Morn"));
     m.clip(&items, Clip::Paste, Some("ing\nx"));
-    assert_eq!(m.naming.as_deref(), Some("Morning"));
+    assert_eq!(m.naming.as_ref().map(TextEdit::text), Some("Morning"));
     m.naming = None;
     // Off a field: the catalog search.
     m.cursor = 0;
@@ -1384,4 +1406,189 @@ fn kinds_read_by_their_declared_names() {
     assert_eq!(on("Impact red line (off in Style…)"), Some(false));
     assert_eq!(on("raw-kind"), Some(true));
     assert_eq!(on("det-anchor"), None, "never the id when it has a name");
+}
+
+/// The plugin field being typed in the menu takes the text field's keys (`crate::text_edit`):
+/// a caret moved by arrows and words, Shift and Ctrl+Shift selections, Ctrl+A, typing and a
+/// paste over the selection, Backspace, and a copy or cut of the selection (else the whole
+/// field); a double-click on the port selects just the port. Enter applies, Esc discards.
+#[test]
+fn a_typed_field_takes_caret_selection_and_word_keys() {
+    use crate::field_clip::Clip;
+    use crate::text_edit::{Key, Mouse};
+    use gpui::Keystroke;
+    use lines_feed::levels::demo::{DemoLevels, key};
+    let set = StudySet::default();
+    let mut src = sources();
+    src[0].plugin = crate::plugin_settings::rows(&DemoLevels, None);
+    let mut m = StudyMenu {
+        editing: Some(StudyRef::Levels("demo".into())),
+        ..StudyMenu::default()
+    };
+    let items = m.items(&input(&set, &src, &[]));
+    let url = labels(&items)
+        .iter()
+        .position(|s| s.starts_with("  Feed URL"))
+        .unwrap();
+    // Enter starts typing: the caret at the end, nothing selected.
+    m.cursor = url;
+    let cmd = m.key(&items, "enter", None).unwrap();
+    assert_eq!(m.local(cmd), None);
+    let now = std::time::Instant::now();
+    let press = |m: &mut StudyMenu, s: &'static str| {
+        let k = Box::leak(Box::new(Keystroke::parse(s).unwrap()));
+        let items = m.items(&input(&set, &src, &[]));
+        let out = m.key_at(&items, &Key::of(k), now);
+        (out, labels(&m.items(&input(&set, &src, &[])))[url].clone())
+    };
+    let ctrl = if cfg!(target_os = "macos") {
+        "alt"
+    } else {
+        "ctrl"
+    };
+    let word = |dir: &str| Box::leak(format!("{ctrl}-{dir}").into_boxed_str()) as &'static str;
+    let shift_word =
+        |dir: &str| Box::leak(format!("{ctrl}-shift-{dir}").into_boxed_str()) as &'static str;
+    assert_eq!(
+        press(&mut m, "left").1,
+        "  Feed URL: [http://127.0.0.1:787\u{258f}8]"
+    );
+    assert_eq!(
+        press(&mut m, word("left")).1,
+        "  Feed URL: [http://127.0.0.1:\u{258f}7878]"
+    );
+    assert_eq!(
+        press(&mut m, "shift-end").1,
+        "  Feed URL: [http://127.0.0.1:«7878»]"
+    );
+    // Typing replaces the selection.
+    m.key(&items, "9", Some("9"));
+    assert_eq!(
+        labels(&m.items(&input(&set, &src, &[])))[url],
+        "  Feed URL: [http://127.0.0.1:9\u{258f}]"
+    );
+    assert_eq!(
+        press(&mut m, shift_word("left")).1,
+        "  Feed URL: [http://127.0.0.1:«9»]"
+    );
+    // A copy or cut takes the selection; a paste replaces it.
+    let items = m.items(&input(&set, &src, &[]));
+    assert_eq!(m.clip(&items, Clip::Copy, None), Some("9".into()));
+    m.clip(&items, Clip::Paste, Some("7878\n"));
+    assert_eq!(
+        labels(&m.items(&input(&set, &src, &[])))[url],
+        "  Feed URL: [http://127.0.0.1:7878\u{258f}]"
+    );
+    // A double-click on the port: just the port.
+    m.field_mouse(Mouse::Down {
+        at: 18,
+        shift: false,
+        clicks: 2,
+    });
+    assert_eq!(
+        labels(&m.items(&input(&set, &src, &[])))[url],
+        "  Feed URL: [http://127.0.0.1:«7878»]"
+    );
+    let items = m.items(&input(&set, &src, &[]));
+    assert_eq!(m.clip(&items, Clip::Cut, None), Some("7878".into()));
+    // Home, then Shift+Right twice; Backspace takes the selection.
+    press(&mut m, "home");
+    press(&mut m, "shift-right");
+    press(&mut m, "shift-right");
+    assert_eq!(
+        press(&mut m, "backspace").1,
+        "  Feed URL: [\u{258f}tp://127.0.0.1:]"
+    );
+    // Ctrl+A, then nothing selected: a copy takes the whole field.
+    let all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    assert_eq!(press(&mut m, all).1, "  Feed URL: [«tp://127.0.0.1:»]");
+    press(&mut m, "end");
+    let items = m.items(&input(&set, &src, &[]));
+    assert_eq!(
+        m.clip(&items, Clip::Copy, None),
+        Some("tp://127.0.0.1:".into())
+    );
+    // Up and Down stay in the field; Enter applies what is typed.
+    assert_eq!(press(&mut m, "down").0, None);
+    assert!(m.typing.is_some());
+    assert_eq!(
+        press(&mut m, "enter").0,
+        Some(MenuCmd::Plugin(PluginCmd::Set {
+            source: "demo".into(),
+            key: key::FEED_URL,
+            value: "tp://127.0.0.1:".into()
+        }))
+    );
+}
+
+/// A template's name takes the same keys.
+#[test]
+fn a_template_name_takes_caret_and_selection_keys() {
+    use crate::text_edit::{Key, Mouse};
+    let mut m = StudyMenu::default();
+    m.local(MenuCmd::StartSaveTemplate);
+    for c in ["N", "Q", "x"] {
+        m.key(&[], c, Some(c));
+    }
+    m.key(&[], "left", None);
+    m.key(&[], "backspace", None);
+    m.key(&[], " ", Some(" "));
+    m.key(&[], "end", None);
+    let shift_home = gpui::Keystroke::parse("shift-home").unwrap();
+    m.key_at(&[], &Key::of(&shift_home), std::time::Instant::now());
+    assert_eq!(m.naming.as_ref().map(TextEdit::selected), Some("N x"));
+    m.field_mouse(Mouse::Down {
+        at: 1,
+        shift: false,
+        clicks: 1,
+    });
+    m.key(&[], "Q", Some("Q"));
+    let items = m.items(&input(&StudySet::default(), &[], &[]));
+    assert!(
+        labels(&items).contains(&"(Template name: NQ\u{258f} x)".to_owned()),
+        "{:?}",
+        labels(&items)
+    );
+    assert_eq!(
+        m.key(&[], "enter", None),
+        Some(MenuCmd::SaveTemplate("NQ x".into()))
+    );
+}
+
+/// A number's Left/Right step it only without modifiers: Ctrl+Shift+Right (a field's word
+/// selection, left to the open menu while it takes text) never steps the value under it.
+#[test]
+fn only_plain_left_and_right_step_a_number() {
+    use crate::text_edit::Key;
+    use lines_feed::levels::demo::DemoLevels;
+    let set = StudySet::default();
+    let mut src = sources();
+    src[0].plugin = crate::plugin_settings::rows(&DemoLevels, None);
+    let mut m = StudyMenu {
+        editing: Some(StudyRef::Levels("demo".into())),
+        ..StudyMenu::default()
+    };
+    let items = m.items(&input(&set, &src, &[]));
+    m.cursor = labels(&items)
+        .iter()
+        .position(|s| s.starts_with("  Refresh"))
+        .unwrap();
+    let now = std::time::Instant::now();
+    let word = if cfg!(target_os = "macos") {
+        "alt-shift-right"
+    } else {
+        "ctrl-shift-right"
+    };
+    for s in [word, "shift-right"] {
+        let k = gpui::Keystroke::parse(s).unwrap();
+        assert_eq!(m.key_at(&items, &Key::of(&k), now), None, "{s}");
+    }
+    assert!(matches!(
+        m.key(&items, "right", None),
+        Some(MenuCmd::Plugin(PluginCmd::Set { .. }))
+    ));
 }

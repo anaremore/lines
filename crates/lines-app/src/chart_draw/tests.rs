@@ -181,6 +181,16 @@ fn notes_measures_delete_and_clear() {
         assert_eq!(r.d.key(c, Some(c)), Key::Handled);
     }
     r.d.key("backspace", None);
+    // The caret moves, a word is selected and typing replaces it.
+    r.d.key("home", None);
+    r.d.key("O", Some("O"));
+    r.d.note_mouse(crate::text_edit::Mouse::Down {
+        at: 1,
+        shift: false,
+        clicks: 2,
+    });
+    r.d.key("H", Some("H"));
+    r.d.key("i", Some("i"));
     r.d.key("enter", None);
     assert!(!r.d.typing());
     let note = r.items()[0].clone();

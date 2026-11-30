@@ -1,7 +1,9 @@
 //! Clipboard keys for the app's single-line text fields: Ctrl+V or Shift+Insert pastes, Ctrl+C
-//! copies, Ctrl+X cuts (Cmd on macOS; Ctrl is taken there too). The fields have no caret or
-//! selection: a paste types at the end, as a key would; a copy takes the whole field and a cut
-//! empties it.
+//! copies, Ctrl+X cuts (Cmd on macOS; Ctrl is taken there too). A field with a caret
+//! (`crate::text_edit`, [`edit_key`]) pastes at the caret over the selection and copies or cuts
+//! the selection, else the whole field. The fields without one yet (searches, numbers, hex,
+//! order sizes) type a paste at the end, as a key would; a copy takes the whole field and a cut
+//! empties it ([`apply`]).
 //!
 //! A paste types the clipboard's first line, trimmed (a copied key or URL often ends in a
 //! newline), without control characters, each character through the field's own filter and
@@ -9,6 +11,8 @@
 //! [`key`] and [`with`] read and write the clipboard for a view.
 
 use gpui::{App, ClipboardItem, Keystroke};
+
+use crate::text_edit::{Edited, Key, TextEdit};
 
 /// A clipboard key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +124,33 @@ pub fn key(
     cx: &App,
 ) -> bool {
     with(k, cx, |op, pasted| apply(buf, op, pasted, max, allow))
+}
+
+/// A key on the field `edit` (`crate::text_edit`): a clipboard key on its selection
+/// ([`TextEdit::clip`]), else a caret, selection, delete or typed key ([`TextEdit::key`]), within
+/// `max` characters that `allow` takes. Enter, Esc and the rest come back
+/// [`Edited::Ignored`] for the field's own meaning.
+pub fn edit_key(
+    k: &Keystroke,
+    edit: &mut TextEdit,
+    max: usize,
+    allow: impl Fn(char) -> bool,
+    cx: &App,
+) -> Edited {
+    let mut changed = false;
+    if with(k, cx, |op, pasted| {
+        let before = edit.text().to_owned();
+        let out = edit.clip(op, pasted, max, &allow);
+        changed = edit.text() != before;
+        out
+    }) {
+        return if changed {
+            Edited::Changed
+        } else {
+            Edited::Kept
+        };
+    }
+    edit.key(&Key::of(k), max, allow)
 }
 
 #[cfg(test)]

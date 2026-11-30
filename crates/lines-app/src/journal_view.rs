@@ -1442,14 +1442,15 @@ impl JournalView {
                 cx.notify();
                 return;
             }
-            // AltGr (Ctrl+Alt on Windows) types characters such as @ { €; other modified
-            // keys are commands and still work while editing.
+            // AltGr (Ctrl+Alt on Windows) types characters such as @ { €, and the field's
+            // caret keys (Ctrl+Left, Ctrl+A, …) are its own; other modified keys are commands
+            // and still work while editing.
             let alt_gr = m.control && m.alt && k.key_char.is_some();
-            if (m.control || m.alt || m.platform) && !alt_gr {
+            if (m.control || m.alt || m.platform) && !alt_gr && !crate::text_edit::is_edit_key(k) {
                 return;
             }
             use crate::journal_tags::TagKey;
-            match ed.key(k.key.as_str(), k.key_char.as_deref()) {
+            match ed.key_with(&crate::text_edit::Key::of(k)) {
                 TagKey::Typing => {}
                 TagKey::Changed(e) => self.save(e),
                 TagKey::Close(e) => {
@@ -2072,7 +2073,17 @@ impl JournalView {
                 }
                 c
             };
-        let caret = |on: bool| if on { "▏" } else { "" };
+        // The field being typed: its caret and selection (`crate::text_field`).
+        let field = |id: &'static str, e: &crate::text_edit::TextEdit, cx: &mut Context<Self>| {
+            crate::text_field::field(id, e, &t).on_mouse(cx.listener(
+                |v: &mut Self, m: &crate::text_edit::Mouse, _, cx| {
+                    if let Some(ed) = &mut v.tags {
+                        ed.mouse(*m);
+                    }
+                    cx.notify();
+                },
+            ))
+        };
         let tags_on = ed.field == Field::Tags;
         let input = div()
             .id("journal-tags-input")
@@ -2099,12 +2110,22 @@ impl JournalView {
                 div().text_color(t.text_dim).child("Add a tag")
             } else if ed.input.is_empty() {
                 div()
+                    .flex()
+                    .flex_row()
                     .text_color(t.text_dim)
-                    .child(format!("{}type a tag, Enter to add", caret(true)))
+                    .child(field("journal-tags-typing", &ed.input, cx))
+                    .child("type a tag, Enter to add")
+            } else if tags_on {
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(40.0))
+                    .text_color(t.text_main)
+                    .child(field("journal-tags-typing", &ed.input, cx))
             } else {
                 div()
                     .text_color(t.text_main)
-                    .child(format!("{}{}", ed.input, caret(tags_on)))
+                    .child(ed.input.text().to_owned())
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -2134,8 +2155,10 @@ impl JournalView {
                 )
         });
         let note_on = ed.field == Field::Note;
-        let note_text = if !ed.note.is_empty() || note_on {
-            (format!("{}{}", ed.note, caret(note_on)), t.text_main)
+        let note_text = if note_on {
+            (String::new(), t.text_main)
+        } else if !ed.note.is_empty() {
+            (ed.note.text().to_owned(), t.text_main)
         } else if ed.mixed_note {
             ("Notes differ: typing replaces them".to_owned(), t.text_dim)
         } else {
@@ -2151,7 +2174,14 @@ impl JournalView {
             .rounded_sm()
             .cursor_text()
             .text_color(note_text.1)
-            .child(note_text.0)
+            .map(|d| {
+                if note_on {
+                    d.flex()
+                        .child(field("journal-tags-note-typing", &ed.note, cx))
+                } else {
+                    d.child(note_text.0)
+                }
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _: &MouseDownEvent, _, cx| {

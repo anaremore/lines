@@ -53,6 +53,7 @@ use crate::persist::{self, Writer};
 use crate::strategy_view::StrategyView;
 use crate::tabstate::{self, Leaf, PaneState};
 use crate::tape_view::{TapeOptions, TapeView};
+use crate::text_edit::{Edited, Mouse, TextEdit};
 use crate::theme::Theme;
 use crate::versioned;
 use crate::wsdoc::StudyVisibility;
@@ -769,14 +770,16 @@ struct TabDrag {
     active: bool,
 }
 
+/// The prompts' typed fields (Save as, Rename tab, Go to) are `crate::text_edit` fields: a
+/// caret, a selection, word keys and the mouse.
 enum Prompt {
     SaveAs {
-        text: String,
+        text: TextEdit,
         error: Option<String>,
     },
     /// Rename the tab it was opened for (empty: named after its symbols again).
     RenameTab {
-        text: String,
+        text: TextEdit,
         error: Option<String>,
         /// The tab's index when the prompt opened.
         tab: usize,
@@ -788,7 +791,7 @@ enum Prompt {
     },
     /// The replay bar's Go to: a time (and date) in the display time zone.
     GoTo {
-        text: String,
+        text: TextEdit,
         error: Option<String>,
     },
     /// Every command, ranked for what is typed (`palette_rank::rank`: run before first, then
@@ -803,10 +806,7 @@ enum Prompt {
     },
     /// A list in the palette's place (`crate::palette_lists`), its rows built afresh each
     /// frame (a lockout ends, a refresh finishes while it is open).
-    List {
-        kind: ListKind,
-        selected: usize,
-    },
+    List { kind: ListKind, selected: usize },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1378,7 +1378,7 @@ impl WindowView {
         }
         if rc == crate::commands::ReplayCmd::GoTo {
             self.prompt = Some(Prompt::GoTo {
-                text: String::new(),
+                text: TextEdit::default(),
                 error: None,
             });
             cx.notify();
@@ -2051,7 +2051,7 @@ impl WindowView {
             Command::RenameTab => {
                 let text = self.tab().name.clone().unwrap_or_default();
                 self.prompt = Some(Prompt::RenameTab {
-                    text,
+                    text: TextEdit::new(text),
                     error: None,
                     tab: self.active,
                 });
@@ -2064,11 +2064,11 @@ impl WindowView {
             Command::SaveAs => {
                 let name = cx.global::<Workspace>().name.clone();
                 self.prompt = Some(Prompt::SaveAs {
-                    text: if wsdoc::valid_name(&name).is_ok() {
+                    text: TextEdit::new(if wsdoc::valid_name(&name).is_ok() {
                         name
                     } else {
                         String::new()
-                    },
+                    }),
                     error: None,
                 });
             }
@@ -2955,7 +2955,7 @@ impl WindowView {
     fn prompt_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let list_now = self.list_now(cx);
         match self.prompt.as_mut() {
-            Some(Prompt::SaveAs { text, error }) => match wsdoc::valid_name(text) {
+            Some(Prompt::SaveAs { text, error }) => match wsdoc::valid_name(text.text()) {
                 Ok(name) => {
                     save_named(&name, cx);
                     self.prompt = None;
@@ -2963,7 +2963,7 @@ impl WindowView {
                 Err(e) => *error = Some(e),
             },
             Some(Prompt::RenameTab { text, tab, .. }) => {
-                let name = tabstate::tab_name(text);
+                let name = tabstate::tab_name(text.text());
                 if let Some(i) = tabstate::rename_target(*tab, self.tabs.len()) {
                     self.tabs[i].name = name;
                 }
@@ -3020,7 +3020,7 @@ impl WindowView {
                     .and_then(|r| r.control.clock())
                     .unwrap_or(lines_core::UtcMillis(0));
                 let zone = lines_core::display_tz::current();
-                match crate::replay_bar::parse_go_to(text, now, &zone) {
+                match crate::replay_bar::parse_go_to(text.text(), now, &zone) {
                     Ok(at) => {
                         self.prompt = None;
                         let note = crate::replay_bar::seek(at, cx);
@@ -3092,25 +3092,10 @@ impl WindowView {
         }
         match self.prompt.as_mut() {
             Some(Prompt::SaveAs { text, error } | Prompt::RenameTab { text, error, .. }) => {
-                if crate::field_clip::key(k, text, MAX_PROMPT_NAME, |_| true, cx) {
+                if crate::field_clip::edit_key(k, text, MAX_PROMPT_NAME, |_| true, cx)
+                    == Edited::Changed
+                {
                     *error = None;
-                    cx.notify();
-                    return;
-                }
-                match key {
-                    "backspace" => {
-                        text.pop();
-                        *error = None;
-                    }
-                    _ => {
-                        if let Some(c) = k.key_char.as_deref().filter(|_| {
-                            !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform
-                        }) && text.chars().count() < MAX_PROMPT_NAME
-                        {
-                            text.push_str(c);
-                            *error = None;
-                        }
-                    }
                 }
             }
             Some(Prompt::List { kind, selected }) => {
@@ -3128,25 +3113,12 @@ impl WindowView {
                 "up" => *selected = (*selected + items.len().max(1) - 1) % items.len().max(1),
                 _ => {}
             },
-            Some(Prompt::GoTo { text, error }) if crate::field_clip::Clip::of(k).is_some() => {
-                crate::field_clip::key(k, text, MAX_GO_TO, |_| true, cx);
-                *error = None;
-            }
-            Some(Prompt::GoTo { text, error }) => match key {
-                "backspace" => {
-                    text.pop();
+            Some(Prompt::GoTo { text, error }) => {
+                if crate::field_clip::edit_key(k, text, MAX_GO_TO, |_| true, cx) == Edited::Changed
+                {
                     *error = None;
                 }
-                _ => {
-                    if let Some(c) = k.key_char.as_deref().filter(|_| {
-                        !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform
-                    }) && text.chars().count() < MAX_GO_TO
-                    {
-                        text.push_str(c);
-                        *error = None;
-                    }
-                }
-            },
+            }
             Some(Prompt::Palette {
                 query,
                 items,
@@ -4591,9 +4563,43 @@ impl WindowView {
         ))
     }
 
+    /// A press or drag on the prompt's field (`crate::text_field`).
+    fn prompt_mouse(&mut self, m: Mouse, cx: &mut Context<Self>) {
+        if let Some(
+            Prompt::SaveAs { text, .. }
+            | Prompt::RenameTab { text, .. }
+            | Prompt::GoTo { text, .. },
+        ) = self.prompt.as_mut()
+        {
+            text.mouse(m);
+        }
+        cx.notify();
+    }
+
     fn prompt_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.prompt.as_ref()?;
         let t = self.theme;
+        // The prompt's field: its caret and selection, then (empty) what to type, dimmed.
+        let field = |text: &TextEdit, placeholder: &'static str, cx: &mut Context<Self>| {
+            let f = crate::text_field::field("prompt-field", text, &t).on_mouse(
+                cx.listener(|this: &mut Self, m: &Mouse, _, cx| this.prompt_mouse(*m, cx)),
+            );
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .px_3()
+                .py_2()
+                .text_color(t.text_main)
+                .map(|d| {
+                    if text.is_empty() {
+                        d.child(div().flex_none().child(f))
+                            .child(div().pl_1().text_color(t.text_dim).child(placeholder))
+                    } else {
+                        d.child(f)
+                    }
+                })
+        };
         let row = |id: &'static str, i: usize, sel: bool, cx: &mut Context<Self>| {
             div()
                 .id((id, i))
@@ -4624,72 +4630,19 @@ impl WindowView {
             Prompt::RenameTab { text, error, .. } => (
                 crate::popover::Panel::RenameTab,
                 "Rename tab",
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .child(if text.is_empty() {
-                        div().text_color(t.text_dim).child("its symbols")
-                    } else {
-                        div().text_color(t.text_main).child(text.clone())
-                    })
-                    .child(
-                        div()
-                            .w(crate::zoom::ui(2.0))
-                            .h(crate::zoom::ui(15.0))
-                            .bg(t.accent),
-                    ),
+                field(text, "its symbols", cx),
                 error.clone(),
             ),
             Prompt::SaveAs { text, error } => (
                 crate::popover::Panel::SaveAs,
                 "Save workspace as",
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .child(if text.is_empty() {
-                        div().text_color(t.text_dim).child("name")
-                    } else {
-                        div().text_color(t.text_main).child(text.clone())
-                    })
-                    .child(
-                        div()
-                            .w(crate::zoom::ui(2.0))
-                            .h(crate::zoom::ui(15.0))
-                            .bg(t.accent),
-                    ),
+                field(text, "name", cx),
                 error.clone(),
             ),
             Prompt::GoTo { text, error } => (
                 crate::popover::Panel::GoTo,
                 "Go to (display time zone)",
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .child(if text.is_empty() {
-                        div()
-                            .text_color(t.text_dim)
-                            .child("10:30 or 2026-11-05 10:30")
-                    } else {
-                        div().text_color(t.text_main).child(text.clone())
-                    })
-                    .child(
-                        div()
-                            .w(crate::zoom::ui(2.0))
-                            .h(crate::zoom::ui(15.0))
-                            .bg(t.accent),
-                    ),
+                field(text, "10:30 or 2026-11-05 10:30", cx),
                 error.clone(),
             ),
             Prompt::Open {

@@ -32,6 +32,14 @@ pub fn render(
             view.menu_click(i, part, cx);
         })
     };
+    // The field being typed: a press places its caret, a drag selects (`crate::text_field`).
+    let typed = |id: (&'static str, usize), edit: &crate::text_edit::TextEdit| {
+        crate::text_field::field(id, edit, t).on_mouse(cx.listener(
+            |view: &mut ChartView, m: &crate::text_edit::Mouse, _, cx| {
+                view.menu_field_mouse(*m, cx)
+            },
+        ))
+    };
     let mut body = div().flex().flex_col().py_1();
     // Controls of one setting share a line: "Reset  [ETH] [RTH] …".
     let mut i = 0;
@@ -48,6 +56,33 @@ pub fn render(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_dim)
                         .child(h.to_string()),
+                );
+                i += 1;
+            }
+            Item::Naming(name) => {
+                body = body.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .text_size(crate::zoom::ui(12.0))
+                        .text_color(t.text_dim)
+                        .child(div().flex_none().child("Template name:"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(t.accent)
+                                .text_color(t.text_main)
+                                .child(typed(("naming", i), name)),
+                        )
+                        .child(div().flex_none().child("(Enter saves, Esc cancels)")),
                 );
                 i += 1;
             }
@@ -259,7 +294,7 @@ pub fn render(
                 label,
                 less,
                 more,
-                typed,
+                typed: value_typed,
                 dim,
                 typing,
                 refused,
@@ -315,7 +350,7 @@ pub fn render(
                             )])))
                             .rounded_sm()
                             .border_1()
-                            .border_color(if selected || *typing {
+                            .border_color(if selected || typing.is_some() {
                                 t.accent
                             } else if *refused {
                                 t.destructive
@@ -323,11 +358,14 @@ pub fn render(
                                 t.axis_line
                             })
                             .text_color(if *dim { t.text_dim } else { t.text_main })
-                            .when(typed.is_some(), |d| {
+                            .when(value_typed.is_some(), |d| {
                                 d.cursor_text()
                                     .on_mouse_down(MouseButton::Left, click(i, MenuPart::Primary))
                             })
-                            .child(label.clone()),
+                            .map(|d| match typing {
+                                Some(e) => d.child(typed(("step-typing", i), e).align_right()),
+                                None => d.child(label.clone()),
+                            }),
                     )
                     .child(button(
                         ("step-more", i),
@@ -369,7 +407,7 @@ pub fn render(
                     .py(px(1.0))
                     .rounded_sm()
                     .border_1()
-                    .border_color(if selected || *typing {
+                    .border_color(if selected || typing.is_some() {
                         t.accent
                     } else if *refused {
                         t.destructive
@@ -377,14 +415,22 @@ pub fn render(
                         t.axis_line
                     })
                     .text_size(crate::zoom::ui(12.0))
-                    .text_color(if empty { t.text_dim } else { t.text_main })
-                    .truncate()
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, click(i, MenuPart::Primary))
-                    .child(if empty {
-                        (*placeholder).to_owned()
-                    } else {
-                        text.clone()
+                    .map(|d| match typing {
+                        // Being typed: its caret and selection, scrolled to the caret.
+                        Some(e) => d
+                            .flex()
+                            .text_color(t.text_main)
+                            .child(typed(("field-typing", i), e)),
+                        None => d
+                            .truncate()
+                            .text_color(if empty { t.text_dim } else { t.text_main })
+                            .child(if empty {
+                                (*placeholder).to_owned()
+                            } else {
+                                text.clone()
+                            }),
                     });
                 body = body.child(group_line(group, field.into_any_element(), t));
                 i += 1;
