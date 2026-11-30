@@ -4,6 +4,7 @@
 
 mod account_menu;
 pub mod agent;
+mod attribution;
 mod bench;
 mod brackets;
 mod chain_lines;
@@ -815,14 +816,21 @@ struct Cli {
     settings_search: Option<String>,
     /// Screenshot: change settings in the window first, as the trader would (`KEY=VALUE`:
     /// a number, `on`/`off`, or a choice's position from 0). A loosened guardrail shows its
-    /// confirmation. Repeatable.
+    /// confirmation. `conn-open:SOURCE.KEY` opens a source's option list on Connections.
+    /// Repeatable.
     #[arg(long, requires = "settings")]
     settings_set: Vec<String>,
-    /// Screenshot: register an example source that describes an API key and a choice
-    /// (Settings › Connections evidence); KEY is its saved key in this run's in-memory
+    /// Screenshot: register an example source that describes an API key, a choice, a server
+    /// list and the logos and notices a vendor may require (Settings › Connections and
+    /// attribution evidence; synthetic logos); KEY is its saved key in this run's in-memory
     /// keychain, `none` for none. Never the user's keychain.
-    #[arg(long, value_name = "KEY", requires = "settings")]
+    #[arg(long, value_name = "KEY", requires = "screenshot")]
     example_connection: Option<String>,
+    /// Screenshot: show the replay's data as this registered source's (as a recording made
+    /// from it would be): its logos strip at the bottom of every window and its notices, as
+    /// while connected to it. Needs a source whose connector requires attribution.
+    #[arg(long, value_name = "SOURCE", requires = "screenshot")]
+    attribute_as: Option<String>,
     /// Screenshot: the Settings window's size, WxH logical px (default 860x620; the window
     /// can't be made smaller than 640x420).
     #[arg(long, requires = "settings", value_parser = parse_size)]
@@ -2153,6 +2161,15 @@ where
                 .map(|d| settings_key(&d.join("settings.json"), "connections"))
                 .unwrap_or_default(),
         );
+    }
+    // Connectors' logos and notices (decoded once, here), and a screenshot's replay shown as
+    // a source's (`--attribute-as`).
+    attribution::install(&lines_feed::extension::registered(), ext.brokers());
+    if let Some(name) = &cli.attribute_as {
+        if !attribution::marks().iter().any(|m| &m.owner == name) {
+            bail!("--attribute-as: no registered source {name:?} has attribution");
+        }
+        attribution::attribute_as(name);
     }
     let (mut run_sources, limited) = run_sources(&cli, &ext, &choice, &store_prefs)?;
     let config = run_sources[0].1.clone();

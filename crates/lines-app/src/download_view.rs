@@ -788,6 +788,12 @@ impl Render for DownloadWindow {
                     }))
                     .child(buttons),
             )
+            // A connector's logos strip, as in every window (`crate::attribution`).
+            .children(crate::attribution::strip(
+                &t,
+                f32::from(window.viewport_size().width),
+                window.scale_factor(),
+            ))
     }
 }
 

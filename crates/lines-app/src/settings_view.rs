@@ -255,6 +255,8 @@ pub struct SettingsWindow {
     /// The window's width as of this frame (logical px; 0 before the first): where a long
     /// choice's chips go (`line_view`).
     win_w: f32,
+    /// The window's device scale as of this render (logos are drawn 1:1, `attribution`).
+    win_scale: f32,
     /// Risk changes the trading core hasn't answered yet, oldest first.
     awaiting: Vec<Awaiting>,
     /// The trading accounts' revisions last shown (the watcher repaints when they move).
@@ -443,6 +445,7 @@ pub fn check_shot(section: &str, set: &[String]) -> anyhow::Result<()> {
     }
     for s in set.iter().filter(|s| {
         !s.starts_with("account=")
+            && !s.starts_with(CONN_OPEN)
             && *s != "trading.brackets=edit"
             && !s.starts_with("keys:")
             && !s.starts_with("groups:")
@@ -455,6 +458,10 @@ pub fn check_shot(section: &str, set: &[String]) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `--settings-set conn-open:SOURCE.KEY`: a source's option list open (Settings › Connections).
+#[cfg(feature = "screenshot")]
+const CONN_OPEN: &str = "conn-open:";
 
 /// `--settings-set` infix after a list setting's key (`appearance.time_zone=list:Q`): its
 /// list, open, with the rest typed in it.
@@ -517,6 +524,21 @@ pub fn open_for_screenshot(
         for s in &set {
             if let Some(g) = s.strip_prefix("groups:") {
                 v.groups.shot(g);
+                continue;
+            }
+            // `conn-open:SOURCE.KEY`: a source's option list open on Settings › Connections.
+            if let Some(at) = s.strip_prefix(CONN_OPEN) {
+                if let Some((src, key)) = at.split_once('.')
+                    && let Some(f) = crate::connections::rows()
+                        .into_iter()
+                        .filter(|r| r.name == src)
+                        .flat_map(|r| r.fields)
+                        .find(|f| f.key == key)
+                {
+                    v.conn.toggle_open(src, f.key);
+                } else {
+                    tracing::warn!("--settings-set {s}: no such source setting");
+                }
                 continue;
             }
             if s.starts_with("keys:") {
@@ -1079,6 +1101,7 @@ impl SettingsWindow {
             seen_data: 0,
             scroll: gpui::ScrollHandle::new(),
             win_w: 0.0,
+            win_scale: 1.0,
             scrolled: None,
             awaiting: Vec::new(),
             conn: Default::default(),
@@ -1809,6 +1832,14 @@ impl SettingsWindow {
         if ((self.section == Section::Groups && self.query.trim().is_empty()) || self.groups.busy())
             && self.groups.key(ev, cx)
         {
+            cx.notify();
+            return;
+        }
+        // A source's option list open takes every key (↑/↓, Enter picks, Esc closes).
+        if self.conn.open.is_some() {
+            if let Some(a) = self.conn.list_key(ev) {
+                self.conn_action(a, cx);
+            }
             cx.notify();
             return;
         }
@@ -3683,9 +3714,14 @@ impl SettingsWindow {
                     })));
                 }
             }
+            // Only a value the field offers (never an unavailable option, whatever pressed it).
             Action::Set(name, key, value) => {
-                self.conn_commit(crate::connections_view::Commit::Plain(name, key, value), cx)
+                self.conn.open = None;
+                if crate::connections::settable(&name, key, &value) {
+                    self.conn_commit(crate::connections_view::Commit::Plain(name, key, value), cx)
+                }
             }
+            Action::Open(name, key) => self.conn.toggle_open(&name, key),
             // The calendar's Refresh now: its refresher, not a feed.
             Action::Test(name) if name == crate::econ_refresh::NAME => {
                 crate::econ_refresh::refresh_now()
@@ -4091,6 +4127,7 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(crate::zoom::rem());
         self.win_w = f32::from(window.viewport_size().width);
+        self.win_scale = window.scale_factor();
         let t = self.theme;
         // What the trading core reports (in force, waiting, lockouts) as of this frame; a
         // busy cache keeps the last frame's.
@@ -4198,29 +4235,34 @@ impl Render for SettingsWindow {
         let mut target_group: Option<(usize, usize)> = None;
         // Blocks shown after a line: the preset editor, the time zone's and the UI font's
         // lists, the keys.
-        let extras = |v: &Self, keys: &[usize], cx: &mut Context<Self>| -> Vec<AnyElement> {
-            let mut out = Vec::new();
-            for &i in keys {
-                match schema::all()[i].key {
-                    "trading.brackets" => out.extend(v.editor_view()),
-                    "keys.list" => out.extend(crate::keys_view::list(&v.keys, &v.theme, cx)),
-                    // Settings › Connections: a card per source (decision 0030).
-                    k if k == schema::CONNECTIONS_LIST => {
-                        out.push(crate::connections_view::list(&v.conn, &v.theme, cx))
+        let extras =
+            |v: &Self, keys: &[usize], cx: &mut Context<Self>| -> Vec<AnyElement> {
+                let mut out = Vec::new();
+                for &i in keys {
+                    match schema::all()[i].key {
+                        "trading.brackets" => out.extend(v.editor_view()),
+                        "keys.list" => out.extend(crate::keys_view::list(&v.keys, &v.theme, cx)),
+                        // Settings › Connections: a card per source (decision 0030).
+                        k if k == schema::CONNECTIONS_LIST => out.push(
+                            crate::connections_view::list(&v.conn, &v.theme, v.win_scale, cx),
+                        ),
+                        // Settings › Plugins: a card per installed plugin.
+                        k if k == schema::PLUGINS_LIST => {
+                            out.push(crate::plugins_view::list(&v.plugins, &v.theme, cx))
+                        }
+                        // Settings › About › Notices: connectors' attribution, then Lines' own.
+                        k if k == schema::NOTICES_LIST => {
+                            out.push(crate::attribution::notices(&v.theme, v.win_scale))
+                        }
+                        // Settings › Groups: the groups and new paper accounts.
+                        k if k == schema::GROUPS_LIST => {
+                            out.push(crate::groups_view::list(&v.groups, &v.theme, cx))
+                        }
+                        _ => {}
                     }
-                    // Settings › Plugins: a card per installed plugin.
-                    k if k == schema::PLUGINS_LIST => {
-                        out.push(crate::plugins_view::list(&v.plugins, &v.theme, cx))
-                    }
-                    // Settings › Groups: the groups and new paper accounts.
-                    k if k == schema::GROUPS_LIST => {
-                        out.push(crate::groups_view::list(&v.groups, &v.theme, cx))
-                    }
-                    _ => {}
                 }
-            }
-            out
-        };
+                out
+            };
         if searching {
             if rows.is_empty() {
                 main = main.child(div().text_color(t.text_dim).child("No setting matches"));
@@ -4543,6 +4585,8 @@ impl Render for SettingsWindow {
                             .child("Ctrl+Z undo · Ctrl+R reset"),
                     ),
             )
+            // A connector's logos strip, as in every window (`crate::attribution`).
+            .children(crate::attribution::strip(&t, self.win_w, self.win_scale))
     }
 }
 

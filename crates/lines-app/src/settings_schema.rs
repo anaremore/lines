@@ -147,6 +147,8 @@ impl Scope {
 pub const CONNECTIONS_LIST: &str = "connections.list";
 /// Settings › Plugins' cards (`plugins_view`).
 pub const PLUGINS_LIST: &str = "plugins.list";
+/// Settings › About › Notices: connectors' attribution, then Lines' own (`attribution`).
+pub const NOTICES_LIST: &str = "about.notices";
 /// Settings › Groups' page (`groups_view`).
 pub const GROUPS_LIST: &str = "groups.list";
 /// The public sources' switches: rows for search and the palette, drawn on their cards.
@@ -2567,6 +2569,18 @@ fn table() -> Vec<Setting> {
             },
             None,
         ),
+        // About › Notices: drawn by `attribution::notices` (nothing saved).
+        s(
+            NOTICES_LIST,
+            Sec::About,
+            "Notices",
+            "Copyright, trademark and license notices.",
+            Scope::ReadOnly,
+            Normal,
+            Info,
+            |_, _, _| Value::Text(String::new()),
+            None,
+        ),
     ]
 }
 
@@ -3339,6 +3353,7 @@ const ABOUT: &[Group] = &[
             line!("diagnostics.folder"),
         ],
     ),
+    group("NOTICES", &[line!(NOTICES_LIST)]),
 ];
 
 /// A section's page: its groups and lines, in order. Every setting is on exactly one line of
@@ -3743,6 +3758,8 @@ mod tests {
                 GROUPS_LIST,
                 // Settings › Plugins' cards (each plugin's own settings, nothing of the table's).
                 PLUGINS_LIST,
+                // Settings › About › Notices (connectors' attribution and Lines', nothing saved).
+                NOTICES_LIST,
             ]
         );
         assert_eq!(by_key("charts.trades").map(|s| s.section), Some(S::Charts));

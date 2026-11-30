@@ -1,5 +1,6 @@
 //! Settings › Connections' page (decisions 0030 §3–4 and 0035): one card per source with its state, its
-//! plan, its on/off switch, the settings it describes (text, choice, switch, secret) and Test.
+//! plan, its on/off switch, the settings it describes (text, choice, option list, switch,
+//! secret), Test, and the logos its connector requires (`crate::attribution`).
 //!
 //! A saved secret is never shown again in full (only "Configured", where it comes from and
 //! its last 4 characters): the keychain is read on a worker thread (a keychain may block) and
@@ -20,6 +21,7 @@ use lines_feed::registry::Subscription;
 use lines_feed::store::FeedStatus;
 
 use crate::connections::{self as conn, Tone};
+use crate::drop_list::{DropList, Entry, Outcome};
 use crate::settings_view::SettingsWindow;
 use crate::theme::Theme;
 
@@ -67,9 +69,21 @@ struct Worker {
     done: mpsc::Receiver<Loaded>,
 }
 
+/// An option list's open list (`FieldKind::Options`): floats under its field.
+pub(crate) struct OpenList {
+    pub source: String,
+    pub key: &'static str,
+    /// Each row's value (an unavailable one is listed, never picked).
+    pub values: Vec<&'static str>,
+    pub list: DropList,
+    pub scroll: gpui::ScrollHandle,
+}
+
 /// What the page holds between frames.
 #[derive(Default)]
 pub(crate) struct ConnPage {
+    /// An option list open (one at a time).
+    pub(crate) open: Option<OpenList>,
     loaded: Option<Loaded>,
     worker: Option<Worker>,
     /// A secret's Remove pressed once: a second press within `REMOVE_CONFIRM` removes it.
@@ -96,8 +110,10 @@ pub(crate) enum Action {
     /// Start typing a text or secret field.
     Edit(String, Field),
     Remove(String, &'static str),
-    /// A plain field's value (a choice, or a switch's `on`/`off`).
+    /// A plain field's value (a choice, an option, or a switch's `on`/`off`).
     Set(String, &'static str, String),
+    /// Open (or close) an option list's list.
+    Open(String, &'static str),
     Test(String),
     Save,
     Cancel,
@@ -179,6 +195,7 @@ impl ConnPage {
     /// keys can't land in it unseen.
     pub(crate) fn leave(&mut self) {
         self.edit = None;
+        self.open = None;
         self.remove_armed = None;
         self.focus.set(0);
     }
@@ -202,6 +219,81 @@ impl ConnPage {
         self.remove_armed
             .as_ref()
             .is_some_and(|(s, k, at)| s == source && *k == key && at.elapsed() < REMOVE_CONFIRM)
+    }
+
+    /// Open `source`'s option list `key`, lit at the value in force; closes it if it is open.
+    pub(crate) fn toggle_open(&mut self, source: &str, key: &'static str) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.source == source && o.key == key)
+        {
+            self.open = None;
+            return;
+        }
+        self.edit = None;
+        let Some(field) = conn::rows()
+            .into_iter()
+            .filter(|r| r.name == source)
+            .flat_map(|r| r.fields)
+            .find(|f| f.key == key)
+        else {
+            return;
+        };
+        let FieldKind::Options(options) = field.kind else {
+            return;
+        };
+        let now = conn::plain_value(&conn::saved_plain(), source, &field);
+        let current = options.iter().position(|c| Some(c.value) == now.as_deref());
+        let entries = options
+            .iter()
+            .map(|c| match c.unavailable {
+                Some(why) => Entry::unavailable(c.value, why),
+                None => Entry::new(c.value),
+            })
+            .collect();
+        let list = DropList::new(entries, false, false, current);
+        let scroll = gpui::ScrollHandle::new();
+        crate::drop_view::reveal(&scroll, &list, true);
+        self.open = Some(OpenList {
+            source: source.to_owned(),
+            key,
+            values: options.iter().map(|c| c.value).collect(),
+            list,
+            scroll,
+        });
+    }
+
+    /// A key while an option list is open: it takes every key. `Some`: set the picked value.
+    pub(crate) fn list_key(&mut self, ev: &KeyDownEvent) -> Option<Action> {
+        let o = self.open.as_mut()?;
+        let k = &ev.keystroke;
+        let outcome = o
+            .list
+            .key(&k.key, k.key_char.as_deref(), std::time::Instant::now());
+        self.outcome(outcome)
+    }
+
+    /// A click on row `k` of the open list.
+    pub(crate) fn list_pick(&mut self, k: usize) -> Option<Action> {
+        let outcome = self.open.as_mut()?.list.choose(k);
+        self.outcome(outcome)
+    }
+
+    fn outcome(&mut self, outcome: Outcome) -> Option<Action> {
+        match outcome {
+            Outcome::Pick(i) => {
+                let o = self.open.take()?;
+                o.values
+                    .get(i)
+                    .map(|v| Action::Set(o.source, o.key, (*v).to_owned()))
+            }
+            Outcome::Close => {
+                self.open = None;
+                None
+            }
+            _ => None,
+        }
     }
 
     /// ↑/↓ move the keyboard between the page's controls; Enter or Space press the one it is
@@ -533,7 +625,13 @@ fn env_override(f: &Field) -> Option<&'static str> {
 }
 
 /// The page: one card per source (`connections::rows`).
-pub(crate) fn list(page: &ConnPage, t: &Theme, cx: &mut Context<SettingsWindow>) -> AnyElement {
+/// `scale`: the window's device scale (logos are drawn 1:1).
+pub(crate) fn list(
+    page: &ConnPage,
+    t: &Theme,
+    scale: f32,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
     page.controls.borrow_mut().clear();
     let mut ctl = Ctl { page, next: 0 };
     let settings = crate::picker_view::settings(cx);
@@ -843,6 +941,65 @@ pub(crate) fn list(page: &ConnPage, t: &Theme, cx: &mut Context<SettingsWindow>)
                         .collect();
                     segments(&id, &opts, &mut ctl, t, cx)
                 }
+                (FieldKind::Options(options), _) => {
+                    let a = Action::Open(name.clone(), f.key);
+                    let at = ctl.next;
+                    let focused = ctl.take(&a);
+                    let open = page
+                        .open
+                        .as_ref()
+                        .filter(|o| o.source == name && o.key == f.key);
+                    let now = conn::plain_value(&plain, &name, f).unwrap_or_default();
+                    let trigger = crate::drop_view::trigger(
+                        ("conn-drop", at),
+                        now.clone(),
+                        focused,
+                        open.is_some(),
+                        false,
+                        0,
+                        t,
+                    )
+                    .min_w(crate::zoom::ui(160.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _, _, cx| v.conn_action(a.clone(), cx)),
+                    );
+                    let list = open.map(|o| {
+                        let current = options.iter().position(|c| c.value == now);
+                        let el = crate::drop_view::list(
+                            "conn-drop-list",
+                            &o.list,
+                            &|k| Some(k) == current,
+                            crate::layout_rec::POPUP,
+                            t,
+                            cx,
+                            |v: &mut SettingsWindow, k, _, cx| {
+                                if let Some(a) = v.conn.list_pick(k) {
+                                    v.conn_action(a, cx);
+                                }
+                            },
+                        );
+                        (el, o.scroll.clone(), crate::drop_view::cap(), t.panel)
+                    });
+                    let mut d = div().flex().flex_row().items_center().gap_1().child(
+                        crate::dropdown::dropdown_list(trigger, list)
+                            .lint_trigger(&now)
+                            .on_dismiss(Box::new(cx.listener(
+                                |v: &mut SettingsWindow, _: &gpui::MouseDownEvent, _, cx| {
+                                    v.conn.open = None;
+                                    cx.notify();
+                                },
+                            ))),
+                    );
+                    if let Some(var) = env_override(f) {
+                        d = d.child(
+                            div()
+                                .text_color(t.text_dim)
+                                .child(format!("{var} is set and overrides this")),
+                        );
+                    }
+                    d.into_any_element()
+                }
                 (FieldKind::Switch, _) => {
                     let now = conn::plain_value(&plain, &name, f).as_deref() == Some("on");
                     segments(
@@ -858,6 +1015,10 @@ pub(crate) fn list(page: &ConnPage, t: &Theme, cx: &mut Context<SettingsWindow>)
                 }
             };
             card = card.child(line(f.label, content, t));
+        }
+        // The logos its connector requires on its connection screen (`crate::attribution`).
+        if let Some(logos) = crate::attribution::card_logos(&name, t, scale) {
+            card = card.child(logos);
         }
         if row.broker.is_some() {
             // A broker's state line is its connection, live: no Test.
