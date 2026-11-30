@@ -106,6 +106,8 @@ pub fn watch_store<V: Pane>(cx: &mut Context<V>) {
         // The store whose refused login this pane already acted on (shown or hidden).
         // (Weak: it keeps the allocation, so a later store never reuses its address.)
         let mut refusal_seen: std::sync::Weak<ChartStore> = std::sync::Weak::new();
+        // The run's disconnects and connects seen (Settings › Connections).
+        let mut disconnects_seen = crate::sources::disconnects();
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(8))
@@ -119,6 +121,16 @@ pub fn watch_store<V: Pane>(cx: &mut Context<V>) {
                 {
                     refusal_seen = Arc::downgrade(pane.store());
                     if let Some(feed) = crate::sources::off_refused(pane.feed(), cx) {
+                        pane.set_feed(feed.clone(), cx);
+                        cx.emit(FeedChanged(feed));
+                    }
+                    cx.notify();
+                }
+                // A source disconnected or connected again: move off it, or start again on it.
+                let d = crate::sources::disconnects();
+                if d != disconnects_seen {
+                    disconnects_seen = d;
+                    if let Some(feed) = crate::sources::after_disconnects(pane.feed(), cx) {
                         pane.set_feed(feed.clone(), cx);
                         cx.emit(FeedChanged(feed));
                     }

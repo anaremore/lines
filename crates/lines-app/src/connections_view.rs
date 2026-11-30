@@ -6,6 +6,11 @@
 //! its last 4 characters): the keychain is read on a worker thread (a keychain may block) and
 //! only the masked form reaches the window. Replace types a new one; Remove takes two presses.
 //! Every control is reachable from the keyboard: ↑/↓ move between them, Enter or Space press.
+//!
+//! A connector's own buttons (`SourceExtension::actions`: Connect, Disconnect, fetching a list)
+//! sit beside Test: the app does the generic part (forget a refused login and try once, stop the
+//! source's feeds) and runs the connector's part on a worker thread, one press at a time, only
+//! when pressed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -16,7 +21,7 @@ use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, SharedString, Styled, div, prelude::FluentBuilder,
 };
-use lines_feed::extension::{Field, FieldKind};
+use lines_feed::extension::{ActionKind, Field, FieldKind, SourceAction};
 use lines_feed::registry::Subscription;
 use lines_feed::store::FeedStatus;
 
@@ -79,6 +84,13 @@ pub(crate) struct OpenList {
     pub scroll: gpui::ScrollHandle,
 }
 
+/// A connector's action running on its worker (`SourceExtension::run_action`).
+struct Running {
+    source: String,
+    action: SourceAction,
+    done: mpsc::Receiver<Result<String, String>>,
+}
+
 /// What the page holds between frames.
 #[derive(Default)]
 pub(crate) struct ConnPage {
@@ -90,7 +102,9 @@ pub(crate) struct ConnPage {
     remove_armed: Option<(String, &'static str, Instant)>,
     pub(crate) edit: Option<Edit>,
     test: Option<Test>,
-    /// Source → the last Test's words and whether it failed.
+    /// A connector's action being run (one at a time).
+    running: Option<Running>,
+    /// Source → the last Test's or action's words and whether it failed.
     results: HashMap<String, (String, bool)>,
     /// The keyboard's control, an index into `controls` (kept inside it as controls come
     /// and go).
@@ -115,6 +129,8 @@ pub(crate) enum Action {
     /// Open (or close) an option list's list.
     Open(String, &'static str),
     Test(String),
+    /// One of a connector's buttons (`SourceExtension::actions`).
+    Press(String, SourceAction),
     Save,
     Cancel,
 }
@@ -323,9 +339,14 @@ impl ConnPage {
         }
     }
 
-    /// The window's poll: the worker's answer, the running Test. `true`: redraw.
-    pub(crate) fn tick(&mut self) -> bool {
+    /// The window's poll: the worker's answer, a connector's action, the running Test.
+    /// `true`: redraw.
+    pub(crate) fn tick(&mut self, cx: &App) -> bool {
         let mut changed = false;
+        if let Some((source, action, answer)) = self.poll_running() {
+            self.action_done(&source, action, answer, cx);
+            changed = true;
+        }
         if let Some(w) = &self.worker {
             loop {
                 match w.done.try_recv() {
@@ -369,7 +390,7 @@ impl ConnPage {
                     format!("Connected in {:.1} s", t.started.elapsed().as_secs_f32()),
                     false,
                 )),
-                Some(FeedStatus::Failed(why)) => Some((format!("Refused: {why}"), true)),
+                Some(FeedStatus::Failed(why)) => Some((conn::refused_text(&why), true)),
                 _ if t.started.elapsed() >= TEST_FOR => Some((
                     match &t.last_reason {
                         Some(r) => format!("No answer in {} s: {r}", TEST_FOR.as_secs()),
@@ -387,6 +408,136 @@ impl ConnPage {
             }
         }
         changed
+    }
+
+    /// A connector's button pressed: the app's part of its kind (a disconnect stops the
+    /// source's feeds at once), then the connector's part on a worker thread (`connector`:
+    /// screenshots never run a connector's part, which may do I/O). One at a time.
+    pub(crate) fn press(&mut self, source: &str, action: SourceAction, connector: bool, cx: &App) {
+        if self.running.is_some() {
+            return;
+        }
+        if action.kind == ActionKind::Disconnect {
+            self.disconnect(source, cx);
+        }
+        if let Some(answer) = self.launch(source, action, connector) {
+            self.action_done(source, action, answer, cx);
+        }
+    }
+
+    /// Start the connector's part of `action` on a worker thread; `Some`: its answer now
+    /// (nothing to run: a screenshot, or no such connector), `None`: running (or another is).
+    fn launch(
+        &mut self,
+        source: &str,
+        action: SourceAction,
+        connector: bool,
+    ) -> Option<Result<String, String>> {
+        if self.running.is_some() {
+            return None;
+        }
+        self.results.remove(source);
+        if !connector {
+            return Some(Ok(String::new()));
+        }
+        let Some(ext) = lines_feed::extension::by_name(source) else {
+            return Some(Err(format!(
+                "{} is not in this build",
+                crate::sources::source_label(source)
+            )));
+        };
+        let (tx, done) = mpsc::channel();
+        let key = action.key;
+        let spawned = std::thread::Builder::new()
+            .name("lines-conn-action".into())
+            .spawn(move || {
+                let _ = tx.send(ext.run_action(key).map_err(|e| format!("{e:#}")));
+            });
+        match spawned {
+            Ok(_) => {
+                self.running = Some(Running {
+                    source: source.to_owned(),
+                    action,
+                    done,
+                });
+                None
+            }
+            Err(e) => Some(Err(format!("couldn't start it: {e}"))),
+        }
+    }
+
+    /// The running action's answer, once it has one (its worker gone is a failure).
+    fn poll_running(&mut self) -> Option<(String, SourceAction, Result<String, String>)> {
+        let r = self.running.as_ref()?;
+        let answer = match r.done.try_recv() {
+            Ok(a) => a,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(format!("{} stopped unexpectedly", r.action.label))
+            }
+        };
+        let r = self.running.take()?;
+        Some((r.source, r.action, answer))
+    }
+
+    /// Disconnect: the run stops choosing the source (panes on it move to another that has
+    /// their symbol) and its feeds stop now, Test's too.
+    fn disconnect(&mut self, source: &str, cx: &App) {
+        if self.test.as_ref().is_some_and(|t| t.source == source) {
+            self.test = None;
+        }
+        let Some(env) = crate::workspace::try_env(cx) else {
+            return;
+        };
+        env.sources.disconnect(source);
+        if let Some(entry) = env.sources.get(source) {
+            let key = lines_feed::registry::source_key(&entry.base.source);
+            let stopped = crate::feeds::Feeds::registry(cx).stop_source(&key);
+            tracing::info!("{source}: disconnected ({stopped} feeds stopped)");
+        }
+    }
+
+    /// A connector's part answered: its words on the card (a failure as one). `true`: a
+    /// Connect that succeeded, so the app's part follows.
+    fn show(&mut self, source: &str, action: SourceAction, answer: Result<String, String>) -> bool {
+        match (action.kind, answer) {
+            (_, Err(why)) => {
+                self.results.insert(source.to_owned(), (why, true));
+                false
+            }
+            (ActionKind::Connect, Ok(_)) => true,
+            (_, Ok(words)) => {
+                if !words.trim().is_empty() {
+                    self.results.insert(source.to_owned(), (words, false));
+                }
+                false
+            }
+        }
+    }
+
+    /// A connector's part answered ([`Self::show`]); after Connect's, the run forgets the
+    /// source's refusal or disconnect and makes one attempt (as Test).
+    fn action_done(
+        &mut self,
+        source: &str,
+        action: SourceAction,
+        answer: Result<String, String>,
+        cx: &App,
+    ) {
+        if self.show(source, action, answer) {
+            if let Some(env) = crate::workspace::try_env(cx) {
+                env.sources.forget(source);
+            }
+            self.start_test(source, cx);
+        }
+    }
+
+    /// The connector's action running for `source`, if one is.
+    fn running_for(&self, source: &str) -> Option<&SourceAction> {
+        self.running
+            .as_ref()
+            .filter(|r| r.source == source)
+            .map(|r| &r.action)
     }
 
     /// Test a source: join (or start) its feed on its own symbol and wait for it to go live.
@@ -420,8 +571,10 @@ impl ConnPage {
                 });
             }
             Err(e) => {
-                self.results
-                    .insert(source.to_owned(), (format!("Refused: {e:#}"), true));
+                self.results.insert(
+                    source.to_owned(),
+                    (conn::refused_text(&format!("{e:#}")), true),
+                );
             }
         }
     }
@@ -707,11 +860,16 @@ pub(crate) fn list(
             .flatten();
         // A login refused this run stays shown after its panes moved to another source (their
         // stores, and so its status, are gone).
-        let feeds = conn::with_refusal(feeds, env.as_ref().and_then(|e| e.sources.refusal(&name)));
+        let refusal = env.as_ref().and_then(|e| e.sources.refusal(&name));
+        let disconnected = env.as_ref().is_some_and(|e| e.sources.disconnected(&name));
+        // A refused source was in the run (a screenshot's refusal marks one that isn't).
+        let in_run = entry.is_some() || refusal.is_some();
+        let feeds = conn::with_refusal(feeds, refusal);
         let state = match &row.broker {
             // A broker's state is its venue's (it has no feeds).
             Some(_) => conn::broker_state(&name, on),
-            None => conn::state(on, entry.is_some(), needs, &feeds),
+            None if on && disconnected => conn::State::Disconnected,
+            None => conn::state(on, in_run, needs, &feeds),
         };
         // The calendar's state is its refresh's, in words.
         let calendar_state = row.calendar.then(|| {
@@ -848,7 +1006,8 @@ pub(crate) fn list(
                         .loaded
                         .as_ref()
                         .map(|l| l.secrets.get(&(name.clone(), f.key)).cloned().flatten());
-                    let mut d = div().flex().flex_row().items_center().gap_1();
+                    // Wraps at narrow widths: Replace and Remove never clip.
+                    let mut d = div().flex().flex_row().flex_wrap().items_center().gap_1();
                     if let Some(var) = env_override(f) {
                         // Where the value comes from, never the value.
                         d = d.child(div().text_color(t.text_main).child(format!(
@@ -1026,7 +1185,7 @@ pub(crate) fn list(
             continue;
         }
         let testing = page.test.as_ref().is_some_and(|x| x.source == name);
-        let mut test_row = div().flex().flex_row().items_center().gap_2();
+        let mut test_row = div().flex().flex_row().flex_wrap().items_center().gap_2();
         test_row = if testing {
             test_row.child(field_box("Testing…".to_owned(), false, t))
         } else {
@@ -1039,7 +1198,24 @@ pub(crate) fn list(
                 cx,
             ))
         };
-        if let Some((words, bad)) = page.results.get(&name).filter(|_| !testing) {
+        // The connector's own buttons; the one running says so until it answers.
+        let running = page.running_for(&name);
+        for a in &row.actions {
+            test_row = if running.is_some_and(|r| r.key == a.key) {
+                test_row.child(field_box(format!("{}…", a.label), false, t))
+            } else {
+                test_row.child(button(
+                    format!("conn-{name}-action-{}", a.key),
+                    a.label,
+                    Action::Press(name.clone(), *a),
+                    &mut ctl,
+                    t,
+                    cx,
+                ))
+            };
+        }
+        let busy = testing || running.is_some();
+        if let Some((words, bad)) = page.results.get(&name).filter(|_| !busy) {
             test_row = test_row.child(
                 div()
                     .min_w_0()
@@ -1133,6 +1309,59 @@ mod tests {
         assert!(!p.remove_asks("acme", "k"));
         p.leave();
         assert!(p.edit.is_none());
+    }
+
+    /// A connector's button: its part runs on a worker, its words land on the card when it
+    /// answers (a failure as one), one press at a time; a screenshot's press runs nothing of
+    /// the connector's; a Connect that succeeds hands on to the app's part.
+    #[test]
+    fn a_connectors_button_runs_off_the_ui_thread_and_shows_its_words() {
+        use crate::connections::EXAMPLE_ACTIONS;
+        lines_feed::extension::register(std::sync::Arc::new(crate::connections::Example)).unwrap();
+        let [connect, _, refresh] = [EXAMPLE_ACTIONS[0], EXAMPLE_ACTIONS[1], EXAMPLE_ACTIONS[2]];
+        let mut p = ConnPage::default();
+        let end = Instant::now() + Duration::from_secs(10);
+        let wait = |p: &mut ConnPage| loop {
+            if let Some(a) = p.poll_running() {
+                return a;
+            }
+            assert!(Instant::now() < end, "timed out");
+            std::thread::yield_now();
+        };
+        assert_eq!(p.launch("example", refresh, true), None, "running");
+        assert_eq!(p.running_for("example"), Some(&refresh));
+        assert_eq!(p.launch("example", connect, true), None, "one at a time");
+        assert_eq!(p.running_for("example"), Some(&refresh));
+        let (src, a, answer) = wait(&mut p);
+        assert_eq!((src.as_str(), a), ("example", refresh));
+        assert!(!p.show(&src, a, answer));
+        assert_eq!(
+            p.results.get("example"),
+            Some(&("3 servers listed".to_owned(), false))
+        );
+        let nope = SourceAction {
+            key: "nope",
+            label: "Nope",
+            kind: ActionKind::Run,
+        };
+        assert_eq!(p.launch("example", nope, true), None);
+        let (src, a, answer) = wait(&mut p);
+        assert!(!p.show(&src, a, answer));
+        let (words, bad) = p.results.get("example").cloned().unwrap();
+        assert!(bad && words.contains("no action"), "{words}");
+        // Connect's own part answered: the app's part follows (it clears the last words).
+        assert_eq!(p.launch("example", connect, true), None);
+        let (src, a, answer) = wait(&mut p);
+        assert!(p.show(&src, a, answer));
+        assert!(!p.results.contains_key("example"));
+        // A screenshot's press: nothing of the connector's runs, nothing waits.
+        assert_eq!(p.launch("example", refresh, false), Some(Ok(String::new())));
+        assert!(p.running.is_none());
+        // A source no connector registered says so.
+        let answer = p.launch("nobody", refresh, true).unwrap();
+        assert!(answer.is_err());
+        assert!(!p.show("nobody", refresh, answer));
+        assert_eq!(p.results.get("nobody").map(|r| r.1), Some(true));
     }
 
     /// design.md §6: every control on the page is reachable from the keyboard: ↑/↓ move

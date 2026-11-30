@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use lines_feed::extension::{self, Field, FieldKind, SettingsStore};
+use lines_feed::extension::{self, Field, FieldKind, SettingsStore, SourceAction};
 use lines_feed::store::FeedStatus;
 use lines_trading::extension::BrokerExtension;
 
@@ -25,6 +25,8 @@ pub struct Row {
     /// The economic calendar's refresh (roadmap 8b, `crate::econ_refresh`): not a data
     /// source; no switch, its state is the refresh's, Refresh now in place of Test.
     pub calendar: bool,
+    /// Buttons its connector adds beside Test (Connect, Disconnect, fetching a list).
+    pub actions: Vec<SourceAction>,
 }
 
 /// What a broker's card needs beyond a source's.
@@ -149,6 +151,7 @@ pub fn rows() -> Vec<Row> {
             .unwrap_or_else(|| "Not reported by the connector".to_owned()),
         broker: None,
         calendar: false,
+        actions: e.actions(),
     };
     // The caller's own extensions, Coinbase, Kraken, then the built-in Databento: the order a
     // run prefers them in.
@@ -163,6 +166,7 @@ pub fn rows() -> Vec<Row> {
         plan: "Public data, no account: trades, top of book and depth".to_owned(),
         broker: None,
         calendar: false,
+        actions: Vec::new(),
     }));
     out.extend(ext.iter().filter(|e| e.name() == crate::DATABENTO).map(row));
     // Brokers after the data sources.
@@ -179,6 +183,7 @@ pub fn rows() -> Vec<Row> {
                 opt_in: e.opt_in(),
             }),
             calendar: false,
+            actions: Vec::new(),
         }
     }));
     out.push(calendar_row());
@@ -201,6 +206,7 @@ pub fn calendar_row() -> Row {
             .to_owned(),
         broker: None,
         calendar: true,
+        actions: Vec::new(),
     }
 }
 
@@ -232,6 +238,8 @@ pub enum State {
     Retrying(String),
     /// Its feeds were stopped.
     Stopped,
+    /// Disconnected from this page for this run (its Connect starts it again).
+    Disconnected,
     /// A broker this run opened, in its venue's words ("connected", "disconnected: ...").
     Venue {
         detail: String,
@@ -266,9 +274,10 @@ impl State {
             State::Connecting => "Connecting…".to_owned(),
             State::Connected { feeds: 1 } => "Connected: 1 symbol".to_owned(),
             State::Connected { feeds } => format!("Connected: {feeds} symbols"),
-            State::Refused(why) => format!("Refused: {why}"),
+            State::Refused(why) => refused_text(why),
             State::Retrying(why) => format!("Reconnecting: {why}"),
             State::Stopped => "Stopped".to_owned(),
+            State::Disconnected => "Disconnected".to_owned(),
             State::Venue { detail, .. } => {
                 let mut c = detail.chars();
                 match c.next() {
@@ -281,7 +290,11 @@ impl State {
 
     pub fn tone(&self) -> Tone {
         match self {
-            State::Off { .. } | State::NextStart | State::Idle | State::Stopped => Tone::Quiet,
+            State::Off { .. }
+            | State::NextStart
+            | State::Idle
+            | State::Stopped
+            | State::Disconnected => Tone::Quiet,
             State::Connecting => Tone::Busy,
             State::Connected { .. }
             | State::Venue {
@@ -292,6 +305,16 @@ impl State {
             } => Tone::Busy,
             State::NotSetUp { .. } | State::Refused(_) | State::Retrying(_) => Tone::Bad,
         }
+    }
+}
+
+/// A refusal as the page words it: a provider's own sentence (`Provider::describe_error`,
+/// ending with a period) as it is, else "Refused: " and the reason.
+pub fn refused_text(why: &str) -> String {
+    if why.trim_end().ends_with('.') {
+        why.to_owned()
+    } else {
+        format!("Refused: {why}")
     }
 }
 
@@ -623,6 +646,14 @@ impl lines_feed::provider::Provider for ExampleProvider {
     {
         lines_feed::coinbase::CoinbaseProvider.new_session(product, contract)
     }
+    fn describe_error(&self, e: &lines_feed::provider::SessionError) -> Option<String> {
+        match e {
+            lines_feed::provider::SessionError::LogonRejected { text, .. } => Some(format!(
+                "Example refused this login: {text}. Check the account, then press Connect."
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// A synthetic logo for the example (never a real vendor's artwork): a word-mark-like row of
@@ -649,6 +680,25 @@ pub const EXAMPLE_SERVERS: &[extension::Choice] = &[
     extension::Choice::new("Example Test"),
     extension::Choice::unavailable("Example Live", "after setup"),
     extension::Choice::unavailable("Example Colo", "after setup"),
+];
+
+/// The example's buttons: Connect, Disconnect, and a list it fetches.
+pub const EXAMPLE_ACTIONS: &[SourceAction] = &[
+    SourceAction {
+        key: "connect",
+        label: "Connect",
+        kind: extension::ActionKind::Connect,
+    },
+    SourceAction {
+        key: "disconnect",
+        label: "Disconnect",
+        kind: extension::ActionKind::Disconnect,
+    },
+    SourceAction {
+        key: "refresh",
+        label: "Refresh servers",
+        kind: extension::ActionKind::Run,
+    },
 ];
 
 impl extension::SourceExtension for Example {
@@ -704,6 +754,17 @@ impl extension::SourceExtension for Example {
     }
     fn plan(&self) -> Option<String> {
         Some("Example only: real-time futures with depth".to_owned())
+    }
+    fn actions(&self) -> Vec<SourceAction> {
+        EXAMPLE_ACTIONS.to_vec()
+    }
+    /// Synthetic: never any I/O.
+    fn run_action(&self, key: &str) -> anyhow::Result<String> {
+        match key {
+            "connect" | "disconnect" => Ok(String::new()),
+            "refresh" => Ok(format!("{} servers listed", EXAMPLE_SERVERS.len())),
+            _ => anyhow::bail!("the example has no action {key:?}"),
+        }
     }
     fn attribution(&self) -> Option<extension::Attribution> {
         let year = lines_core::calendar::CivilDate::from_utc(lines_feed::now_utc()).year;
@@ -773,6 +834,44 @@ mod tests {
             Some("Example Test"),
             "a saved unavailable option reads as the default"
         );
+    }
+
+    /// A provider's own words for a refusal (a sentence) show as they are; anything else
+    /// after "Refused:". Disconnected reads quiet, in words.
+    #[test]
+    fn a_refusal_reads_in_the_providers_words() {
+        assert_eq!(
+            refused_text("key not entitled to GLBX"),
+            "Refused: key not entitled to GLBX"
+        );
+        let said =
+            "Example refused this login: permission denied. Check the account, then press Connect.";
+        assert_eq!(refused_text(said), said);
+        assert_eq!(State::Refused(said.into()).text(), said);
+        assert_eq!(State::Disconnected.text(), "Disconnected");
+        assert_eq!(State::Disconnected.tone(), Tone::Quiet);
+        let e = lines_feed::provider::SessionError::LogonRejected {
+            code: 13,
+            text: "permission denied".into(),
+        };
+        assert_eq!(
+            lines_feed::provider::error_text(&*Example.provider(), &e),
+            said
+        );
+    }
+
+    /// The example's buttons reach its card, and its own part of each answers without I/O.
+    #[test]
+    fn the_examples_buttons_are_on_its_card() {
+        extension::register(Arc::new(Example)).unwrap();
+        let row = rows().into_iter().find(|r| r.name == "example").unwrap();
+        assert_eq!(row.actions, EXAMPLE_ACTIONS);
+        assert_eq!(Example.run_action("refresh").unwrap(), "3 servers listed");
+        assert_eq!(Example.run_action("connect").unwrap(), "");
+        assert!(Example.run_action("nope").is_err());
+        // Built-in sources have none.
+        let coinbase = rows().into_iter().find(|r| r.name == "coinbase").unwrap();
+        assert!(coinbase.actions.is_empty());
     }
 
     /// The example's attribution: synthetic logos that decode, its notices with this year.

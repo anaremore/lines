@@ -242,6 +242,21 @@ pub trait Provider: Send + Sync {
         product: &Product,
         contract: Option<ContractKey>,
     ) -> Result<Box<dyn ProviderSession>, SessionError>;
+    /// A session error in words for people: what happened and what to do, as a sentence or
+    /// two ending with a period (shown as is on the pane, in Settings › Connections and in the
+    /// footer). `None`: the error's own text. Pure, cheap: no I/O.
+    fn describe_error(&self, e: &SessionError) -> Option<String> {
+        let _ = e;
+        None
+    }
+}
+
+/// What people read for a session error: the provider's words, else the error's own.
+pub fn error_text(provider: &dyn Provider, e: &SessionError) -> String {
+    provider
+        .describe_error(e)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| e.to_string())
 }
 
 #[cfg(test)]

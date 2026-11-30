@@ -237,6 +237,33 @@ impl FeedRegistry {
         }
     }
 
+    /// Stop every running feed on this source ([`source_key`]) now, whoever watches it (a
+    /// disconnect from Settings › Connections): each closes its connection and its store ends
+    /// `Stopped`; the registry forgets them, so the next subscription starts a fresh feed.
+    /// How many it stopped.
+    pub fn stop_source(&self, source_key: &str) -> usize {
+        let held: Vec<Arc<Shared>> = {
+            let mut inner = self.inner.lock();
+            let keys: Vec<SubKey> = inner
+                .feeds
+                .keys()
+                .filter(|k| k.source == source_key)
+                .cloned()
+                .collect();
+            keys.iter()
+                .filter_map(|k| inner.feeds.remove(k))
+                .filter_map(|w| w.upgrade())
+                .collect()
+        };
+        for s in &held {
+            if let Some(h) = s.handle.lock().as_ref() {
+                h.request_stop();
+            }
+        }
+        // Dropped after the lock (a last reference runs `Shared::drop`, which takes it).
+        held.len()
+    }
+
     /// Feeds currently running.
     pub fn running(&self) -> usize {
         self.inner
@@ -331,6 +358,39 @@ mod tests {
         // Subscribing again starts a fresh feed.
         let d = reg.subscribe(mock(None)).unwrap();
         assert!(!Arc::ptr_eq(d.store(), &store));
+    }
+
+    /// A disconnect stops a source's feeds while panes still hold them: each ends `Stopped`,
+    /// other sources' feeds run on, and the next subscription starts a fresh feed.
+    #[test]
+    fn stopping_a_source_stops_its_feeds_however_many_watch() {
+        let reg = FeedRegistry::new();
+        let a = reg.subscribe(mock(None)).unwrap();
+        let b = reg
+            .subscribe(mock(Some(Target::Product(catalog::NQ))))
+            .unwrap();
+        wait_until(|| a.store().read().status == crate::store::FeedStatus::Live);
+        let key = source_key(&mock(None).source);
+        assert_eq!(
+            reg.stop_source("coinbase wss://elsewhere"),
+            0,
+            "not its source"
+        );
+        assert_eq!(reg.stop_source(&key), 2);
+        assert_eq!(reg.running(), 0, "forgotten, though panes hold them");
+        assert!(reg.stores_of(&key).is_empty());
+        for s in [&a, &b] {
+            wait_until(|| s.store().read().status == crate::store::FeedStatus::Stopped);
+        }
+        let again = reg.subscribe(mock(None)).unwrap();
+        assert!(!again.same_feed(&a), "a fresh feed");
+        assert_eq!(reg.running(), 1);
+        drop((a, b));
+        assert_eq!(
+            reg.running(),
+            1,
+            "the old feeds' ends never drop the new one"
+        );
     }
 
     /// "Start recording" on a running feed: it reconnects once with a recorder, so the file
