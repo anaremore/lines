@@ -65,6 +65,17 @@ keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+# The console for a GUI-subsystem exe (`console.rs`): the version lines-agent already uses.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# `tests/console_cli.rs` starts `lines` with a missing standard handle (`CreateProcessW`).
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Without a display backend, GPUI on Linux is headless only, with a no-op text system: no

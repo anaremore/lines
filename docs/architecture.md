@@ -65,6 +65,10 @@ LINES_FUZZ_SMOKE_ITERS=20000 cargo test -p lines-fuzz --test smoke   # stable, m
 cargo run -p lines-app                                          # every enabled source (decision 0030): extensions, Coinbase, Kraken;
 # each starts only when a pane shows one of its symbols; Settings › Connections turns Coinbase or Kraken off (next start)
 cargo run -p lines-app -- --source mock                          # this source only: CQG-protocol mock (ES only), 5k updates/s
+# Windows: lines.exe is a GUI program (no console window on a double-click or a shortcut). From a terminal it prints
+# there (--help, --version, --headless, logs), but cmd and PowerShell don't wait for it: the prompt returns at once.
+# Redirected or piped handles are kept (`lines mcp`, `| more`, `> file`, `| Out-String` waits); Git Bash waits.
+lines.exe --console                                               # Windows: its own console window for the logs (closing it closes Lines)
 lines --replay es.lfr --also-replay spy.lfr --at <ISO time> --screenshot out.png  # 2nd recording as its own source
 # The app restores the autosaved workspace (<config dir>/workspace.json); first run: `pair`
 # (NQ | ES, each chart + DOM + T&S; on the mock NQ shows greyed "mock serves ES only") when a

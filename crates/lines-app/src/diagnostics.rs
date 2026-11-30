@@ -406,12 +406,19 @@ pub fn start_sampler(cx: &mut App) {
     .detach();
 }
 
+/// `CREATE_NO_WINDOW`: a console child of a GUI process gets no window of its own.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Best-effort OS version text (blocking: off the UI thread).
 fn os_version() -> String {
     let run = |cmd: &str, args: &[&str]| {
-        std::process::Command::new(cmd)
-            .args(args)
-            .output()
+        let mut c = std::process::Command::new(cmd);
+        c.args(args);
+        // A GUI-subsystem Lines has no console, so a console child would open a window.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, CREATE_NO_WINDOW);
+        c.output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|s| !s.is_empty())
