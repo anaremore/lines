@@ -1180,4 +1180,39 @@ mod tests {
             .collect();
         assert!(names.ends_with(&["coinbase".to_owned(), "kraken".to_owned()]));
     }
+
+    /// The OS keychain itself (Windows Credential Manager, the macOS keychain, the Secret
+    /// Service on Linux): a dummy secret of a made-up source is saved, read back the way a
+    /// connector reads it in `connect` ([`AppStore`]), replaced and removed. Ignored: it touches
+    /// the machine's keychain (macOS may ask once). Run it alone, so no other test has switched
+    /// this process to the in-memory keychain (not with `--include-ignored`):
+    /// `cargo test -p lines-app --lib -- --ignored --exact connections::tests::os_keychain_round_trip`
+    #[test]
+    #[ignore = "uses the machine's OS keychain"]
+    fn os_keychain_round_trip() {
+        assert!(!memory_keychain(), "run this test alone (see its doc)");
+        let (source, value) = ("keychain-check", "dummy-not-a-credential-0001");
+        let field = Field {
+            key: "secret",
+            label: "Secret",
+            kind: FieldKind::Secret,
+            required: false,
+            env: None,
+            keychain: None,
+        };
+        let _ = remove_secret(source, field.key);
+        assert_eq!(secret(source, field.key).unwrap(), None);
+        set_secret(source, field.key, value).unwrap();
+        assert_eq!(AppStore.get(source, &field).as_deref(), Some(value));
+        set_secret(source, field.key, "dummy-not-a-credential-0002").unwrap();
+        assert_eq!(
+            secret(source, field.key).unwrap().as_deref(),
+            Some("dummy-not-a-credential-0002")
+        );
+        remove_secret(source, field.key).unwrap();
+        assert_eq!(secret(source, field.key).unwrap(), None);
+        assert_eq!(AppStore.get(source, &field), None);
+        // Still the OS backend throughout (not switched by a test run beside this one).
+        assert!(!memory_keychain(), "run this test alone (see its doc)");
+    }
 }
