@@ -1882,7 +1882,7 @@ impl SettingsWindow {
                 }
                 _ => {
                     if let Some(c) = k.key_char.as_deref().filter(|_| !m.control && !m.alt)
-                        && c.chars().all(|c| c.is_ascii_digit() || c == ',')
+                        && c.chars().all(number)
                     {
                         text.push_str(c);
                     }

@@ -763,6 +763,16 @@ mod tests {
         e.clip(Clip::Paste, Some(&"runner ".repeat(10)));
         assert_eq!(e.rows[0].name.chars().count(), 24);
         assert_eq!(e.clip(Clip::Copy, None).map(|s| s.len()), Some(24));
+        // Shift+Insert is a paste (the settings page routes clipboard keys to `clip` first): it
+        // adds no row; plain Insert still adds one.
+        let ks = |s: &'static str| gpui::Keystroke::parse(s).expect("keystroke");
+        assert_eq!(Clip::of(&ks("shift-insert")), Some(Clip::Paste));
+        assert_eq!(Clip::of(&ks("insert")), None);
+        let rows = e.rows.len();
+        e.clip(Clip::Paste, Some("x"));
+        assert_eq!(e.rows.len(), rows);
+        assert_eq!(e.key("insert", None, false, false), EditorKey::Typing);
+        assert_eq!(e.rows.len(), rows + 1);
     }
 
     #[test]

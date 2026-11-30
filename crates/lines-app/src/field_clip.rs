@@ -42,18 +42,23 @@ pub fn first_line(clip: &str) -> &str {
     clip.trim().lines().next().unwrap_or("").trim()
 }
 
-/// Type `clip`'s first line at the end of `buf`: the characters `allow` takes, no control
-/// characters, until `buf` holds `max` characters. Returns whether `buf` changed.
-pub fn paste_with(buf: &mut String, clip: &str, max: usize, allow: impl Fn(char) -> bool) -> bool {
+/// Type `text` at the end of `buf` as it stands (a typed key, or a paste's line): the
+/// characters `allow` takes, no control characters, until `buf` holds `max` characters.
+/// Returns whether `buf` changed.
+pub fn type_with(buf: &mut String, text: &str, max: usize, allow: impl Fn(char) -> bool) -> bool {
     let room = max.saturating_sub(buf.chars().count());
     let before = buf.len();
     buf.extend(
-        first_line(clip)
-            .chars()
+        text.chars()
             .filter(|c| !c.is_control() && allow(*c))
             .take(room),
     );
     buf.len() != before
+}
+
+/// Type `clip`'s first line ([`first_line`]) at the end of `buf` ([`type_with`]).
+pub fn paste_with(buf: &mut String, clip: &str, max: usize, allow: impl Fn(char) -> bool) -> bool {
+    type_with(buf, first_line(clip), max, allow)
 }
 
 /// `op` on a field holding `buf`: a paste types `pasted` ([`paste_with`]); a copy or a cut

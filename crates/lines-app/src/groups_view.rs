@@ -587,12 +587,7 @@ fn limits(field: Field) -> (usize, fn(char) -> bool) {
 /// Typed text into a field: no control characters, within its [`limits`].
 fn push_text(buf: &mut String, field: Field, text: &str) {
     let (max, allow) = limits(field);
-    for c in text.chars().filter(|c| !c.is_control() && allow(*c)) {
-        if buf.chars().count() >= max {
-            break;
-        }
-        buf.push(c);
-    }
+    crate::field_clip::type_with(buf, text, max, allow);
 }
 
 /// The members with `account` added at the end, or taken out.
