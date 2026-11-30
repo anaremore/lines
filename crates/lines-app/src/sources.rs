@@ -570,23 +570,50 @@ pub fn after_disconnects(
     let env = crate::workspace::try_env(cx)?;
     let sources = &env.sources;
     let name = sources.name_of(&feed.config.source)?.to_owned();
-    if sources.disconnected(&name) {
-        if sources.limited() {
-            return None;
-        }
-        return move_off(&name, feed, sources, cx);
-    }
-    // Its feed dropped by the registry and its source connected again: the same symbol on the
-    // same source (a pane with no feed, unavailable, has nothing to start).
     let registry = crate::feeds::Feeds::registry(cx);
-    if feed.sub.is_none() || registry.holds(feed.store()) || sources.refused(&name) {
-        return None;
+    match pane_after(
+        sources,
+        &name,
+        feed.sub.is_some(),
+        registry.holds(feed.store()),
+    ) {
+        After::Stay => None,
+        After::MoveOff => move_off(&name, feed, sources, cx),
+        After::Restart => {
+            let target = feed.target_doc.as_ref()?.to_target().ok()?;
+            let entry = sources.get(&name)?;
+            feed.retarget_on(&registry, entry, target)
+                .inspect_err(|e| tracing::warn!("starting a pane on {name} again: {e:#}"))
+                .ok()
+        }
     }
-    let target = feed.target_doc.as_ref()?.to_target().ok()?;
-    let entry = sources.get(&name)?;
-    feed.retarget_on(&registry, entry, target)
-        .inspect_err(|e| tracing::warn!("starting a pane on {name} again: {e:#}"))
-        .ok()
+}
+
+/// What a pane does after a disconnect or a Connect ([`after_disconnects`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum After {
+    Stay,
+    /// Its source is disconnected: to the next source serving its symbol.
+    MoveOff,
+    /// Its feed is no longer run by the registry (stopped, or forgotten by Connect) and its
+    /// source is connected again: the same symbol on the same source.
+    Restart,
+}
+
+/// [`after_disconnects`]' choice for a pane on `name` (`has_feed`: it has a subscription,
+/// not an unavailable pane; `held`: the registry still runs that feed).
+fn pane_after(sources: &Sources, name: &str, has_feed: bool, held: bool) -> After {
+    if sources.disconnected(name) {
+        return if sources.limited() {
+            After::Stay
+        } else {
+            After::MoveOff
+        };
+    }
+    if !has_feed || held || sources.refused(name) {
+        return After::Stay;
+    }
+    After::Restart
 }
 
 /// Switch a pane to `target`: on its own source if that serves it, else on the first source
@@ -937,6 +964,63 @@ mod tests {
         assert!(s.refuse("acme", "permission denied"));
         assert!(s.forget("acme"));
         assert_eq!(s.refusal("acme"), None);
+    }
+
+    /// Disconnect, then Connect, against a feed a pane holds (the registry and the sources
+    /// together): the disconnect stops the feed and moves the pane off (or, limited, leaves
+    /// it); Connect then starts it again, once; a feed still running, or a refused source's,
+    /// is left alone.
+    #[test]
+    fn disconnect_then_connect_restarts_a_held_feed_once() {
+        let mock = |name: &str, seed| {
+            entry(
+                name,
+                lines_feed::Source::CqgMock(lines_feed::cqg::mock::MockConfig {
+                    seed,
+                    ..Default::default()
+                }),
+            )
+        };
+        let registry = lines_feed::registry::FeedRegistry::new();
+        let acme = mock("acme", 21);
+        let key = lines_feed::registry::source_key(&acme.base.source);
+        let sub = registry.subscribe(acme.base.clone()).unwrap();
+        for limited in [false, true] {
+            let s = Sources::new(vec![acme.clone(), mock("other", 22)], limited);
+            assert_eq!(
+                pane_after(&s, "acme", true, registry.holds(sub.store())),
+                After::Stay,
+                "running and connected: nothing to do"
+            );
+            assert!(s.disconnect("acme"));
+            let want = if limited { After::Stay } else { After::MoveOff };
+            assert_eq!(pane_after(&s, "acme", true, true), want);
+            s.forget("acme");
+        }
+        let s = Sources::new(vec![acme.clone(), mock("other", 22)], true);
+        s.disconnect("acme");
+        assert_eq!(registry.stop_source(&key), 1);
+        let held = registry.holds(sub.store());
+        assert!(!held);
+        assert_eq!(
+            pane_after(&s, "acme", true, held),
+            After::Stay,
+            "still disconnected"
+        );
+        // Connect: forgotten, so the pane starts its feed again; after that it is held.
+        s.forget("acme");
+        assert_eq!(pane_after(&s, "acme", true, held), After::Restart);
+        let again = registry.subscribe(acme.base.clone()).unwrap();
+        assert_eq!(
+            pane_after(&s, "acme", true, registry.holds(again.store())),
+            After::Stay,
+            "once"
+        );
+        // A refused source's dropped feed, or a pane with no feed, stays.
+        s.refuse("acme", "permission denied");
+        assert_eq!(pane_after(&s, "acme", true, false), After::Stay);
+        s.forget("acme");
+        assert_eq!(pane_after(&s, "acme", false, false), After::Stay);
     }
 
     /// The owner's run (2026-11-10): Rithmic first, its test login refused ("logon rejected

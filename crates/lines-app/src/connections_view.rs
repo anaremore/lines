@@ -56,7 +56,11 @@ pub(crate) struct Edit {
 
 struct Test {
     source: String,
-    sub: Subscription,
+    /// The feed it watches: its own subscription's, or a pane's (after Connect).
+    store: std::sync::Arc<lines_feed::store::ChartStore>,
+    /// Its own subscription, held for the feed (`None`: watching a pane's feed, which the pane
+    /// keeps).
+    _sub: Option<Subscription>,
     started: Instant,
     last_reason: Option<String>,
     /// A pane's running connection was joined (its answer is that connection's, not a new
@@ -104,6 +108,9 @@ pub(crate) struct ConnPage {
     test: Option<Test>,
     /// A connector's action being run (one at a time).
     running: Option<Running>,
+    /// Connect's attempt, waiting for panes on the source to start their feeds again (it
+    /// watches one of theirs rather than opening another connection): the source and when.
+    connect_wait: Option<(String, Instant)>,
     /// Source → the last Test's or action's words and whether it failed.
     results: HashMap<String, (String, bool)>,
     /// The keyboard's control, an index into `controls` (kept inside it as controls come
@@ -376,8 +383,39 @@ impl ConnPage {
             self.remove_armed = None;
             changed = true;
         }
+        if let Some((source, since)) = self.connect_wait.clone() {
+            let stores = crate::workspace::try_env(cx)
+                .and_then(|env| {
+                    let entry = env.sources.get(&source)?;
+                    Some(
+                        crate::feeds::Feeds::registry(cx)
+                            .stores_of(&lines_feed::registry::source_key(&entry.base.source)),
+                    )
+                })
+                .unwrap_or_default();
+            match connect_watch(&stores, since.elapsed()) {
+                Watch::Wait => {}
+                Watch::Pane(store) => {
+                    self.connect_wait = None;
+                    self.test = Some(Test {
+                        source,
+                        store,
+                        _sub: None,
+                        started: since,
+                        last_reason: None,
+                        reused: false,
+                    });
+                    changed = true;
+                }
+                Watch::Subscribe => {
+                    self.connect_wait = None;
+                    self.start_test(&source, cx);
+                    changed = true;
+                }
+            }
+        }
         if let Some(t) = &mut self.test {
-            let status = t.sub.store().try_read().map(|d| d.status.clone());
+            let status = t.store.try_read().map(|d| d.status.clone());
             if let Some(FeedStatus::Reconnecting { reason, .. }) = &status {
                 t.last_reason = Some(reason.clone());
             }
@@ -415,6 +453,9 @@ impl ConnPage {
     /// screenshots never run a connector's part, which may do I/O). One at a time.
     pub(crate) fn press(&mut self, source: &str, action: SourceAction, connector: bool, cx: &App) {
         if action.kind == ActionKind::Disconnect {
+            // A Connect still running for this source is cancelled: its answer must not undo
+            // the disconnect (forget it, start the feeds again).
+            self.cancel_connect(source);
             // The app's part needs no wait: it applies even while another action runs.
             self.disconnect(source, cx);
             if self.running.is_some() {
@@ -470,6 +511,22 @@ impl ConnPage {
             }
             Err(e) => Some(Err(format!("couldn't start it: {e}"))),
         }
+    }
+
+    /// Drop a Connect still running for `source` (a Disconnect pressed meanwhile): its worker
+    /// finishes on its own, and nothing of the app's part follows. `true` if there was one.
+    fn cancel_connect(&mut self, source: &str) -> bool {
+        let cancel = self
+            .running
+            .as_ref()
+            .is_some_and(|r| r.source == source && r.action.kind == ActionKind::Connect);
+        if cancel {
+            self.running = None;
+        }
+        if self.connect_wait.as_ref().is_some_and(|(s, _)| s == source) {
+            self.connect_wait = None;
+        }
+        cancel
     }
 
     /// The running action's answer, once it has one (its worker gone is a failure).
@@ -544,7 +601,10 @@ impl ConnPage {
             env.sources.forget(source);
         }
         if attempt {
-            self.start_test(source, cx);
+            // Panes on the source start their feeds again (they re-check now); watch one of
+            // theirs, so one press makes one connection (`tick`, `connect_watch`).
+            self.results.remove(source);
+            self.connect_wait = Some((source.to_owned(), Instant::now()));
         }
     }
 
@@ -580,7 +640,8 @@ impl ConnPage {
                 self.results.remove(source);
                 self.test = Some(Test {
                     source: source.to_owned(),
-                    sub,
+                    store: sub.store().clone(),
+                    _sub: Some(sub),
                     started: Instant::now(),
                     last_reason: None,
                     reused,
@@ -645,6 +706,34 @@ impl ConnPage {
             _ if value.is_empty() => Some(Commit::Clear(e.source, e.field.key)),
             _ => Some(Commit::Plain(e.source, e.field.key, value)),
         }
+    }
+}
+
+/// How long Connect waits for panes on its source to start their feeds again before opening
+/// its own (no pane shows the source).
+const CONNECT_WAIT: Duration = Duration::from_millis(500);
+
+/// What Connect's attempt watches.
+#[derive(Debug)]
+enum Watch {
+    /// A pane's feed on the source: its connection is the attempt.
+    Pane(std::sync::Arc<lines_feed::store::ChartStore>),
+    /// Panes may still be starting theirs.
+    Wait,
+    /// None did: open one, as Test does.
+    Subscribe,
+}
+
+/// Connect's attempt: the source's running feed if a pane started one (so a press makes one
+/// connection, never a second beside the panes'), else after [`CONNECT_WAIT`] its own.
+fn connect_watch(
+    stores: &[std::sync::Arc<lines_feed::store::ChartStore>],
+    waited: Duration,
+) -> Watch {
+    match stores.first() {
+        Some(s) => Watch::Pane(s.clone()),
+        None if waited < CONNECT_WAIT => Watch::Wait,
+        None => Watch::Subscribe,
     }
 }
 
@@ -1378,6 +1467,53 @@ mod tests {
         assert!(answer.is_err());
         assert!(!p.show("nobody", refresh, answer));
         assert_eq!(p.results.get("nobody").map(|r| r.1), Some(true));
+    }
+
+    /// A Disconnect pressed while the same source's Connect still runs cancels it: its answer
+    /// never arrives, so nothing forgets the disconnect or starts the feeds again. Another
+    /// source's action runs on.
+    #[test]
+    fn a_disconnect_cancels_a_connect_still_running() {
+        use crate::connections::EXAMPLE_ACTIONS;
+        lines_feed::extension::register(std::sync::Arc::new(crate::connections::Example)).unwrap();
+        let connect = EXAMPLE_ACTIONS[0];
+        let mut p = ConnPage::default();
+        assert_eq!(p.launch("example", connect, true), None);
+        assert!(!p.cancel_connect("other"), "another source's: runs on");
+        assert!(p.running.is_some());
+        assert!(p.cancel_connect("example"));
+        assert!(p.running.is_none());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(p.poll_running().is_none(), "its answer never lands");
+        // Connect's wait for the panes is dropped too.
+        p.connect_wait = Some(("example".into(), Instant::now()));
+        assert!(!p.cancel_connect("example"));
+        assert!(p.connect_wait.is_none());
+        // A Refresh (not a Connect) isn't cancelled by a Disconnect.
+        assert_eq!(p.launch("example", EXAMPLE_ACTIONS[2], true), None);
+        assert!(!p.cancel_connect("example"));
+        assert!(p.running.is_some());
+    }
+
+    /// One Connect press, one connection: the attempt watches a pane's feed on the source
+    /// when one starts, waits briefly for panes, and opens its own only when none shows it.
+    #[test]
+    fn connect_watches_a_panes_feed_rather_than_opening_another() {
+        let es = lines_feed::catalog::get(lines_feed::catalog::ES).unwrap();
+        let store = std::sync::Arc::new(lines_feed::store::ChartStore::new(
+            es,
+            None,
+            lines_core::Capabilities::default(),
+            "test",
+            60_000,
+            10,
+        ));
+        match connect_watch(std::slice::from_ref(&store), Duration::ZERO) {
+            Watch::Pane(s) => assert!(std::sync::Arc::ptr_eq(&s, &store)),
+            w => panic!("{w:?}"),
+        }
+        assert!(matches!(connect_watch(&[], Duration::ZERO), Watch::Wait));
+        assert!(matches!(connect_watch(&[], CONNECT_WAIT), Watch::Subscribe));
     }
 
     /// design.md §6: every control on the page is reachable from the keyboard: ↑/↓ move
