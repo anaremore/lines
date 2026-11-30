@@ -449,7 +449,7 @@ mod tests {
         // Connect: ended feeds are forgotten (a fresh one starts), running ones kept.
         assert_eq!(reg.forget_ended(&key), 0, "it is running");
         // The feed ends on its own (as a refused login's does) while a pane still holds it.
-        again.0.handle.as_ref().unwrap().request_stop();
+        again.0.handle.lock().as_ref().unwrap().request_stop();
         wait_until(|| again.store().read().status == crate::store::FeedStatus::Stopped);
         assert!(reg.holds(again.store()), "held until Connect forgets it");
         assert_eq!(reg.forget_ended(&key), 1);
