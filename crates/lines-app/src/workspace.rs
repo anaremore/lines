@@ -6028,7 +6028,15 @@ pub fn install(cx: &mut App) {
         let writer = cx.global::<Workspace>().writer.clone();
         // The journal's last trades too (macOS exits here, before `run` returns).
         let journal = crate::trading::Trading::try_global(cx).map(|t| t.journal.clone());
+        let feeds = cx.try_global::<Feeds>().map(|f| f.0.clone());
         async move {
+            // Feeds and connectors end their sessions (log out) while the files flush; all
+            // bounded (`lines_feed::shutdown::QUIT_BUDGET`).
+            let stopping = std::thread::Builder::new()
+                .name("lines-quit".into())
+                .spawn(move || {
+                    lines_feed::shutdown::quit(feeds.as_ref(), lines_feed::shutdown::QUIT_BUDGET)
+                });
             if let Some(w) = writer {
                 w.flush(Duration::from_secs(3));
             }
@@ -6037,6 +6045,9 @@ pub fn install(cx: &mut App) {
             }
             for tool in lines_feed::levels::draw_tools() {
                 tool.flush();
+            }
+            if let Ok(s) = stopping {
+                let _ = s.join();
             }
         }
     })

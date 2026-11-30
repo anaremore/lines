@@ -27,6 +27,7 @@ pub mod recorded;
 pub mod recording;
 pub mod registry;
 pub mod replay_control;
+pub mod shutdown;
 pub mod store;
 pub mod synth;
 pub mod synth_chain;
@@ -282,8 +283,13 @@ pub struct FeedHandle {
 }
 
 impl FeedHandle {
-    pub fn shutdown(&mut self) {
+    /// Tell the feed to stop, without waiting for it ([`FeedHandle::shutdown`] waits).
+    pub fn request_stop(&self) {
         let _ = self.shutdown.send(true);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.request_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

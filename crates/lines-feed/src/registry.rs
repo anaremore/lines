@@ -9,9 +9,14 @@
 //! 0001). Nothing here depends on GPUI.
 //!
 //! Each store has its own atomic revision, so a pane redraws only when *its* market changed.
+//!
+//! Quitting stops every feed at once ([`FeedRegistry::stop_all`], from
+//! [`crate::shutdown::quit`]) and waits a bounded time, so a source can end its session (log
+//! out) before the process exits.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use anyhow::Result;
 use lines_core::{ContractKey, ProductId};
@@ -77,7 +82,8 @@ struct Inner {
 struct Shared {
     key: SubKey,
     store: Arc<ChartStore>,
-    handle: Option<FeedHandle>,
+    /// Taken by the last drop, or by [`FeedRegistry::stop_all`] at quit.
+    handle: Mutex<Option<FeedHandle>>,
     registry: Weak<Mutex<Inner>>,
 }
 
@@ -95,7 +101,7 @@ impl Drop for Shared {
                 inner.feeds.remove(&self.key);
             }
         }
-        if let Some(handle) = self.handle.take() {
+        if let Some(handle) = self.handle.get_mut().take() {
             // Dropping the handle joins the feed thread: do it off the caller's thread.
             let spawned = std::thread::Builder::new()
                 .name("lines-feed-stop".into())
@@ -159,7 +165,7 @@ impl FeedRegistry {
         let shared = Arc::new(Shared {
             key: key.clone(),
             store: handle.store.clone(),
-            handle: Some(handle),
+            handle: Mutex::new(Some(handle)),
             registry: Arc::downgrade(&self.inner),
         });
         inner.feeds.insert(key, Arc::downgrade(&shared));
@@ -192,6 +198,43 @@ impl FeedRegistry {
             .filter_map(|(_, w)| w.upgrade())
             .collect();
         held.iter().map(|s| s.store.clone()).collect()
+    }
+
+    /// Quitting: tell every running feed to stop at once (each ends its connection the way it
+    /// does on any stop, e.g. logging out), then wait up to `budget` for all of them. Returns
+    /// whether all stopped in time; the rest finish on a background thread (or not at all, if
+    /// the process exits first). The panes' subscriptions stay valid, on stopped feeds.
+    pub fn stop_all(&self, budget: Duration) -> bool {
+        let held: Vec<Arc<Shared>> = self
+            .inner
+            .lock()
+            .feeds
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let handles: Vec<FeedHandle> = held.iter().filter_map(|s| s.handle.lock().take()).collect();
+        drop(held);
+        if handles.is_empty() {
+            return true;
+        }
+        for h in &handles {
+            h.request_stop();
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("lines-feed-stop-all".into())
+            .spawn(move || {
+                // Dropping a handle joins its (already stopping) feed thread.
+                drop(handles);
+                let _ = done_tx.send(());
+            });
+        match spawned {
+            Ok(_) => done_rx.recv_timeout(budget).is_ok(),
+            Err(e) => {
+                tracing::warn!("couldn't wait for the feeds to stop: {e}");
+                false
+            }
+        }
     }
 
     /// Feeds currently running.
@@ -228,6 +271,29 @@ mod tests {
             assert!(Instant::now() < end, "timed out");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Quitting stops every feed at once, within the budget, while panes still hold them.
+    #[test]
+    fn stop_all_stops_every_running_feed_within_the_budget() {
+        let reg = FeedRegistry::new();
+        let es = catalog::get(catalog::ES).unwrap();
+        let front = crate::front_month(&es, None).unwrap();
+        let a = reg.subscribe(mock(None)).unwrap();
+        let b = reg.subscribe(mock(Some(Target::Contract(front)))).unwrap();
+        wait_until(|| a.store().read().stats.trades_in > 0);
+        assert!(reg.stop_all(Duration::from_secs(30)));
+        for s in [&a, &b] {
+            assert!(
+                matches!(s.store().read().status, crate::store::FeedStatus::Stopped),
+                "{:?}",
+                s.store().read().status
+            );
+        }
+        // Nothing left to stop; dropping the panes afterwards is fine.
+        assert!(reg.stop_all(Duration::from_secs(1)));
+        drop((a, b));
+        assert_eq!(reg.running(), 0);
     }
 
     #[test]
