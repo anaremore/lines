@@ -344,7 +344,7 @@ impl ConnPage {
     pub(crate) fn tick(&mut self, cx: &App) -> bool {
         let mut changed = false;
         if let Some((source, action, answer)) = self.poll_running() {
-            self.action_done(&source, action, answer, cx);
+            self.action_done(&source, action, answer, true, cx);
             changed = true;
         }
         if let Some(w) = &self.worker {
@@ -414,14 +414,20 @@ impl ConnPage {
     /// source's feeds at once), then the connector's part on a worker thread (`connector`:
     /// screenshots never run a connector's part, which may do I/O). One at a time.
     pub(crate) fn press(&mut self, source: &str, action: SourceAction, connector: bool, cx: &App) {
+        if action.kind == ActionKind::Disconnect {
+            // The app's part needs no wait: it applies even while another action runs.
+            self.disconnect(source, cx);
+            if self.running.is_some() {
+                self.results
+                    .insert(source.to_owned(), ("Disconnected".to_owned(), false));
+                return;
+            }
+        }
         if self.running.is_some() {
             return;
         }
-        if action.kind == ActionKind::Disconnect {
-            self.disconnect(source, cx);
-        }
         if let Some(answer) = self.launch(source, action, connector) {
-            self.action_done(source, action, answer, cx);
+            self.action_done(source, action, answer, connector, cx);
         }
     }
 
@@ -516,18 +522,28 @@ impl ConnPage {
     }
 
     /// A connector's part answered ([`Self::show`]); after Connect's, the run forgets the
-    /// source's refusal or disconnect and makes one attempt (as Test).
+    /// source's refusal or disconnect and its ended feeds (a refused login's), so panes on it
+    /// start again, and makes one attempt (as Test). `attempt`: false in screenshots, which
+    /// never connect.
     fn action_done(
         &mut self,
         source: &str,
         action: SourceAction,
         answer: Result<String, String>,
+        attempt: bool,
         cx: &App,
     ) {
-        if self.show(source, action, answer) {
-            if let Some(env) = crate::workspace::try_env(cx) {
-                env.sources.forget(source);
+        if !self.show(source, action, answer) {
+            return;
+        }
+        if let Some(env) = crate::workspace::try_env(cx) {
+            if let Some(entry) = env.sources.get(source) {
+                let key = lines_feed::registry::source_key(&entry.base.source);
+                crate::feeds::Feeds::registry(cx).forget_ended(&key);
             }
+            env.sources.forget(source);
+        }
+        if attempt {
             self.start_test(source, cx);
         }
     }

@@ -130,15 +130,14 @@ impl Sources {
     }
 
     /// Connect pressed: forget the source's refused login or disconnect, so it can be chosen
-    /// again (panes it stopped start again). `true` if there was one.
+    /// again, and have every pane re-check its source (a pane on a feed the registry dropped
+    /// starts again). `true` if there was one to forget.
     pub fn forget(&self, name: &str) -> bool {
         let mut r = self.refused_list();
         let before = r.len();
         r.retain(|(n, _)| n != name);
         let forgot = r.len() != before;
-        if forgot {
-            DISCONNECTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        }
+        DISCONNECTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         forgot
     }
 
@@ -560,9 +559,10 @@ fn move_off(
 
 /// After a disconnect or a Connect (Settings › Connections, [`disconnects`] changed): the
 /// pane's new feed. A pane on a disconnected source moves to the next source serving its
-/// symbol, as after a refused login; one whose feed a disconnect stopped (no other source has
-/// its symbol, or `--source` limits the run) starts it again once its source is connected.
-/// `None`: it stays as it is.
+/// symbol, as after a refused login; one whose feed the registry no longer runs (a disconnect
+/// stopped it, or Connect forgot it after a refused login: no other source has its symbol, or
+/// `--source` limits the run) starts again on its source once that is connected. `None`: it
+/// stays as it is.
 pub fn after_disconnects(
     feed: &crate::feeds::PaneFeed,
     cx: &gpui::App,
@@ -576,17 +576,14 @@ pub fn after_disconnects(
         }
         return move_off(&name, feed, sources, cx);
     }
-    // Stopped by a disconnect and connected again: the same symbol on the same source.
-    let stopped = matches!(
-        feed.store().try_read().map(|d| d.status.clone()),
-        Some(lines_feed::store::FeedStatus::Stopped)
-    );
-    if !stopped || sources.refused(&name) {
+    // Its feed dropped by the registry and its source connected again: the same symbol on the
+    // same source (a pane with no feed, unavailable, has nothing to start).
+    let registry = crate::feeds::Feeds::registry(cx);
+    if feed.sub.is_none() || registry.holds(feed.store()) || sources.refused(&name) {
         return None;
     }
     let target = feed.target_doc.as_ref()?.to_target().ok()?;
     let entry = sources.get(&name)?;
-    let registry = crate::feeds::Feeds::registry(cx);
     feed.retarget_on(&registry, entry, target)
         .inspect_err(|e| tracing::warn!("starting a pane on {name} again: {e:#}"))
         .ok()
@@ -926,7 +923,12 @@ mod tests {
         assert!(disconnects() > seen);
         assert!(!s.refused("acme") && !s.disconnected("acme"));
         assert_eq!(s.for_pane(None, Some(&es)).unwrap().name, "acme");
+        let seen = disconnects();
         assert!(!s.forget("acme"), "nothing to forget");
+        assert!(
+            disconnects() > seen,
+            "panes re-check all the same (a limited run's)"
+        );
         // A refused source can be disconnected (no reason left), and Connect forgets either.
         assert!(s.refuse("acme", "permission denied"));
         assert!(s.disconnect("acme"));
