@@ -556,7 +556,9 @@ impl Searcher {
 // ---- contracts --------------------------------------------------------------------------
 
 /// The front month (calendar rule: no live volume before connecting, decision 0013's
-/// fallback) followed by the next [`LATER_MONTHS`] listed contracts. Spot: its one contract.
+/// fallback), followed by the next [`LATER_MONTHS`] listed contracts, and finally any
+/// still-unexpired prior contract(s) during roll week (so `Shift+Tab` from the new front month
+/// steps straight back to the expiring contract). Spot and equities: their one contract.
 pub fn contract_choices(product: &Product, today: CivilDate) -> Vec<ContractKey> {
     let Some(front) = lines_core::roll::resolve_front(product, today, None, None, &[]) else {
         return Vec::new();
@@ -571,6 +573,17 @@ pub fn contract_choices(product: &Product, today: CivilDate) -> Vec<ContractKey>
                     k = n;
                 }
                 None => break,
+            }
+        }
+        // Any listed contract before `front` that has not yet expired (e.g. during roll week):
+        // appended at the end so offset 0 stays the front month and Shift+Tab reaches it in one
+        // step.
+        for k in product
+            .contracts_from(today)
+            .take_while(|&k| k < front.contract)
+        {
+            if calendar_expiry(product, k).is_some_and(|e| e >= today) {
+                out.push(k);
             }
         }
     }
@@ -1156,6 +1169,48 @@ mod tests {
         );
         p.move_selection(1);
         assert_eq!(p.offset, 0, "a new row starts at its front month");
+    }
+
+    #[test]
+    fn roll_week_keeps_unexpired_prior_contract_on_shift_tab() {
+        let es = catalog::get(ES).unwrap();
+        // Dec 11, 2026: past the Dec 10 calendar roll date (front = ESH27), before Dec 18 expiry.
+        let roll_week = day(2026, 12, 11);
+        let choices = contract_choices(&es, roll_week);
+        let labels: Vec<_> = choices
+            .iter()
+            .map(|c| c.label(&es).as_str().to_owned())
+            .collect();
+        assert_eq!(labels, ["ESH27", "ESM27", "ESU27", "ESZ27", "ESZ26"]);
+
+        let e = all();
+        let mut p = Picker::open("es", &e, &Settings::default());
+        assert_eq!(
+            p.selected_row(&e, roll_week).unwrap().label.as_str(),
+            "ESH27"
+        );
+        // One Shift+Tab from the new front month selects the still-live expiring Dec contract.
+        p.cycle_contract(-1, &e, roll_week);
+        let dec = p.selected_row(&e, roll_week).unwrap();
+        assert_eq!(dec.label.as_str(), "ESZ26");
+        assert!(!dec.is_front);
+        assert_eq!(
+            dec.target,
+            Target::Contract(ContractKey::monthly(ES, 2026, Month::new(12).unwrap()))
+        );
+        assert_eq!(dec.expiry, Some(day(2026, 12, 18)));
+
+        // Still available on expiry day itself (Dec 18), gone the day after (Dec 19).
+        assert!(
+            contract_choices(&es, day(2026, 12, 18))
+                .iter()
+                .any(|c| c.label(&es).as_str() == "ESZ26")
+        );
+        assert!(
+            !contract_choices(&es, day(2026, 12, 19))
+                .iter()
+                .any(|c| c.label(&es).as_str() == "ESZ26")
+        );
     }
 
     #[test]
