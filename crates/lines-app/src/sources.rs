@@ -484,27 +484,36 @@ pub fn pick(feed: &crate::feeds::PaneFeed, cx: &gpui::App) -> Pick {
     if sources.limited() || sources.all().len() < 2 {
         return Pick::one(&feed.availability);
     }
-    let own = current(sources, feed).to_owned();
-    Pick {
-        own: feed.availability.clone(),
-        others: sources
-            .all()
-            .iter()
-            .filter(|e| e.name != own)
-            .map(|e| (e.name.clone(), e.availability.clone()))
-            .collect(),
-        own_name: Some(own),
-        refused: sources
-            .refused_list()
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect(),
-        disconnected: sources
-            .refused_list()
-            .iter()
-            .filter(|(_, s)| *s == Stop::Disconnected)
-            .map(|(n, _)| n.clone())
-            .collect(),
+    let own = current(sources, feed);
+    sources.pick_for(own, &feed.availability)
+}
+
+impl Sources {
+    /// Build a [`Pick`] snapshot for a pane on `own`. Locks `refused` once (two temporary
+    /// `refused_list()` guards inside one struct literal would self-deadlock).
+    fn pick_for(&self, own: &str, own_availability: &Availability) -> Pick {
+        let (refused, disconnected) = {
+            let list = self.refused_list();
+            let refused = list.iter().map(|(n, _)| n.clone()).collect();
+            let disconnected = list
+                .iter()
+                .filter(|(_, s)| *s == Stop::Disconnected)
+                .map(|(n, _)| n.clone())
+                .collect();
+            (refused, disconnected)
+        };
+        Pick {
+            own: own_availability.clone(),
+            others: self
+                .all()
+                .iter()
+                .filter(|e| e.name != own)
+                .map(|e| (e.name.clone(), e.availability.clone()))
+                .collect(),
+            own_name: Some(own.to_owned()),
+            refused,
+            disconnected,
+        }
     }
 }
 
@@ -1174,5 +1183,25 @@ mod tests {
             "{json}"
         );
         assert!(!s.sources["kraken"].on());
+    }
+
+    #[test]
+    fn pick_for_does_not_deadlock_and_separates_refused_and_disconnected() {
+        let s = two(false);
+        assert!(s.refuse("mock", "permission denied"));
+        assert!(s.disconnect("coinbase"));
+        let mock = s.get("mock").unwrap();
+        let p = s.pick_for("mock", &mock.availability);
+        assert_eq!(p.own_name.as_deref(), Some("mock"));
+        assert_eq!(p.refused, vec!["mock".to_owned(), "coinbase".to_owned()]);
+        assert_eq!(p.disconnected, vec!["coinbase".to_owned()]);
+        assert_eq!(
+            p.tag(&Target::Product(catalog::ES)).as_deref(),
+            Some("Mock: login refused")
+        );
+        assert_eq!(
+            p.tag(&Target::Product(catalog::BTC_USD)).as_deref(),
+            Some("Coinbase: disconnected")
+        );
     }
 }
