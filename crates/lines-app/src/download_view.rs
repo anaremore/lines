@@ -19,7 +19,10 @@ use gpui::{
 use lines_core::UtcMillis;
 use lines_feed::download::{self, Cancel, Job, PastDays, Target, Update};
 
-use crate::download_days::{CancelAction, Field, Model, Phase, Primary, SourceRow};
+use crate::download_days::{
+    CancelAction, Field, Model, Phase, Primary, Range, SourceRow, StoreAction,
+};
+use crate::drop_list::{DropList, Entry, Outcome};
 use crate::theme::Theme;
 use crate::workspace::Workspace;
 
@@ -108,6 +111,8 @@ pub struct DownloadWindow {
     /// was given (so no row is cut at its bottom edge).
     avail: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
     snap: Option<gpui::Pixels>,
+    /// Source's or Contents' list, while open (it floats over the window).
+    open: Option<(Field, DropList, gpui::ScrollHandle)>,
 }
 
 impl DownloadWindow {
@@ -147,6 +152,7 @@ impl DownloadWindow {
             hidden: 0,
             avail: Default::default(),
             snap: None,
+            open: None,
         };
         v.refresh_contents();
         v
@@ -166,6 +172,131 @@ impl DownloadWindow {
             _ => Vec::new(),
         };
         self.model.set_contents(contents);
+    }
+
+    /// Open (or close) a choice's list, lit at the choice in force.
+    fn toggle_list(&mut self, f: Field) {
+        if self.open.as_ref().is_some_and(|(o, ..)| *o == f) || self.model.busy() {
+            self.open = None;
+            return;
+        }
+        let (words, now) = self.model.choices(f);
+        if words.is_empty() {
+            return;
+        }
+        let list = DropList::new(
+            words.into_iter().map(Entry::new).collect(),
+            false,
+            false,
+            Some(now),
+        );
+        let scroll = gpui::ScrollHandle::new();
+        crate::drop_view::reveal(&scroll, &list, true);
+        self.model.focus(f);
+        self.open = Some((f, list, scroll));
+    }
+
+    /// What a key or click on the open list did.
+    fn list_outcome(&mut self, o: Outcome) {
+        match o {
+            Outcome::Pick(k) => {
+                if let Some((f, ..)) = self.open.take() {
+                    self.model.pick(f, k);
+                    self.refresh_contents();
+                }
+            }
+            Outcome::Close => self.open = None,
+            _ => {}
+        }
+    }
+
+    /// The last finished trade date of the symbol's product (the quick ranges end there).
+    fn last_day(&self) -> lines_core::CivilDate {
+        let now = (self.now)();
+        self.model.product().map_or_else(
+            || lines_core::CivilDate::from_utc(now).add_days(-1),
+            |p| crate::download_days::last_finished(&p, now),
+        )
+    }
+
+    /// The selected stored day's Unpin or Delete (Delete on its second press), done off the
+    /// UI thread; the row shows how it ended.
+    fn store_press(&mut self, k: usize, a: StoreAction, held: bool, cx: &mut Context<Self>) {
+        let now = self.now_ms();
+        let Some((date, a)) = self.model.press_store(k, a, now, held) else {
+            if a == StoreAction::Delete {
+                // The second press's window: redraw when it ends.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(
+                            crate::download_days::DELETE_CONFIRM_MS,
+                        ))
+                        .await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+            cx.notify();
+            return;
+        };
+        let Some(dir) = self
+            .model
+            .request()
+            .ok()
+            .and_then(|r| self.target(&r))
+            .map(|t| t.dir())
+        else {
+            self.model
+                .store_done(date, a, self.model.pinned.clone(), Err("no store".into()));
+            cx.notify();
+            return;
+        };
+        let clock = (self.now)();
+        let work = cx.background_executor().spawn(async move {
+            let r = match a {
+                StoreAction::Unpin => lines_feed::disk::day::unpin_day(&dir, date),
+                StoreAction::Delete => {
+                    lines_feed::disk::day::delete_day(&dir, date, clock).map(|_| ())
+                }
+            };
+            (
+                lines_feed::disk::day::pinned(&dir.path),
+                r.map_err(|e| e.to_string()),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let (pinned, r) = work.await;
+            let _ = this.update(cx, |v, cx| {
+                v.model.store_done(date, a, pinned, r);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Read the contract's downloaded days off the UI thread (after an estimate's plan).
+    fn read_pins(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self
+            .model
+            .request()
+            .ok()
+            .and_then(|r| self.target(&r))
+            .map(|t| t.dir())
+        else {
+            return;
+        };
+        let work = cx
+            .background_executor()
+            .spawn(async move { lines_feed::disk::day::pinned(&dir.path) });
+        cx.spawn(async move |this, cx| {
+            let pinned = work.await;
+            let _ = this.update(cx, |v, cx| {
+                v.model.pinned = pinned;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn target(&self, req: &crate::download_days::Request) -> Option<Target> {
@@ -300,9 +431,14 @@ impl DownloadWindow {
                         return false;
                     }
                     let mut finished = false;
+                    let mut planned = false;
                     for u in updates {
                         finished |= u == Update::Finished;
+                        planned |= matches!(u, Update::Plan { .. });
                         v.model.apply(u);
+                    }
+                    if planned {
+                        v.read_pins(cx);
                     }
                     if finished {
                         v.job = None;
@@ -344,6 +480,30 @@ impl DownloadWindow {
         }
         let k = &ev.keystroke;
         let m = k.modifiers;
+        // An open list takes every key (↑/↓, Enter picks, Esc closes).
+        if let Some((_, list, scroll)) = self.open.as_mut() {
+            let o = list.key(&k.key, k.key_char.as_deref(), std::time::Instant::now());
+            crate::drop_view::reveal(scroll, list, false);
+            self.list_outcome(o);
+            cx.notify();
+            return;
+        }
+        // Alt+↓ (or Space) on a choice opens its list.
+        if !self.model.focus.is_text()
+            && ((k.key == "down" && m.alt) || k.key == "space")
+            && !self.model.busy()
+        {
+            self.toggle_list(self.model.focus);
+            cx.notify();
+            return;
+        }
+        // Delete on a selected stored day: its two-press Delete.
+        if k.key == "delete"
+            && let Some(i) = self.model.selected
+        {
+            self.store_press(i, StoreAction::Delete, ev.is_held, cx);
+            return;
+        }
         if crate::field_clip::with(k, cx, |op, pasted| self.model.clip(op, pasted)) {
             self.refresh_contents();
             cx.notify();
@@ -406,6 +566,69 @@ impl DownloadWindow {
                 .child(div().px_2().text_color(t.text_dim).child(plain))
                 .into_any_element();
         }
+        let open = self.open.as_ref().filter(|(o, ..)| *o == f);
+        let field = div()
+            .id(("download-field", f as usize))
+            .min_w(crate::zoom::hit(160.0))
+            .min_h(crate::zoom::hit(22.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded_sm()
+            .bg(t.panel)
+            .border_1()
+            .border_color(if (focused && editable) || open.is_some() {
+                t.accent
+            } else {
+                t.axis_line
+            })
+            .text_color(if editable { t.text_main } else { t.text_dim })
+            .when(editable, |d| d.cursor_pointer())
+            .child(value.clone())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, window, cx| {
+                    // A choice opens its list (never steps blind).
+                    if !f.is_text() {
+                        v.toggle_list(f);
+                    }
+                    v.model.focus(f);
+                    v.focus.focus(window, cx);
+                    cx.notify();
+                }),
+            );
+        let field = if f.is_text() {
+            field.into_any_element()
+        } else {
+            let (_, now) = self.model.choices(f);
+            let list = open.map(|(_, l, scroll)| {
+                let el = crate::drop_view::list(
+                    "download-choices",
+                    l,
+                    &|k| k == now,
+                    crate::layout_rec::POPUP,
+                    &t,
+                    cx,
+                    |v: &mut DownloadWindow, k, _, cx| {
+                        if let Some((_, l, _)) = v.open.as_mut() {
+                            let o = l.choose(k);
+                            v.list_outcome(o);
+                        }
+                        cx.notify();
+                    },
+                );
+                (el, scroll.clone(), crate::drop_view::cap(), t.panel)
+            });
+            crate::dropdown::dropdown_list(field, list)
+                .lint_trigger(&value)
+                .on_dismiss(Box::new(cx.listener(
+                    |v: &mut DownloadWindow, _: &gpui::MouseDownEvent, _, cx| {
+                        v.open = None;
+                        cx.notify();
+                    },
+                )))
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_row()
@@ -418,40 +641,49 @@ impl DownloadWindow {
                     .text_color(t.text_dim)
                     .child(f.label()),
             )
-            .child(
+            .child(field)
+            .children(note.map(|n| div().text_color(t.text_dim).child(format!("= {n}"))))
+            .into_any_element()
+    }
+
+    /// The quick ranges under To: each sets From and To at once.
+    fn range_chips(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = self.theme;
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(div().w(crate::zoom::ui(LABEL_W)).flex_none());
+        for (j, r) in Range::ALL.into_iter().enumerate() {
+            row = row.child(
                 div()
-                    .id(("download-field", f as usize))
-                    .min_w(crate::zoom::hit(160.0))
+                    .id(("download-range", j))
                     .min_h(crate::zoom::hit(22.0))
                     .px_2()
                     .flex()
                     .items_center()
                     .rounded_sm()
-                    .bg(t.panel)
                     .border_1()
-                    .border_color(if focused && editable {
-                        t.accent
-                    } else {
-                        t.axis_line
-                    })
-                    .text_color(if editable { t.text_main } else { t.text_dim })
-                    .when(editable, |d| d.cursor_pointer())
-                    .child(value)
+                    .border_color(t.control_edge)
+                    .text_size(crate::zoom::ui(12.0))
+                    .text_color(t.text_main)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.element_hover))
+                    .child(r.label())
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |v, _, window, cx| {
-                            if v.model.focus == f && !f.is_text() {
-                                v.model.step(1);
-                                v.refresh_contents();
-                            }
-                            v.model.focus(f);
-                            v.focus.focus(window, cx);
+                        cx.listener(move |v, _, _, cx| {
+                            let last = v.last_day();
+                            v.model.set_range(r, last);
+                            v.open = None;
                             cx.notify();
                         }),
                     ),
-            )
-            .children(note.map(|n| div().text_color(t.text_dim).child(format!("= {n}"))))
-            .into_any_element()
+            );
+        }
+        row
     }
 
     fn button(
@@ -513,6 +745,9 @@ impl Render for DownloadWindow {
         let mut form = div().flex().flex_col().gap_2().px_3().pt_2().pb_2();
         for f in self.model.fields() {
             form = form.child(self.field_row(f, cx));
+            if f == Field::To && !self.model.busy() {
+                form = form.child(self.range_chips(cx));
+            }
         }
         // What the last frame showed of the list: rows not wholly in view, a scrollbar.
         let view = self.scroll.bounds();
@@ -578,17 +813,69 @@ impl Render for DownloadWindow {
             let whole = rt.problem || self.model.selected == Some(i);
             let columns = !(rt.problem && rt.cost.is_empty() && rt.size.is_empty());
             if compact {
-                // `Mon 11-02`; the size without the estimate.
+                // `Mon 11-02`.
                 rt.day = format!("{} {:02}-{:02}", &rt.day[..3], r.date.month, r.date.day);
-                rt.size = compact_size(&rt.size);
                 // `$1.63` (the status says whether it is an estimate or charged).
                 rt.cost = rt.cost.rsplit(' ').next().unwrap_or_default().to_owned();
             }
+            // A selected stored day's Unpin and Delete, on a line of their own under it.
+            let actions = self.model.store_actions(i);
+            let asks = self.model.delete_asks(r.date, self.now_ms());
+            let busy_here = self.model.store_busy == Some(r.date);
+            let actions = (!actions.is_empty()).then(|| {
+                let mut line = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .pt_1();
+                for a in actions {
+                    let (label, color) = match a {
+                        StoreAction::Unpin => ("Unpin", t.text_main),
+                        StoreAction::Delete if asks => ("Press again to delete", t.destructive),
+                        StoreAction::Delete => ("Delete", t.destructive),
+                    };
+                    line = line.child(
+                        div()
+                            .id(("download-store", a as usize))
+                            .min_h(crate::zoom::hit(22.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if a == StoreAction::Delete {
+                                t.destructive
+                            } else {
+                                t.control_edge
+                            })
+                            .text_color(color)
+                            .when(asks && a == StoreAction::Delete, |d| {
+                                d.font_weight(FontWeight::BOLD)
+                            })
+                            .when(busy_here, |d| d.border_dashed())
+                            .when(!busy_here, |d| {
+                                d.cursor_pointer().hover(|d| d.bg(t.element_hover))
+                            })
+                            .child(label)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _, _, cx| {
+                                    cx.stop_propagation();
+                                    v.store_press(i, a, false, cx);
+                                }),
+                            ),
+                    );
+                }
+                line
+            });
             days = days.child(
                 div()
                     .id(("download-day", i))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .flex_none()
                     .items_start()
                     .gap_2()
@@ -657,7 +944,8 @@ impl Render for DownloadWindow {
                                 .text_color(t.text_dim)
                                 .child(rt.size.clone()),
                         )
-                    }),
+                    })
+                    .children(actions),
             );
         }
         let avail_cell = self.avail.clone();
@@ -803,18 +1091,6 @@ fn close_job(job: &Job) {
     job.cancel_remaining();
 }
 
-/// A narrow window's size column: `212/~316 MiB` for `212 MiB / ~316 MiB` (same unit), else
-/// the bytes received alone.
-fn compact_size(size: &str) -> String {
-    let Some((got, est)) = size.split_once(" / ~") else {
-        return size.to_owned();
-    };
-    match (got.split_once(' '), est.split_once(' ')) {
-        (Some((a, u1)), Some((b, u2))) if u1 == u2 => format!("{a}/~{b} {u1}"),
-        _ => got.to_owned(),
-    }
-}
-
 /// After a UI zoom change: an open Download days window takes its size at the new zoom
 /// (`window_size::fit_to_zoom`).
 pub fn zoom_changed(cx: &mut App) {
@@ -958,8 +1234,19 @@ pub mod shot {
     use lines_feed::download::demo::{self, Demo};
     use lines_feed::download::{Charge, Outcome};
 
-    /// `stopping`: a download after one "Cancel remaining" press (Stop now offered).
-    pub const STATES: [&str; 5] = ["estimate", "progress", "stopping", "error", "stored"];
+    /// `stopping`: a download after one "Cancel remaining" press (Stop now offered);
+    /// `converting`: the day in flight has every byte; `delete`: a stored day selected, its
+    /// Delete pressed once; `list`: the Contents list open.
+    pub const STATES: [&str; 8] = [
+        "estimate",
+        "progress",
+        "stopping",
+        "error",
+        "stored",
+        "converting",
+        "delete",
+        "list",
+    ];
 
     /// `STATE` or `STATE:depth` (the "Full depth" contents).
     fn split(state: &str) -> (&str, bool) {
@@ -1020,7 +1307,7 @@ pub mod shot {
             ),
         };
         let stored: &[u8] = match state {
-            "stored" => &[4, 5, 6],
+            "stored" | "delete" => &[4, 5, 6],
             _ => &[4],
         };
         let days: Vec<(CivilDate, Charge)> =
@@ -1060,8 +1347,8 @@ pub mod shot {
             budget: Some(1 << 30),
         });
         let (from, to) = match state {
-            "stored" => (d(4), d(6)),
-            "progress" | "stopping" => (d(3), d(6)),
+            "stored" | "delete" => (d(4), d(6)),
+            "progress" | "stopping" | "converting" => (d(3), d(6)),
             _ => (d(2), d(8)),
         };
         let h = open_with(
@@ -1074,6 +1361,7 @@ pub mod shot {
             cx,
         )?;
         let dates = download::dates(from, to).ok()?;
+        let pinned = lines_feed::disk::day::pinned(&target.dir().path);
         let estimate = run(download::estimate(
             Arc::new(src),
             target,
@@ -1083,6 +1371,7 @@ pub mod shot {
             Cancel::new(),
         ));
         let _ = h.update(cx, |v, _, cx| {
+            v.model.pinned = pinned;
             v.model.from = from.to_string();
             v.model.to = to.to_string();
             if depth {
@@ -1093,7 +1382,15 @@ pub mod shot {
                 v.model.apply(u);
             }
             v.model.settle(0);
-            if state == "progress" || state == "stopping" {
+            if state == "delete" {
+                v.model.selected = Some(0);
+                let now = v.now_ms();
+                let _ = v.model.press_store(0, StoreAction::Delete, now, false);
+            }
+            if state == "list" {
+                v.toggle_list(Field::Contents);
+            }
+            if matches!(state, "progress" | "stopping" | "converting") {
                 v.model.begin_download();
                 v.model.apply(Update::Started { date: d(3) });
                 v.model.apply(Update::Requested { date: d(3) });
@@ -1112,6 +1409,9 @@ pub mod shot {
                 });
                 if state == "stopping" {
                     v.model.cancel(0, false);
+                }
+                if state == "converting" {
+                    v.model.apply(Update::Fetched { date: d(5) });
                 }
             }
             cx.notify();

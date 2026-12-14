@@ -104,29 +104,59 @@ impl std::fmt::Debug for ApiKey {
     }
 }
 
-/// Whether a usable key exists (`Err`: why not, never the key), looked up once per process:
-/// the first call reads the environment, the keychain and the key file (the keychain may start
-/// a process, at most 5 s); every later call is a cached answer, cheap enough for the UI.
-pub fn status() -> &'static std::result::Result<(), String> {
-    STATUS.get_or_init(|| {
-        let key = ApiKey::load().map_err(|e| format!("{e:#}"))?;
-        // Databento keys are 32 characters.
-        if key.secret().len() != 32 {
-            return Err(format!(
-                "the Databento API key should be 32 characters ({})",
-                key.describe()
-            ));
-        }
-        Ok(())
-    })
+/// Databento keys are this many characters.
+pub const LEN: usize = 32;
+
+/// Whether `key` (surrounding whitespace ignored) has a Databento key's shape: [`LEN`]
+/// printable ASCII characters. `Err` says what is wrong in words for Settings, never the key.
+pub fn check_format(key: &str) -> std::result::Result<(), String> {
+    let key = key.trim();
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("a Databento API key has only printable ASCII characters (no spaces)".into());
+    }
+    let n = key.chars().count();
+    if n != LEN {
+        return Err(format!(
+            "a Databento API key is {LEN} characters; this one has {n}"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a usable key exists (`Err`: why not, never the key), looked up once per process
+/// unless [`refresh`]ed: the first call reads the environment, the keychain and the key file
+/// (the keychain may start a process, at most 5 s); every later call is a cached answer, cheap
+/// enough for the UI.
+pub fn status() -> std::result::Result<(), String> {
+    if let Some(s) = status_if_known() {
+        return s;
+    }
+    let s = lookup();
+    let mut slot = STATUS.write().unwrap_or_else(|e| e.into_inner());
+    // A refresh that landed meanwhile is newer: keep it.
+    slot.get_or_insert(s).clone()
+}
+
+/// Look the key up again (Settings › Connections saved or removed it) and cache the answer.
+/// Reads the keychain: call it off the UI thread.
+pub fn refresh() -> std::result::Result<(), String> {
+    let s = lookup();
+    *STATUS.write().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+    s
 }
 
 /// [`status`] if it was looked up already (`None`: not yet; nothing is read).
-pub fn status_if_known() -> Option<&'static std::result::Result<(), String>> {
-    STATUS.get()
+pub fn status_if_known() -> Option<std::result::Result<(), String>> {
+    STATUS.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-static STATUS: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+fn lookup() -> std::result::Result<(), String> {
+    let key = ApiKey::load().map_err(|e| format!("{e:#}"))?;
+    check_format(key.secret())
+}
+
+static STATUS: std::sync::RwLock<Option<std::result::Result<(), String>>> =
+    std::sync::RwLock::new(None);
 
 /// The OS keychain's entry `target`: its password, `Ok(None)` when there is none.
 mod keychain {
@@ -278,6 +308,18 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keys_shape_is_checked_and_never_echoed() {
+        let mk = |body: &str| format!("{}-{body}", "db");
+        assert!(check_format(&mk("ABCDEFGHIJKLMNOPQRSTUVWXYZ01")).is_err());
+        let e = check_format(&mk("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123x")).unwrap_err();
+        assert!(e.contains("this one has 34"), "{e}");
+        assert!(!e.contains("ABCDEF"));
+        assert!(check_format(&format!("  {} \n", mk("ABCDEFGHIJKLMNOPQRSTUVWXYZ012"))).is_ok());
+        assert!(check_format(&mk("ABCDEFGHIJKLMNOP RSTUVWXYZ012")).is_err());
+        assert!(check_format(&mk("ABCDEFGHIJKLMNOPQRSTUVWXYZ012é")).is_err());
+    }
 
     #[test]
     fn the_key_never_shows() {

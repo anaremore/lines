@@ -470,9 +470,12 @@ impl StrategyView {
             .border_1()
             .child(label);
         if !enabled {
-            // Not available: no outline at all (shape, not only a lighter gray).
+            // Not available: a dashed `border_disabled` edge and dim text, unfilled, never
+            // faded (design.md §5–6): the shape says it, not only a lighter gray.
             return b
-                .border_color(gpui::transparent_black())
+                .border_2()
+                .border_dashed()
+                .border_color(t.border_disabled)
                 .text_color(t.text_dim);
         }
         let b = if cmd == StrategyCmd::Stop {
@@ -542,12 +545,23 @@ impl StrategyView {
             .items_center()
             .gap_3()
             .min_w_0()
-            .child(
+            .child({
+                // The side in words, the size and average in Plex Mono ("▲ Long" "2 @ 6010.25").
+                let (side, numbers) = split_numbers(&r.position);
                 div()
+                    .flex()
+                    .flex_row()
                     .flex_shrink_0()
                     .text_color(t.text_main)
-                    .child(r.position.clone()),
-            );
+                    .child(side.to_owned())
+                    .when(!numbers.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .font_family(crate::fonts::MONO)
+                                .child(numbers.to_owned()),
+                        )
+                    })
+            });
         let limits = div()
             .truncate()
             .text_color(t.text_dim)
@@ -571,6 +585,7 @@ impl StrategyView {
                     .child(
                         div()
                             .flex_shrink_0()
+                            .font_family(crate::fonts::MONO)
                             .text_color(pnl_color)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(p.clone()),
@@ -728,5 +743,28 @@ impl Render for StrategyView {
                     .children(empty)
                     .children(rows),
             )
+    }
+}
+
+/// `text` split where its numbers start: the words before (with their space) and the rest,
+/// from the first digit ("▲ Long 2 @ 6010.25" → "▲ Long ", "2 @ 6010.25"; "Flat" → all words).
+fn split_numbers(text: &str) -> (&str, &str) {
+    match text.find(|c: char| c.is_ascii_digit()) {
+        Some(i) => text.split_at(i),
+        None => (text, ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_splits_its_words_from_its_numbers() {
+        assert_eq!(
+            split_numbers("▲ Long 2 @ 6010.25"),
+            ("▲ Long ", "2 @ 6010.25")
+        );
+        assert_eq!(split_numbers("Flat"), ("Flat", ""));
     }
 }

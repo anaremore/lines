@@ -240,6 +240,9 @@ pub struct SettingsWindow {
     editor_msg: Option<String>,
     /// The time zone's or the UI font's searchable list, while open (`crate::search_list`).
     list_pick: Option<(List, search_list::Pick)>,
+    /// A UI font picked but not yet kept: shown in every window, saved only on Keep; it goes
+    /// back to the saved font after [`FONT_TRIAL`] or on Esc (an unreadable font can't stick).
+    font_trial: Option<(String, std::time::Instant)>,
     /// Data folder: the folder picked, waiting for "Move existing data" or "Start empty".
     data_choice: Option<std::path::PathBuf>,
     /// Why the picked folder can't take a move (it already holds Lines data).
@@ -345,13 +348,61 @@ fn has_plugins() -> bool {
     !crate::plugin_settings::plugins().is_empty()
 }
 
-/// A search's rows: Plugins' only while a plugin is installed.
+/// A search's rows: Plugins' only while a plugin is installed. Search runs across every page
+/// (design.md §6), so the cards' own words count too: an installed plugin's settings (label,
+/// group, help) find Settings › Plugins, and a source's card (its name, plan and fields) finds
+/// Settings › Connections.
 fn search_hits(query: &str) -> Vec<usize> {
     let mut hits = schema::search(query);
-    if !has_plugins() {
+    let plugins = has_plugins();
+    if !plugins {
         hits.retain(|&i| schema::all()[i].key != schema::PLUGINS_LIST);
     }
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return hits;
+    }
+    let mut cards: Vec<(&str, String)> = Vec::new();
+    if plugins {
+        for p in crate::plugin_settings::plugins() {
+            let mut hay = p.label().to_owned();
+            for spec in p.settings().iter().filter(|s| s.shown()) {
+                hay.push_str(&format!(" {} {} {}", spec.label, spec.group, spec.help));
+            }
+            cards.push((schema::PLUGINS_LIST, hay));
+        }
+    }
+    for r in crate::connections::rows() {
+        let mut hay = format!(
+            "{} {} {}",
+            r.name,
+            crate::sources::source_label(&r.name),
+            r.plan
+        );
+        if let Some(b) = &r.broker {
+            hay.push_str(&format!(" {}", b.label));
+        }
+        for f in &r.fields {
+            hay.push_str(&format!(" {}", f.label));
+        }
+        cards.push((schema::CONNECTIONS_LIST, hay));
+    }
+    for (key, hay) in cards {
+        if card_matches(&words, &hay)
+            && let Some(i) = schema::index_of(key)
+            && !hits.contains(&i)
+        {
+            hits.push(i);
+        }
+    }
+    hits.sort_by_key(|&i| schema::places()[i].map_or(usize::MAX, |p| p.order));
     hits
+}
+
+/// Whether every word of a search (lowercase) is in a card's words (case ignored).
+fn card_matches(words: &[String], hay: &str) -> bool {
+    let hay = hay.to_lowercase();
+    words.iter().all(|w| hay.contains(w.as_str()))
 }
 
 /// Whether a group's header (its bottom at `title_bottom`) has scrolled above the page's top
@@ -827,6 +878,9 @@ fn open_sized(at: Option<usize>, size: (f32, f32), cx: &mut App) {
     let id = h.window_id();
     let _ = h.update(cx, |_, window, cx| {
         window.on_window_should_close(cx, move |_, cx| {
+            // A UI font still being tried goes back to the saved one.
+            let _ = fonts::apply(&fonts::UiFont::from_saved(settings(cx).ui_font.as_deref()));
+            cx.refresh_windows();
             cx.set_global(SettingsWindowGlobal(None));
             crate::window_size::forget(id);
             true
@@ -1166,6 +1220,7 @@ impl SettingsWindow {
             editor: None,
             editor_msg: None,
             list_pick: None,
+            font_trial: None,
             data_choice: None,
             data_holds: None,
             data_forced: None,
@@ -1211,6 +1266,13 @@ impl SettingsWindow {
                     .await;
                 let alive = this.update(cx, |v, cx| {
                     v.check_answers(cx);
+                    if let Some((_, at)) = &v.font_trial {
+                        if at.elapsed() >= FONT_TRIAL {
+                            v.revert_font(cx);
+                        }
+                        // The countdown's seconds.
+                        cx.notify();
+                    }
                     if v.conn.tick(cx) {
                         cx.notify();
                     }
@@ -1633,11 +1695,44 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Set the list's setting to its choice `k`, and close the list.
+    /// Set the list's setting to its choice `k`, and close the list. Another UI font than the
+    /// built-in one is tried first: shown everywhere, kept only when Keep is pressed.
     fn choose(&mut self, list: List, k: usize, cx: &mut Context<Self>) {
         self.list_pick = None;
+        if list == List::Font {
+            let value = list.value(k);
+            let choice = fonts::UiFont::from_saved(Some(&value));
+            let saved = fonts::UiFont::from_saved(settings(cx).ui_font.as_deref());
+            if choice != fonts::UiFont::BuiltIn && choice != saved {
+                if let Some(p) = fonts::apply(&choice) {
+                    crate::workspace::notice(p, cx);
+                }
+                self.font_trial = Some((value, std::time::Instant::now()));
+                cx.refresh_windows();
+                return;
+            }
+            self.font_trial = None;
+        }
         if let Some(i) = schema::index_of(list.key()) {
             self.set(i, Value::Text(list.value(k)), false, cx);
+        }
+    }
+
+    /// Keep the UI font being tried: saved (with an undo entry) like any choice.
+    fn keep_font(&mut self, cx: &mut Context<Self>) {
+        if let Some((value, _)) = self.font_trial.take()
+            && let Some(i) = schema::index_of(fonts::KEY)
+        {
+            self.set(i, Value::Text(value), false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Put back the saved UI font (Esc, Revert, or the trial's time running out).
+    fn revert_font(&mut self, cx: &mut Context<Self>) {
+        if self.font_trial.take().is_some() {
+            let _ = fonts::apply(&fonts::UiFont::from_saved(settings(cx).ui_font.as_deref()));
+            cx.refresh_windows();
         }
     }
 
@@ -1888,6 +1983,24 @@ impl SettingsWindow {
         if self.editor.is_some() {
             self.editor_key(ev, cx);
             return;
+        }
+        // A UI font being tried: Esc puts the saved one back, Enter keeps it.
+        if self.font_trial.is_some() && self.list_pick.is_none() {
+            let m = ev.keystroke.modifiers;
+            if !(m.control || m.alt || m.platform || m.shift) {
+                match ev.keystroke.key.as_str() {
+                    "escape" => {
+                        self.revert_font(cx);
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        self.keep_font(cx);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
         // Settings › Plugins: its fields, lists, questions and controls take the keys (a
         // value being typed or a list open takes them on a search's results too).
@@ -3514,7 +3627,19 @@ impl SettingsWindow {
             };
             // What is in force now, when the core holds a looser value back; a Data row's
             // flag, restart, progress or failure line.
-            let status = schema::status(st, prefs, &self.target, &self.facts).map(|line| {
+            // Not while a change of this row waits for the core's answer, or once its note
+            // says what was done ("Tightened $1,500 → $1,000: applies now"): the core's
+            // value in force lags the change by a frame or more, and "In force $1,500 now"
+            // above that note would contradict it.
+            let status = (!status_superseded(
+                self.awaiting.iter().any(|a| a.index == i),
+                self.note
+                    .as_ref()
+                    .is_some_and(|n| n.0 == i && matches!(n.2, Tone::Done)),
+            ))
+            .then(|| schema::status(st, prefs, &self.target, &self.facts))
+            .flatten()
+            .map(|line| {
                 let color = tone_color(&line);
                 small(line, color)
             });
@@ -3544,6 +3669,51 @@ impl SettingsWindow {
                     Tone::Done => t.text_main,
                 };
                 left = left.child(small(text.clone(), color));
+            }
+            // A UI font being tried: keep it, or it goes back by itself.
+            if st.key == fonts::KEY
+                && let Some((value, at)) = &self.font_trial
+            {
+                left = left.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .text_size(crate::zoom::ui(11.5))
+                        .child(
+                            div()
+                                .text_color(t.warn)
+                                .font_weight(FontWeight::BOLD)
+                                .child(font_trial_text(value, at.elapsed())),
+                        )
+                        .child(
+                            self.button(("font-keep", i), "Keep".to_owned())
+                                .text_color(t.text_main)
+                                .hover(|d| d.bg(t.element_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|v, _, _, cx| {
+                                        cx.stop_propagation();
+                                        v.keep_font(cx);
+                                    }),
+                                ),
+                        )
+                        .child(
+                            self.button(("font-revert", i), "Revert".to_owned())
+                                .text_color(t.text_main)
+                                .hover(|d| d.bg(t.element_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|v, _, _, cx| {
+                                        cx.stop_propagation();
+                                        v.revert_font(cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                        ),
+                );
             }
         }
         let reset_slot = div()
@@ -3774,12 +3944,14 @@ impl SettingsWindow {
                     source: name,
                     field,
                     buf,
+                    refused: None,
                 });
             }
             Action::Remove(name, key) => {
                 if self.conn.press_remove(&name, key) {
                     self.conn.reload(Some(Box::new(move || {
                         let r = crate::connections::remove_secret(&name, key);
+                        crate::connections::secret_changed(&name, key);
                         if name == crate::econ_refresh::NAME {
                             crate::econ_refresh::refresh_now();
                         }
@@ -3818,6 +3990,7 @@ impl SettingsWindow {
         match c {
             Commit::Secret(name, key, value) => self.conn.reload(Some(Box::new(move || {
                 let r = crate::connections::set_secret(&name, key, &value);
+                crate::connections::secret_changed(&name, key);
                 if name == crate::econ_refresh::NAME {
                     crate::econ_refresh::refresh_now();
                 }
@@ -4610,6 +4783,18 @@ impl Render for SettingsWindow {
                                     .min_h_0()
                                     .min_w_0()
                                     .child(main)
+                                    // A 4 px thumb at the right edge: how far down a long
+                                    // page (Connections, Accounts) the view is.
+                                    .children(scroll_thumb(&self.scroll).map(|(top, h)| {
+                                        div()
+                                            .absolute()
+                                            .right(px(2.0))
+                                            .top(top)
+                                            .w(px(4.0))
+                                            .h(h)
+                                            .rounded_sm()
+                                            .bg(t.control_edge)
+                                    }))
                                     .when(
                                         // More below the visible part (the offset is negative, down to
                                         // -max_offset), not merely a page longer than the window.
@@ -4666,6 +4851,34 @@ impl Render for SettingsWindow {
 
 /// An Info value short enough to sit on its line's right ("Not locked out"); a longer one
 /// (a path, the accounts list) goes under the label.
+/// A scrolling page's thumb (top, height), from the last layout; `None` when it all fits.
+/// As the Download days list draws its own (`download_view`).
+fn scroll_thumb(scroll: &gpui::ScrollHandle) -> Option<(gpui::Pixels, gpui::Pixels)> {
+    let max = scroll.max_offset().y;
+    if max <= px(0.5) {
+        return None;
+    }
+    let h = scroll.bounds().size.height;
+    let thumb = (h * (h / (h + max))).max(px(16.0));
+    let top = (h - thumb) * (-scroll.offset().y / max).clamp(0.0, 1.0);
+    Some((top, thumb))
+}
+
+/// Whether a row's "In force … now" status gives way: its change is in flight (`awaiting`),
+/// or its note already says what the change did (`noted`).
+fn status_superseded(awaiting: bool, noted: bool) -> bool {
+    awaiting || noted
+}
+
+/// How long a UI font picked from the list is tried before it goes back by itself.
+const FONT_TRIAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The question under the UI font while one is tried: its name and the whole seconds left.
+fn font_trial_text(font: &str, elapsed: std::time::Duration) -> String {
+    let left = FONT_TRIAL.saturating_sub(elapsed).as_secs_f32().ceil() as u32;
+    format!("Keep {font}? Reverts in {left} s (Esc reverts)")
+}
+
 fn inline_text(s: &str) -> bool {
     !s.contains('\n') && s.chars().count() <= 40
 }
@@ -4943,6 +5156,33 @@ mod tests {
     /// At its smallest the window leaves a row's label column its full width, and the widest
     /// line's controls (the news window: two numbers and their words) fit their own line
     /// below it with the ● and ↺ slots (they wrap there; the label never collapses).
+    /// A guardrail change in flight, or one its note describes, never shows the core's older
+    /// value as "In force … now" above "Tightened …: applies now".
+    #[test]
+    fn a_pending_change_hides_the_stale_in_force_line() {
+        assert!(status_superseded(true, false));
+        assert!(status_superseded(false, true));
+        assert!(!status_superseded(false, false));
+    }
+
+    /// A UI font picked from the list asks to be kept, counting down whole seconds.
+    #[test]
+    fn a_tried_font_counts_down_to_reverting() {
+        use std::time::Duration;
+        assert_eq!(
+            font_trial_text("Calibri", Duration::ZERO),
+            "Keep Calibri? Reverts in 10 s (Esc reverts)"
+        );
+        assert_eq!(
+            font_trial_text("Calibri", Duration::from_millis(9_200)),
+            "Keep Calibri? Reverts in 1 s (Esc reverts)"
+        );
+        assert_eq!(
+            font_trial_text("Calibri", Duration::from_secs(12)),
+            "Keep Calibri? Reverts in 0 s (Esc reverts)"
+        );
+    }
+
     #[test]
     fn the_smallest_window_keeps_the_label_column() {
         // The nav and its border, the main column's padding (px_3), the line's edge slot, its

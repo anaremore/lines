@@ -80,6 +80,16 @@ pub struct EconView {
     glyphs: Glyphs,
     cols: Columns,
     bounds: Bounds<Pixels>,
+    /// The account chosen in its Account ▾ list (`None`: the focused pane's).
+    account: Option<AccountId>,
+    /// Account ▾'s list, while open: its rows (`None` is "Follow focused pane").
+    picker: Option<(
+        Vec<Option<AccountId>>,
+        crate::drop_list::DropList,
+        gpui::ScrollHandle,
+    )>,
+    /// The account the rows were built for (the trigger names it).
+    shown: Option<String>,
 }
 
 impl EventEmitter<FeedChanged> for EconView {}
@@ -104,10 +114,13 @@ impl Pane for EconView {
 
     fn save_state(&self, doc: &mut PaneDoc) {
         let columns = self.cols.save(&CalCol::ALL);
-        doc.calendar = (!self.range.is_default() || !columns.is_empty()).then_some(CalendarState {
-            range: self.range,
-            columns,
-        });
+        let account = self.account.as_ref().map(|a| a.0.clone());
+        doc.calendar = (!self.range.is_default() || !columns.is_empty() || account.is_some())
+            .then_some(CalendarState {
+                range: self.range,
+                columns,
+                account,
+            });
     }
 
     fn seen_revision(&mut self) -> &mut u64 {
@@ -161,12 +174,75 @@ impl EconView {
             glyphs: Glyphs::new(TEXT_PX),
             cols: Columns::new(Table::Calendar),
             bounds: Bounds::default(),
+            account: None,
+            picker: None,
+            shown: None,
         }
     }
 
     pub fn restore(&mut self, s: &CalendarState) {
         self.range = s.range;
         self.cols.load(&CalCol::ALL, &s.columns);
+        self.account = s.account.clone().map(AccountId);
+    }
+
+    /// Show `account`'s blackout windows (`None`: follow the focused pane's account).
+    pub fn set_account(&mut self, account: Option<AccountId>, cx: &mut Context<Self>) {
+        self.picker = None;
+        if account != self.account {
+            self.account = account;
+            self.built = None;
+            cx.notify();
+        }
+    }
+
+    /// Open (or close) Account ▾'s list: "Follow focused pane", then each listed account, lit
+    /// at the choice in force.
+    fn toggle_picker(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let accounts = Trading::try_global(cx)
+            .map(Trading::accounts)
+            .unwrap_or_default();
+        let (rows, entries) = picker_rows(&accounts);
+        let now = rows.iter().position(|r| *r == self.account);
+        let list = crate::drop_list::DropList::new(entries, false, false, now);
+        let scroll = gpui::ScrollHandle::new();
+        crate::drop_view::reveal(&scroll, &list, true);
+        self.picker = Some((rows, list, scroll));
+        cx.notify();
+    }
+
+    fn picker_outcome(&mut self, o: crate::drop_list::Outcome, cx: &mut Context<Self>) {
+        match o {
+            crate::drop_list::Outcome::Pick(k) => {
+                let pick = self
+                    .picker
+                    .as_ref()
+                    .and_then(|(rows, ..)| rows.get(k).cloned());
+                if let Some(a) = pick {
+                    self.set_account(a, cx);
+                }
+                self.picker = None;
+            }
+            crate::drop_list::Outcome::Close => self.picker = None,
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Keys while Account ▾'s list is open: it takes them (↑/↓, Enter picks, Esc closes).
+    fn on_key(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, list, scroll)) = self.picker.as_mut() else {
+            return;
+        };
+        let k = &ev.keystroke;
+        let o = list.key(&k.key, k.key_char.as_deref(), std::time::Instant::now());
+        crate::drop_view::reveal(scroll, list, false);
+        cx.stop_propagation();
+        self.picker_outcome(o, cx);
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
@@ -217,8 +293,13 @@ impl EconView {
         let now = self.now(cx);
         let schedule = crate::econ_ui::schedule();
         let trading = Trading::try_global(cx);
-        let account = crate::econ_ui::focused_account()
-            .filter(|a| trading.is_some_and(|t| t.account(a).is_some()))
+        let listed = |a: &AccountId| trading.is_some_and(|t| t.account(a).is_some());
+        // The account chosen in Account ▾ while it is listed, else the focused pane's.
+        let account = self
+            .account
+            .clone()
+            .filter(listed)
+            .or_else(|| crate::econ_ui::focused_account().filter(listed))
             .or_else(|| trading.and_then(Trading::default_account));
         let rule = match (account.as_ref(), trading) {
             (Some(a), Some(t)) => match t.cache.try_read() {
@@ -264,7 +345,15 @@ impl EconView {
             now,
             &z,
         );
-        self.rule = econ_table::rule_text(rule.as_ref(), name.as_deref());
+        // The account is named on Account ▾, not again after the rule.
+        let words = econ_table::rule_text(rule.as_ref(), name.as_deref());
+        self.rule = match name.as_deref() {
+            Some(n) => words
+                .strip_suffix(&format!(" ({n})"))
+                .map_or(words.clone(), str::to_owned),
+            None => words,
+        };
+        self.shown = name;
         self.scroll = self.scroll.min(self.rows.len().saturating_sub(1));
         self.built = Some(key);
     }
@@ -550,13 +639,76 @@ impl EconView {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
                             .min_w(crate::zoom::ui(96.0))
                             .flex_shrink(1.0)
-                            .truncate()
-                            .text_color(t.text_main)
-                            .child(self.rule.clone()),
+                            .overflow_hidden()
+                            .child(self.account_picker(cx))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.text_main)
+                                    .child(self.rule.clone()),
+                            ),
                     ),
             )
+    }
+
+    /// Account ▾: whose blackout windows the rows show. Its words name the account, and
+    /// "(focused)" while it follows the focused pane.
+    fn account_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let text = trigger_text(self.account.is_some(), self.shown.as_deref());
+        let trigger = crate::drop_view::trigger(
+            ("econ-account", 0),
+            text.clone(),
+            false,
+            self.picker.is_some(),
+            false,
+            0,
+            &t,
+        )
+        .flex_shrink_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.toggle_picker(cx);
+            }),
+        );
+        let current = self
+            .picker
+            .as_ref()
+            .and_then(|(rows, ..)| rows.iter().position(|r| *r == self.account));
+        let list = self.picker.as_ref().map(|(_, l, scroll)| {
+            let el = crate::drop_view::list(
+                "econ-account-list",
+                l,
+                &|k| Some(k) == current,
+                crate::layout_rec::POPUP,
+                &t,
+                cx,
+                |v: &mut EconView, k, _, cx| {
+                    if let Some((_, l, _)) = v.picker.as_mut() {
+                        let o = l.choose(k);
+                        v.picker_outcome(o, cx);
+                    }
+                },
+            );
+            (el, scroll.clone(), crate::drop_view::cap(), t.panel)
+        });
+        crate::dropdown::dropdown_list(trigger, list)
+            .lint_trigger(&text)
+            .on_dismiss(Box::new(cx.listener(
+                |v: &mut EconView, _: &MouseDownEvent, _, cx| {
+                    v.picker = None;
+                    cx.notify();
+                },
+            )))
     }
 }
 
@@ -586,6 +738,7 @@ impl Render for EconView {
                     .flex_1()
                     .size_full()
                     .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::on_key))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -594,5 +747,62 @@ impl Render for EconView {
                     .on_scroll(cx.listener(Self::on_scroll))
                     .child(body),
             )
+    }
+}
+
+/// "Account ▾"'s words: the account shown, with "(focused)" while it follows the focused
+/// pane; "Account" before any is known.
+fn trigger_text(chosen: bool, name: Option<&str>) -> String {
+    match (chosen, name) {
+        (_, None) => "Account".to_owned(),
+        (true, Some(n)) => n.to_owned(),
+        (false, Some(n)) => format!("{n} (focused)"),
+    }
+}
+
+/// Account ▾'s rows: "Follow focused pane", then each listed account by name with its badge.
+fn picker_rows(
+    accounts: &[crate::trading::AccountInfo],
+) -> (Vec<Option<AccountId>>, Vec<crate::drop_list::Entry>) {
+    let mut rows = vec![None];
+    let mut entries = vec![crate::drop_list::Entry::new("Follow focused pane")];
+    for a in accounts {
+        rows.push(Some(a.id.clone()));
+        entries.push(crate::drop_list::Entry::new(format!(
+            "{} · {}",
+            a.name, a.badge
+        )));
+    }
+    (rows, entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_account_picker_says_whose_windows_show() {
+        assert_eq!(trigger_text(false, None), "Account");
+        assert_eq!(trigger_text(false, Some("Paper 1")), "Paper 1 (focused)");
+        assert_eq!(trigger_text(true, Some("Eval 50K")), "Eval 50K");
+        let (rows, entries) = picker_rows(&[]);
+        assert_eq!(rows, vec![None]);
+        assert_eq!(entries[0].label, "Follow focused pane");
+    }
+
+    /// The chosen account is saved with the pane, and a pane following focus saves nothing
+    /// for it (an older build reads the file unchanged).
+    #[test]
+    fn the_chosen_account_round_trips_optionally() {
+        let s = CalendarState {
+            account: Some("paper-2".into()),
+            ..CalendarState::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<CalendarState>(&json).unwrap(), s);
+        let none = serde_json::to_string(&CalendarState::default()).unwrap();
+        assert!(!none.contains("account"), "{none}");
+        let old: CalendarState = serde_json::from_str(r#"{"range":"month"}"#).unwrap();
+        assert_eq!(old.account, None);
     }
 }

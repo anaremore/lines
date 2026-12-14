@@ -252,7 +252,7 @@ impl SourceExtension for DatabentoExtension {
     fn check(&self, _product: &Product) -> Result<(), String> {
         // Looked up once (the UI calls this per keystroke): a cached answer after the first.
         // The error names where the key was looked for, never the key.
-        crate::key::status().clone()
+        crate::key::status()
     }
     fn connect(
         &self,

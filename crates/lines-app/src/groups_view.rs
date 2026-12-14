@@ -113,6 +113,13 @@ enum Sent {
     Account(String),
 }
 
+/// Under the members: groups list paper accounts until the cross-venue copier joins venue
+/// accounts.
+const VENUE_NOTE: &str = "Paper accounts for now; venue accounts join with the cross-venue copier.";
+
+/// How long a first Delete group press waits for its second.
+const DELETE_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// What the page holds between frames.
 #[derive(Default)]
 pub(crate) struct GroupPage {
@@ -126,6 +133,9 @@ pub(crate) struct GroupPage {
     waiting: Vec<(CommandId, Sent)>,
     /// The last answer: its words, and whether it was a refusal.
     pub(crate) msg: Option<(String, bool)>,
+    /// Delete group pressed once (the group, when): a second press within
+    /// [`DELETE_CONFIRM`] deletes it.
+    delete_armed: Option<(String, std::time::Instant)>,
     /// The keyboard's control, an index into `controls`.
     focus: Cell<usize>,
     /// The page's controls in drawing order, as last drawn (what ↑/↓ and Enter act on).
@@ -264,6 +274,13 @@ impl GroupPage {
         changed
     }
 
+    /// Whether Delete group on `group` waits for its second press.
+    pub(crate) fn delete_asks(&self, group: &str) -> bool {
+        self.delete_armed
+            .as_ref()
+            .is_some_and(|(g, at)| g == group && at.elapsed() < DELETE_CONFIRM)
+    }
+
     /// A press (`groups_action`).
     pub(crate) fn press(&mut self, a: Action, cx: &mut App) {
         if a != Action::Presets {
@@ -289,6 +306,10 @@ impl GroupPage {
         {
             // The rename went first: what follows acts on the new name.
             g.name = renamed;
+        }
+        // Any other press puts an armed Delete group down.
+        if a != Action::Delete {
+            self.delete_armed = None;
         }
         match a {
             Action::Nothing => {}
@@ -328,6 +349,12 @@ impl GroupPage {
             Action::Delete => {
                 let Some(g) = chosen else { return };
                 self.typing = None;
+                // Two presses: the first only asks (the button says so).
+                if !self.delete_asks(&g.name) {
+                    self.delete_armed = Some((g.name.clone(), std::time::Instant::now()));
+                    return;
+                }
+                self.delete_armed = None;
                 self.send(
                     TradeCommand::DeleteGroup {
                         group: g.name.clone(),
@@ -671,6 +698,34 @@ fn button(
         .into_any_element()
 }
 
+/// A destructive action's button: `destructive` words and edge (design.md §6, Menus 6); an
+/// armed one ("Press again to …") is bold too, so armed shows by weight, not color alone.
+fn destructive_button(
+    id: String,
+    label: &str,
+    action: Action,
+    ctl: &mut Ctl<'_>,
+    t: &Theme,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let focused = ctl.take(&action);
+    let armed = label.starts_with("Press again");
+    div()
+        .id(SharedString::from(id))
+        .flex_none()
+        .whitespace_nowrap()
+        .px_2()
+        .rounded_sm()
+        .border_1()
+        .border_color(if focused { t.accent } else { t.destructive })
+        .text_color(t.destructive)
+        .when(armed, |d| d.font_weight(gpui::FontWeight::BOLD))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, press(action, cx))
+        .child(label.to_owned())
+        .into_any_element()
+}
+
 /// A field's box: its text (a caret while typed), the placeholder dimmed while empty.
 #[allow(clippy::too_many_arguments)]
 fn field_box(
@@ -884,6 +939,13 @@ pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>
                 .child(div().flex_1().child("ACCOUNT"))
                 .child(div().flex_none().child("KIND")),
         );
+        // Why only paper accounts are listed (said once, quietly).
+        editor = editor.child(
+            div()
+                .text_size(crate::zoom::ui(11.0))
+                .text_color(t.text_dim)
+                .child(VENUE_NOTE),
+        );
         for (n, a) in accounts.iter().enumerate() {
             let on = g.members.contains(&a.id);
             let act = Action::Toggle(a.id.clone());
@@ -1086,10 +1148,14 @@ pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>
                     t,
                     cx,
                 ))
-                .child(button(
+                .child(destructive_button(
                     "group-delete".into(),
-                    "Delete group",
-                    Some(Action::Delete),
+                    if chosen.as_ref().is_some_and(|g| page.delete_asks(&g.name)) {
+                        "Press again to delete"
+                    } else {
+                        "Delete group"
+                    },
+                    Action::Delete,
                     &mut ctl,
                     t,
                     cx,
@@ -1176,6 +1242,21 @@ mod tests {
             vec![a.clone(), b.clone()]
         );
         assert_eq!(toggled(&[a.clone(), b.clone()], &a), vec![b]);
+    }
+
+    /// Delete group asks again for the group it was armed on, and only for a while.
+    #[test]
+    fn delete_group_waits_for_a_second_press() {
+        let mut p = GroupPage::default();
+        assert!(!p.delete_asks("Evals"));
+        p.delete_armed = Some(("Evals".into(), std::time::Instant::now()));
+        assert!(p.delete_asks("Evals"));
+        assert!(!p.delete_asks("Other"), "another group isn't armed");
+        p.delete_armed = Some((
+            "Evals".into(),
+            std::time::Instant::now() - DELETE_CONFIRM - std::time::Duration::from_millis(1),
+        ));
+        assert!(!p.delete_asks("Evals"), "the window ran out");
     }
 
     #[test]

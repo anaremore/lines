@@ -99,12 +99,42 @@ pub fn load(cx: &App) {
     let _ = INSTALLED.set(installed_of(ts.all_font_names()));
 }
 
+/// Installed families whose glyphs are symbols, not letters: UI text in one is unreadable,
+/// and so would be the Settings row that could change it back. Never offered, and a saved one
+/// shows the built-in font (as an uninstalled family does).
+const SYMBOL_FAMILIES: &[&str] = &[
+    "Wingdings",
+    "Wingdings 2",
+    "Wingdings 3",
+    "Webdings",
+    "Symbol",
+    "Marlett",
+    "Bookshelf Symbol 7",
+    "MS Outlook",
+    "MS Reference Specialty",
+    "Segoe MDL2 Assets",
+    "Segoe Fluent Icons",
+    "HoloLens MDL2 Assets",
+    "Zapf Dingbats",
+];
+
+/// Whether `name` is a symbol family ([`SYMBOL_FAMILIES`], case ignored).
+pub fn is_symbol_family(name: &str) -> bool {
+    let name = name.trim();
+    SYMBOL_FAMILIES.iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
 /// The families a font list offers: sorted, deduplicated, without the embedded families
-/// (the list has its own row for Plex Sans) and without names the OS keeps for itself
-/// (`.`-prefixed on macOS, `@`-prefixed vertical-writing names on Windows).
+/// (the list has its own row for Plex Sans), without names the OS keeps for itself
+/// (`.`-prefixed on macOS, `@`-prefixed vertical-writing names on Windows) and without
+/// symbol families ([`SYMBOL_FAMILIES`]).
 fn installed_of(mut names: Vec<String>) -> Vec<String> {
     names.retain(|n| {
-        !n.is_empty() && !n.starts_with('.') && !n.starts_with('@') && !lines_fonts::is_bundled(n)
+        !n.is_empty()
+            && !n.starts_with('.')
+            && !n.starts_with('@')
+            && !lines_fonts::is_bundled(n)
+            && !is_symbol_family(n)
     });
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
@@ -337,8 +367,22 @@ mod tests {
             "arial",
             "Calibri",
             "Calibri",
+            "Wingdings",
+            "webdings",
+            "Wingdings 3",
+            "Symbol",
+            "Marlett",
+            "Bookshelf Symbol 7",
+            "MS Outlook",
+            "MS Reference Specialty",
         ]));
-        assert_eq!(listed, names(&["arial", "Calibri", "Segoe UI"]));
+        assert_eq!(
+            listed,
+            names(&["arial", "Calibri", "Segoe UI"]),
+            "embedded, hidden and symbol families are left out"
+        );
+        assert!(is_symbol_family(" wingdings 2 "));
+        assert!(!is_symbol_family("Symbola"));
     }
 
     #[test]
