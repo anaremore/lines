@@ -273,6 +273,22 @@ fn a_longs_stop_only_moves_up() {
 }
 
 #[test]
+fn a_second_modify_before_the_first_is_answered_cant_widen() {
+    let mut r = Rig::new(ratchet());
+    r.market_fill(Side::Buy, 2);
+    let stop = r.stop_exit(Side::Sell, 2, 5995.00);
+    r.modify(stop, None, Some(5998.00)).expect("toward profit");
+    // Still 5995 on the order until the broker answers: 5996 would undo most of the move.
+    assert_eq!(r.trigger_of(stop), Some(px(5995.00)));
+    refused(r.modify(stop, None, Some(5996.00)), WIDER);
+    r.modify(stop, None, Some(5999.00))
+        .expect("further toward profit");
+    r.wait(LAT);
+    assert_eq!(r.trigger_of(stop), Some(px(5999.00)));
+    refused(r.modify(stop, None, Some(5998.00)), WIDER);
+}
+
+#[test]
 fn a_shorts_stop_only_moves_down() {
     let mut r = Rig::new(ratchet());
     r.market_fill(Side::Sell, 2);

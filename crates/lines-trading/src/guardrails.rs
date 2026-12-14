@@ -28,6 +28,12 @@
 //!
 //! **Exits are never blocked**: Flatten, Cancel All and cancels never reach the guardrails,
 //! and an order that only shrinks the position (no more than is left to close) always passes.
+//! The one exception is ratchet-only stops: a person's cancel of the last stop protecting an open
+//! position is refused, and Cancel All keeps those stops (Flatten always closes).
+//!
+//! **Cooldowns**: the losing streak's and the pause after a loss share one lockout; a new one
+//! replaces a cooldown in force only if it ends later (a loss during a streak cooldown can
+//! extend it), and never a day lock.
 //!
 //! **Tighten now, loosen tomorrow** ([`GuardrailTracker::request`]): each field of a new
 //! request that is tighter than what is in force applies at once; each looser one waits for

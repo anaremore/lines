@@ -265,6 +265,10 @@ pub struct TradingCore {
     seen_now: UtcMillis,
     /// Guardrails for accounts joining later (`set_join_guardrails`).
     join_guards: JoinGuards,
+    /// Ratchet-only stops: the trigger a person last asked a stop to move to, while the order
+    /// is open (`core/ratchet.rs`): a second modify sent before the broker answers the first is
+    /// judged against it, not the trigger still on the order.
+    ratchet_asked: HashMap<OrderId, Price>,
     /// Triggers on options' underlyings (decision 0029).
     triggers: trigger::Triggers,
     /// Market orders of a Flatten waiting for their contract's cancels (`core/flatten.rs`).
@@ -343,6 +347,7 @@ impl TradingCore {
             news_flattened: HashSet::new(),
             seen_now: UtcMillis(i64::MIN),
             join_guards: JoinGuards::default(),
+            ratchet_asked: HashMap::new(),
             triggers: trigger::Triggers::default(),
             pending_flattens: Vec::new(),
             reverses: Vec::new(),

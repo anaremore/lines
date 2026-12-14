@@ -2031,7 +2031,8 @@ fn table() -> Vec<Setting> {
                     min: 1,
                     max: 10_000,
                     optional: true,
-                    unit: "contracts",
+                    // Checked per contract, like Max position ("1 per contract").
+                    unit: "per contract",
                 },
                 g_post_loss,
                 Some(s_post_loss),
@@ -4212,8 +4213,10 @@ mod tests {
         let pause = by_key("guard.loss_cooldown").unwrap();
         assert_eq!(pause.value_text(&Value::Number(Some(30))), "30 s");
         let size = by_key("guard.post_loss_max_qty").unwrap();
-        assert_eq!(size.value_text(&Value::Number(Some(1))), "1 contract");
-        assert_eq!(size.value_text(&Value::Number(Some(2))), "2 contracts");
+        assert_eq!(size.value_text(&Value::Number(Some(1))), "1 per contract");
+        let largest = by_key(MAX_ORDER_KEY).unwrap();
+        assert_eq!(largest.value_text(&Value::Number(Some(1))), "1 contract");
+        assert_eq!(largest.value_text(&Value::Number(Some(2))), "2 contracts");
         assert_eq!(stepped(pause.kind, None, true), Some(Some(15)));
         assert_eq!(stepped(pause.kind, Some(30), true), Some(Some(45)));
     }

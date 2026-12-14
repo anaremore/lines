@@ -119,6 +119,11 @@ impl TradingCore {
         let Some(old) = trigger(o) else {
             return Ok(());
         };
+        // A move asked for and not answered yet counts as made (the broker applies both in turn).
+        let old = match self.ratchet_asked.get(&o.id) {
+            Some(&a) if tightness(position, a) > tightness(position, old) => a,
+            _ => old,
+        };
         let new = price.unwrap_or(old);
         if tightness(position, new) < tightness(position, old) {
             return Err(Reject::new(RejectCode::Guardrail, WIDER));
@@ -142,6 +147,11 @@ impl TradingCore {
             if after < pos.min(before) {
                 return Err(Reject::new(RejectCode::Guardrail, SHRINK));
             }
+        }
+        if let Some(p) = price {
+            let open: Vec<OrderId> = self.open_orders(&o.account).map(|x| x.id).collect();
+            self.ratchet_asked.retain(|id, _| open.contains(id));
+            self.ratchet_asked.insert(o.id, p);
         }
         Ok(())
     }

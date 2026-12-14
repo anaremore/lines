@@ -450,6 +450,28 @@ fn a_loss_pauses_for_seconds_and_the_longer_cooldown_holds() {
 }
 
 #[test]
+fn a_streak_reached_again_extends_its_cooldown() {
+    let mut t = tracker(Guardrails {
+        losing_streak: Some(LosingStreak {
+            losses: 1,
+            cooldown_min: 15,
+        }),
+        ..Default::default()
+    });
+    // NQ held into the cooldown ES's loss starts.
+    t.on_fill(nq(), 0, 1, Money::ZERO, T0, END);
+    round_trip(&mut t, es(), -5, T0);
+    assert_eq!(t.lock.as_ref().unwrap().until, UtcMillis(T0.0 + 15 * MIN));
+    let later = UtcMillis(T0.0 + 5 * MIN);
+    t.on_fill(nq(), 1, 0, -Money::whole(3), later, END);
+    assert_eq!(
+        t.lock.as_ref().unwrap().until,
+        UtcMillis(later.0 + 15 * MIN),
+        "the later end holds"
+    );
+}
+
+#[test]
 fn a_pause_never_shortens_a_day_lock() {
     let mut t = tracker(Guardrails {
         loss_cooldown_secs: Some(30),
