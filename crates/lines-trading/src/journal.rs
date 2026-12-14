@@ -85,6 +85,7 @@ use crate::types::{
 
 pub mod stats;
 pub mod store;
+pub mod what_if;
 
 /// One fill as part of a trade (a reversal's fill appears in both trades, split).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

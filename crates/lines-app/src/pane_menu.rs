@@ -90,6 +90,9 @@ pub struct JournalMenu {
     /// Every choice: its label, its key (`JournalFilter::key`, 0 for every account) and
     /// whether it is the one shown.
     pub filters: Vec<(String, u64, bool)>,
+    /// What-if is on, and which rules are (`WhatIfPreset::ALL` order).
+    pub what_if: bool,
+    pub presets: [bool; 4],
 }
 
 /// A pane's state, as its menu shows it.
@@ -428,6 +431,19 @@ pub fn items(m: &PaneMenu) -> Vec<MenuItem> {
                     )
                 })
                 .collect(),
+        ));
+        let mut wi = vec![toggle("What-if", Command::JournalWhatIf(None), j.what_if)];
+        wi.push(MenuItem::sep());
+        wi.extend(
+            crate::journal_view::WhatIfPreset::ALL
+                .into_iter()
+                .zip(j.presets)
+                .map(|(p, on)| toggle(p.label(), Command::JournalWhatIf(Some(p)), j.what_if && on)),
+        );
+        v.push(MenuItem::submenu(
+            "What-if",
+            if j.what_if { "On" } else { "Off" },
+            wi,
         ));
         v.push(row("Tags…", Command::JournalEdit));
         v.push(row("Open the trade's snapshot", Command::JournalOpenChart));
@@ -816,6 +832,8 @@ mod tests {
                     ("Group · Evals".into(), 7, false),
                     ("SIM · Sim1".into(), 9, false),
                 ],
+                what_if: false,
+                presets: [true, true, false, false],
             }),
             pnl: PnlDisplay::Both,
             linked_dom: Some(true),

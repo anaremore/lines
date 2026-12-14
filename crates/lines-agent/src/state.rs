@@ -15,6 +15,12 @@ pub const MAX_BARS: usize = 500;
 pub const MAX_DEPTH_LEVELS: usize = 20;
 pub const MAX_LOGS: usize = 200;
 pub const MAX_TEXT_BYTES: usize = 2048;
+pub const MAX_JOURNAL_TRADES: usize = 200;
+/// Per-trade outcomes a what-if report lists at most (the totals always cover every trade).
+pub const MAX_WHAT_IF_OUTCOMES: usize = 200;
+/// Tags per trade and bytes per tag or note, as returned.
+pub const MAX_JOURNAL_TAGS: usize = 20;
+pub const MAX_TAG_BYTES: usize = 64;
 
 pub const DEFAULT_POSITIONS: usize = 100;
 pub const DEFAULT_ORDERS: usize = 100;
@@ -22,6 +28,8 @@ pub const DEFAULT_FILLS: usize = 50;
 pub const DEFAULT_BARS: usize = 100;
 pub const DEFAULT_DEPTH_LEVELS: usize = 5;
 pub const DEFAULT_LOGS: usize = 50;
+pub const DEFAULT_JOURNAL_TRADES: usize = 50;
+pub const DEFAULT_WHAT_IF_OUTCOMES: usize = 50;
 
 /// Bounded summary of one trading account.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -169,6 +177,123 @@ pub struct WorkspaceSummary {
     pub active_feeds: Vec<String>,
 }
 
+/// Which journal trades to list (`get_journal_trades`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JournalTradesQuery {
+    pub account: Option<String>,
+    /// A product symbol (`ES`) or a contract label (`ESZ26`).
+    pub symbol: Option<String>,
+    /// Only trades with this tag (ASCII case ignored).
+    pub tag: Option<String>,
+    pub limit: usize,
+}
+
+/// One closed round trip from the trade journal. Money is an exact decimal string in the
+/// account's currency (never rounded through a float); user-authored text (tags, note, the
+/// account's name) and broker-made ids are [`Untrusted`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct JournalTradeSummary {
+    pub id: Untrusted<String>,
+    pub account: String,
+    pub account_name: Option<Untrusted<String>>,
+    pub contract: String,
+    /// `long` or `short`.
+    pub side: String,
+    pub max_qty: String,
+    pub entry_time_ms: i64,
+    pub exit_time_ms: i64,
+    /// The session's trade date, `YYYY-MM-DD`.
+    pub trade_date: String,
+    pub duration_ms: i64,
+    /// Before fees.
+    pub gross_pnl: String,
+    pub fees: String,
+    /// Some fees are the product fee table's estimate (the broker reported none).
+    pub fees_estimated: bool,
+    pub net_pnl: String,
+    /// Worst and best P&L while open (before fees); `None` when Lines' market data didn't
+    /// cover the trade (never a guess).
+    pub mae: Option<String>,
+    pub mfe: Option<String>,
+    /// Opened before the journal saw it (after a restart): the entry side is approximate.
+    pub incomplete: bool,
+    /// Where its orders came from (`dom`, `chart`, `hotkey`, …), each once; `unknown` when the
+    /// journal didn't see the command.
+    pub fill_sources: Vec<String>,
+    pub fill_count: usize,
+    pub tags: Vec<Untrusted<String>>,
+    pub note: Option<Untrusted<String>>,
+}
+
+/// Counterfactual rules for `simulate_journal_what_if`, already validated. Money limits are
+/// whole cents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WhatIfQuery {
+    pub max_daily_loss_cents: Option<i64>,
+    pub max_trades_per_day: Option<u32>,
+    pub max_consecutive_losses: Option<u32>,
+    pub cooldown_after_loss_ms: Option<i64>,
+    pub exclude_hours: Vec<u8>,
+    pub stop_cap_ticks: Option<i64>,
+    pub account: Option<String>,
+    pub symbol: Option<String>,
+    pub include_tag: Option<String>,
+    pub exclude_tag: Option<String>,
+    /// Only the newest N trades after the filters.
+    pub last_trades: Option<usize>,
+    pub outcomes_limit: usize,
+}
+
+/// Totals over the trades taken (money exact, as decimal strings).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct WhatIfTotals {
+    pub trades: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub gross_pnl: String,
+    pub fees: String,
+    pub net_pnl: String,
+    pub max_drawdown: String,
+}
+
+/// One trade's fate under the rules.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WhatIfOutcome {
+    pub id: Untrusted<String>,
+    pub account: String,
+    pub contract: String,
+    pub trade_date: String,
+    pub entry_time_ms: i64,
+    pub actual_net: String,
+    pub what_if_net: String,
+    /// `kept` or `skipped`.
+    pub decision: String,
+    /// Why it was skipped.
+    pub reason: Option<String>,
+    /// With a stop cap: `capped`, `not_reached` or `unmeasured`.
+    pub stop_cap: Option<String>,
+}
+
+/// The counterfactual next to what happened.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct WhatIfSummary {
+    pub baseline: WhatIfTotals,
+    pub what_if: WhatIfTotals,
+    /// `what_if.net_pnl − baseline.net_pnl`, exact.
+    pub net_delta: String,
+    pub kept: u32,
+    pub skipped: u32,
+    pub capped: u32,
+    pub unmeasured: u32,
+    /// Skips by reason.
+    pub skipped_by: Vec<(String, u32)>,
+    /// Newest first, at most the asked limit.
+    pub outcomes: Vec<WhatIfOutcome>,
+    pub outcomes_truncated: bool,
+    /// How the rules were applied, in words.
+    pub method: Vec<String>,
+}
+
 /// Thread-safe, GPUI-free read interface implemented by `lines-app` and mocked in tests.
 pub trait ReadProvider: Send + Sync {
     fn accounts(&self) -> Vec<AccountSummary>;
@@ -185,6 +310,17 @@ pub trait ReadProvider: Send + Sync {
     fn strategies(&self) -> Vec<StrategySummary>;
     fn logs(&self, limit: usize, filter: Option<&str>) -> Vec<Untrusted<String>>;
     fn workspace_summary(&self) -> WorkspaceSummary;
+    /// Closed journal trades, newest first, at most `q.limit`; `true` if there were more.
+    fn journal_trades(
+        &self,
+        _q: &JournalTradesQuery,
+    ) -> Result<(Vec<JournalTradeSummary>, bool), String> {
+        Err("the trade journal isn't available in this run".to_owned())
+    }
+    /// The journal's closed trades replayed under `q`'s rules.
+    fn journal_what_if(&self, _q: &WhatIfQuery) -> Result<WhatIfSummary, String> {
+        Err("the trade journal isn't available in this run".to_owned())
+    }
 }
 
 /// Empty read provider used in M0 smoke tests and before an interactive workspace attaches.

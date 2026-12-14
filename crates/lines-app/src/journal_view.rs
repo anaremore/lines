@@ -27,6 +27,15 @@
 //!   one account group, or one account. The rows, the strip, the tables and the header's mark
 //!   all follow it. Broker accounts (a venue observed, trades placed outside Lines included)
 //!   are journaled like paper.
+//! - **What-if** (header chip, pane menu's What-if, palette): the trades the strip counts (its
+//!   dates, the accounts shown) replayed under quick rules the trader picks (max 3 trades a
+//!   day, stop after 2 losses in a row, a $500 daily loss cap, 5 minutes off after a loss;
+//!   `lines_trading::journal::what_if`, exact money). A second strip line reads
+//!   `What-if Δ +$450.00 · 4 of 20 trades skipped · baseline +$1,200.00 → +$1,650.00 · rules: …`
+//!   (most needed first); skipped rows are dimmed with their time and P&L struck through (a
+//!   shape, not color alone). With the P&L display off it says only how many were skipped.
+//!   The chip goes (never cut) when the header is too narrow for it. Not saved with the pane:
+//!   it is a question, not a setting.
 //! - **Broker fills**: a net P&L whose fees are the product fee table's estimate (the broker
 //!   reported none) reads `est.`; MAE/MFE that Lines' own market data didn't cover read
 //!   "no data", never a guess. An account no current list has shows only the end of its id.
@@ -48,6 +57,7 @@ use gpui::{
 use lines_core::{CivilDate, UtcMillis};
 use lines_feed::store::ChartStore;
 use lines_trading::journal::stats::{self, GroupBy, Stats};
+use lines_trading::journal::what_if::{self, Decision, WhatIfRules};
 use lines_trading::journal::{Trade, price_value};
 use lines_trading::{JournalShared, Money, Side};
 
@@ -588,6 +598,112 @@ pub fn group_rows<'a>(
     rows.into_iter().map(|(_, _, r)| r).collect()
 }
 
+/// A quick counterfactual rule the journal can replay its trades under (`what_if`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhatIfPreset {
+    MaxTrades,
+    StopAfterLosses,
+    DailyLossCap,
+    Cooldown,
+}
+
+impl WhatIfPreset {
+    pub const ALL: [WhatIfPreset; 4] = [
+        WhatIfPreset::StopAfterLosses,
+        WhatIfPreset::MaxTrades,
+        WhatIfPreset::DailyLossCap,
+        WhatIfPreset::Cooldown,
+    ];
+    /// On when the trader first turns what-if on.
+    const DEFAULT: [bool; 4] = [true, true, false, false];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
+    }
+
+    /// The menu's and the palette's words.
+    pub fn label(self) -> &'static str {
+        match self {
+            WhatIfPreset::MaxTrades => "Max 3 trades a day",
+            WhatIfPreset::StopAfterLosses => "Stop after 2 losses in a row",
+            WhatIfPreset::DailyLossCap => "Daily loss cap $500",
+            WhatIfPreset::Cooldown => "5 minutes off after a loss",
+        }
+    }
+
+    /// The strip's words; an amount only where money shows (the rule strip's way).
+    fn short(self, money: bool) -> &'static str {
+        match self {
+            WhatIfPreset::MaxTrades => "max 3 trades a day",
+            WhatIfPreset::StopAfterLosses => "stop after 2 losses",
+            WhatIfPreset::DailyLossCap if money => "daily loss cap $500",
+            WhatIfPreset::DailyLossCap => "daily loss cap",
+            WhatIfPreset::Cooldown => "5 min off after a loss",
+        }
+    }
+
+    fn apply(self, r: &mut WhatIfRules) {
+        match self {
+            WhatIfPreset::MaxTrades => r.max_trades_per_day = Some(3),
+            WhatIfPreset::StopAfterLosses => r.max_consecutive_losses = Some(2),
+            WhatIfPreset::DailyLossCap => r.max_daily_loss = Some(Money::whole(500)),
+            WhatIfPreset::Cooldown => r.cooldown_after_loss_ms = Some(5 * 60_000),
+        }
+    }
+}
+
+/// The rules of the presets that are on.
+pub fn what_if_rules(on: [bool; 4]) -> WhatIfRules {
+    let mut r = WhatIfRules::default();
+    for (p, _) in WhatIfPreset::ALL.into_iter().zip(on).filter(|(_, on)| *on) {
+        p.apply(&mut r);
+    }
+    r
+}
+
+/// The what-if line, most needed first (a narrow strip hides items from the end): the
+/// difference (loudest), how many were skipped, `baseline … → …`, then the rules. Money only
+/// when `mode` shows currency; else only the counts.
+pub fn what_if_items(on: [bool; 4], r: &what_if::WhatIfReport, mode: PnlDisplay) -> Vec<StatItem> {
+    let money = mode.money();
+    let rules: Vec<&str> = WhatIfPreset::ALL
+        .into_iter()
+        .zip(on)
+        .filter(|(_, on)| *on)
+        .map(|(p, _)| p.short(money))
+        .collect();
+    let rules = item(format!("rules: {}", rules.join(", ")));
+    let total = r.kept + r.skipped;
+    if total == 0 {
+        return vec![item("What-if: no trades to replay".to_owned()), rules];
+    }
+    let skipped = match r.skipped {
+        0 => "none skipped".to_owned(),
+        n => format!("{n} of {total} trades skipped"),
+    };
+    if !money {
+        return vec![item(format!("What-if: {skipped}")), rules];
+    }
+    vec![
+        StatItem {
+            text: format!("What-if Δ {}", money_text(r.net_delta)),
+            tone: r.net_delta.0.signum() as i8,
+            strong: true,
+        },
+        item(skipped),
+        StatItem {
+            text: format!(
+                "baseline {} → {}",
+                money_text(r.baseline.net),
+                money_text(r.what_if.net)
+            ),
+            tone: r.what_if.net.0.signum() as i8,
+            strong: false,
+        },
+        rules,
+    ]
+}
+
 pub struct JournalView {
     feed: PaneFeed,
     common: PaneCommon,
@@ -645,6 +761,15 @@ pub struct JournalView {
     shot_tags: bool,
     /// The trade row under the pointer (its Tags cell offers "+ tag").
     hover: Option<String>,
+    /// What-if is on, and which presets (`WhatIfPreset::ALL` order).
+    what_if: bool,
+    presets: [bool; 4],
+    /// The what-if line (empty while off).
+    what_if_items: Vec<StatItem>,
+    /// Per row (as `rows`): skipped by the what-if.
+    skipped: Vec<bool>,
+    /// The screenshot fixture `--journal-what-if` was applied.
+    shot_what_if: bool,
     glyphs: Glyphs,
     cols: Columns,
     bounds: Bounds<Pixels>,
@@ -761,6 +886,11 @@ impl JournalView {
             also: Vec::new(),
             shot_tags: false,
             hover: None,
+            what_if: false,
+            presets: WhatIfPreset::DEFAULT,
+            what_if_items: Vec::new(),
+            skipped: Vec::new(),
+            shot_what_if: false,
             glyphs: Glyphs::new(TEXT_PX),
             cols: Columns::new(Table::Journal),
             bounds: Bounds::default(),
@@ -934,6 +1064,36 @@ impl JournalView {
         cx.notify();
     }
 
+    /// What-if is on, and which presets are.
+    pub fn what_if(&self) -> (bool, [bool; 4]) {
+        (self.what_if, self.presets)
+    }
+
+    /// Turn what-if on (with the presets last chosen, else the defaults) or off.
+    pub fn toggle_what_if(&mut self, cx: &mut Context<Self>) {
+        self.what_if = !self.what_if;
+        if self.what_if && !self.presets.contains(&true) {
+            self.presets = WhatIfPreset::DEFAULT;
+        }
+        self.built = None;
+        cx.notify();
+    }
+
+    /// Turn one preset on or off; what-if is on while any is (choosing one turns it on).
+    pub fn toggle_preset(&mut self, p: WhatIfPreset, cx: &mut Context<Self>) {
+        let i = p.index();
+        if self.what_if {
+            self.presets[i] = !self.presets[i];
+        } else {
+            // From off, a pick means just that rule.
+            self.presets = [false; 4];
+            self.presets[i] = true;
+        }
+        self.what_if = self.presets.contains(&true);
+        self.built = None;
+        cx.notify();
+    }
+
     /// Open the tag editor for the selected trades (else the newest trade).
     pub fn start_edit(&mut self, cx: &mut Context<Self>) -> Result<(), &'static str> {
         if !self.group.is_trades() {
@@ -994,6 +1154,18 @@ impl JournalView {
         let _ = self.rebuild();
         self.selected = Some(self.rows[0].id.clone());
         let _ = self.open_tags(cx);
+    }
+
+    /// Screenshot fixture (`--journal-what-if`): what-if on with every preset but the cooldown.
+    fn what_if_fixture(&mut self, cx: &mut Context<Self>) {
+        let wanted = Trading::try_global(cx).is_some_and(|t| t.start_journal_what_if);
+        if self.shot_what_if || !wanted {
+            return;
+        }
+        self.shot_what_if = true;
+        self.what_if = true;
+        self.presets = [true, true, true, false];
+        self.built = None;
     }
 
     /// Open the tag editor on the selection (the popover rule: any other popover closes).
@@ -1264,6 +1436,30 @@ impl JournalView {
             }
         }
         let all = self.all_dates;
+        // What-if over the strip's trades (its dates, the accounts shown).
+        self.skipped.clear();
+        self.what_if_items.clear();
+        if self.what_if {
+            let report = what_if::simulate(
+                trades
+                    .iter()
+                    .copied()
+                    .filter(|t| all || t.trade_date == today),
+                &what_if_rules(self.presets),
+            );
+            let out: std::collections::HashSet<&str> = report
+                .outcomes
+                .iter()
+                .filter(|o| matches!(o.decision, Decision::Skipped(_)))
+                .map(|o| o.id.as_str())
+                .collect();
+            self.skipped = self
+                .rows
+                .iter()
+                .map(|r| out.contains(r.id.as_str()))
+                .collect();
+            self.what_if_items = what_if_items(self.presets, &report, mode);
+        }
         self.groups = group_rows(
             trades
                 .iter()
@@ -1582,12 +1778,15 @@ impl JournalView {
             }
             let picked = self.is_selected(&self.rows[i].id);
             let offer = picked || self.hover.as_deref() == Some(self.rows[i].id.as_str());
+            // Skipped by the what-if: dim text and the P&L struck through (a shape too).
+            let skipped = self.skipped.get(i).copied().unwrap_or(false);
             let r = &self.rows[i];
             for (c, col) in JournalCol::ALL.iter().enumerate() {
                 let Some((x, cw)) = self.cols.cell(c, ox) else {
                     continue;
                 };
                 let color = match col {
+                    _ if skipped => t.text_dim,
                     JournalCol::Pnl if r.sign > 0 => t.up,
                     JournalCol::Pnl if r.sign < 0 => t.down,
                     JournalCol::Time | JournalCol::Duration | JournalCol::MaeMfe => t.text_dim,
@@ -1612,6 +1811,26 @@ impl JournalView {
                             window,
                             cx,
                         );
+                    }
+                    // Struck through: the time (always shown) and the P&L.
+                    if skipped
+                        && matches!(col, JournalCol::Pnl | JournalCol::Time)
+                        && !text.is_empty()
+                    {
+                        let tw = self.glyphs.width(text, color, bold, window);
+                        let x0 = if col.left_aligned() {
+                            x + pad()
+                        } else {
+                            (x + cw - pad() - tw).max(x)
+                        };
+                        let x1 = (x0 + tw).min(x + cw);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(x0), px(y + row_h() / 2.0)),
+                                size(px(x1 - x0), px(hair.max(1.0))),
+                            ),
+                            t.text_dim,
+                        ));
                     }
                 });
             }
@@ -1883,6 +2102,48 @@ impl JournalView {
             )
     }
 
+    /// Whether the header has room for the what-if chip whole (it is the header's last and
+    /// least needed control: narrower, it goes, never cut; the pane menu and the palette still
+    /// reach what-if, and its strip line shows while it is on). From the last painted width
+    /// and an estimate of the controls before it (the filter chip's words vary).
+    fn what_if_chip_fits(&self) -> bool {
+        let w = f(self.bounds.size.width);
+        let label = self.filter_label().chars().count() as f32;
+        w <= 0.0 || w >= crate::zoom::f(500.0 + 7.0 * label)
+    }
+
+    /// What-if on or off, in words; a click turns it on (the presets last chosen) or off. The
+    /// pane menu's What-if list picks the rules.
+    fn what_if_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .id("journal-what-if")
+            .flex_shrink_0()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(if self.what_if { t.accent } else { t.axis_line })
+            .cursor_pointer()
+            .text_color(if self.what_if {
+                t.text_main
+            } else {
+                t.text_dim
+            })
+            .when(self.what_if, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+            .child(if self.what_if {
+                "What-if on"
+            } else {
+                "What-if…"
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_what_if(cx);
+                }),
+            )
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let right = match &self.journal {
@@ -1941,7 +2202,8 @@ impl JournalView {
                                 }
                             }))
                             .child(self.group_tabs(cx))
-                            .child(self.filter_chip(cx)),
+                            .child(self.filter_chip(cx))
+                            .when(self.what_if_chip_fits(), |d| d.child(self.what_if_chip(cx))),
                     )
                     .child(div().text_color(t.text_dim).child(right)),
             )
@@ -1956,29 +2218,33 @@ impl JournalView {
         };
         // Whole items on one line: those that don't fit wrap onto a second line, which the
         // fixed height hides. Never part of a number.
-        let line = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .h(crate::zoom::ui(16.0))
-            .overflow_hidden()
-            .children(items.iter().enumerate().map(|(i, it)| {
-                let color = match it.tone {
-                    1 => t.up,
-                    -1 => t.down,
-                    _ => t.text_main,
-                };
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_color(color)
-                    .when(it.strong, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                    .child(if i == 0 {
-                        it.text.clone()
-                    } else {
-                        format!("  ·  {}", it.text)
-                    })
-            }));
+        let line = |items: &[StatItem]| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .h(crate::zoom::ui(16.0))
+                .overflow_hidden()
+                .children(items.iter().enumerate().map(|(i, it)| {
+                    let color = match it.tone {
+                        1 => t.up,
+                        -1 => t.down,
+                        _ => t.text_main,
+                    };
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(color)
+                        .when(it.strong, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(if i == 0 {
+                            it.text.clone()
+                        } else {
+                            format!("  ·  {}", it.text)
+                        })
+                }))
+        };
+        let what_if = (!self.what_if_items.is_empty()).then(|| line(&self.what_if_items));
+        let line = line(items);
         div()
             .id("journal-stats")
             .px_2()
@@ -1990,6 +2256,7 @@ impl JournalView {
             .text_color(t.text_main)
             .cursor_pointer()
             .child(line)
+            .children(what_if)
             // A click switches between the current trade date and all dates.
             .on_mouse_down(
                 MouseButton::Left,
@@ -2259,6 +2526,7 @@ impl Render for JournalView {
             self.mode = mode;
             self.built = None;
         }
+        self.what_if_fixture(cx);
         if !self.rebuild() {
             // The trading thread held the journal this instant: draw again on the next poll.
             self.seen_revision = u64::MAX;
@@ -2478,6 +2746,83 @@ mod tests {
         assert_eq!(cur[JournalCol::Pnl.index()], "+$310.02");
         assert_eq!(cur[JournalCol::Ticks.index()], "—");
         assert_eq!(cur[JournalCol::MaeMfe.index()], "−$87.50 / +$412.50");
+    }
+
+    /// A loser (−$100.00 net) then the +$310.02 winner an hour later, both the same day.
+    fn loser_then_winner() -> Vec<Trade> {
+        let win = trade();
+        let mut loss = win.clone();
+        loss.id = "loss".into();
+        loss.entry_time = UtcMillis(win.entry_time.0 - 3_600_000);
+        loss.exit_time = UtcMillis(win.entry_time.0 - 3_000_000);
+        loss.realized = Money::whole(-100) + loss.fees;
+        vec![loss, win]
+    }
+
+    fn line(items: &[StatItem]) -> String {
+        items
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    }
+
+    #[test]
+    fn what_if_reads_baseline_then_the_difference() {
+        let trades = loser_then_winner();
+        // Max 3 trades a day and a $500 cap keep both trades.
+        let on = [false, true, true, false];
+        let r = what_if::simulate(&trades, &what_if_rules(on));
+        assert_eq!(r.skipped, 0);
+        assert_eq!(
+            line(&what_if_items(on, &r, PnlDisplay::Both)),
+            "What-if Δ $0.00  ·  none skipped  ·  baseline +$210.02 → +$210.02  ·  rules: max 3 trades a day, daily loss cap $500"
+        );
+        // A rule that skips (stop after one loss): the winner is left out, exactly.
+        let mut rules = what_if_rules(on);
+        rules.max_consecutive_losses = Some(1);
+        let r = what_if::simulate(&trades, &rules);
+        let items = what_if_items([true, false, false, false], &r, PnlDisplay::Currency);
+        assert_eq!(
+            line(&items),
+            "What-if Δ −$310.02  ·  1 of 2 trades skipped  ·  baseline +$210.02 → −$100.00  ·  rules: stop after 2 losses"
+        );
+        // The difference is the loudest item, toned and signed, and first.
+        assert!(items[0].strong && items[0].tone == -1);
+        // P&L display off (and ticks: the what-if is money only): counts, no amounts at all.
+        for mode in [PnlDisplay::Off, PnlDisplay::Ticks] {
+            let text = line(&what_if_items([false, false, true, false], &r, mode));
+            assert_eq!(
+                text,
+                "What-if: 1 of 2 trades skipped  ·  rules: daily loss cap"
+            );
+            assert!(!text.contains('$'));
+        }
+        let empty = what_if::simulate([], &rules);
+        assert_eq!(
+            line(&what_if_items([true; 4], &empty, PnlDisplay::Both)),
+            "What-if: no trades to replay  ·  rules: stop after 2 losses, max 3 trades a day, daily loss cap $500, 5 min off after a loss"
+        );
+    }
+
+    #[test]
+    fn what_if_presets_map_to_rules() {
+        let r = what_if_rules([true; 4]);
+        assert_eq!(r.max_consecutive_losses, Some(2));
+        assert_eq!(r.max_trades_per_day, Some(3));
+        assert_eq!(r.max_daily_loss, Some(Money::whole(500)));
+        assert_eq!(r.cooldown_after_loss_ms, Some(300_000));
+        assert!(!what_if_rules([false; 4]).changes_anything());
+        // Every preset has a palette command and a distinct label.
+        let names: std::collections::HashSet<&str> =
+            WhatIfPreset::ALL.iter().map(|p| p.label()).collect();
+        assert_eq!(names.len(), 4);
+        for p in WhatIfPreset::ALL {
+            assert!(
+                crate::commands::palette()
+                    .contains(&crate::commands::Command::JournalWhatIf(Some(p)))
+            );
+        }
     }
 
     #[test]

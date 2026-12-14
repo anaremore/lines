@@ -1669,12 +1669,15 @@ impl WindowView {
             | Command::JournalAllDates
             | Command::JournalOpenChart
             | Command::JournalGroup(_)
-            | Command::JournalFilter(_) => {
+            | Command::JournalFilter(_)
+            | Command::JournalWhatIf(_) => {
                 let Some(PaneHandle::Journal(j)) = self.tab().focused_handle().cloned() else {
                     self.refuse("focus the journal first (Open journal)", cx);
                     return;
                 };
-                if let Command::JournalGroup(g) = cmd {
+                if let Command::JournalWhatIf(p) = cmd {
+                    j.update(cx, |v, cx| journal_what_if(v, p, cx));
+                } else if let Command::JournalGroup(g) = cmd {
                     j.update(cx, |v, cx| v.set_group(g, cx));
                 } else if let Command::JournalFilter(f) = cmd {
                     if !j.update(cx, |v, cx| journal_filter(v, f, cx)) {
@@ -2853,7 +2856,10 @@ impl WindowView {
             PaneHandle::Journal(j) => {
                 let v = j.read(cx);
                 let shown = v.filter().cloned();
+                let (what_if, presets) = v.what_if();
                 Some(JournalMenu {
+                    what_if,
+                    presets,
                     group: v.group(),
                     all_dates: v.all_dates(),
                     filter: v.filter_label(),
@@ -6526,6 +6532,18 @@ fn palette_rank(
 
 /// Run a journal filter command on a journal pane (main window or popped out); `false` when
 /// the row picked is no longer listed.
+/// The journal's what-if: on/off, or one rule.
+pub(crate) fn journal_what_if(
+    v: &mut crate::journal_view::JournalView,
+    p: Option<crate::journal_view::WhatIfPreset>,
+    cx: &mut Context<crate::journal_view::JournalView>,
+) {
+    match p {
+        Some(p) => v.toggle_preset(p, cx),
+        None => v.toggle_what_if(cx),
+    }
+}
+
 pub(crate) fn journal_filter(
     v: &mut crate::journal_view::JournalView,
     f: crate::commands::JournalFilterCmd,
