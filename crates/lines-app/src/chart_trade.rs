@@ -65,14 +65,22 @@ pub struct Switches(pub Vec<crate::workspace::DomSwitch>);
 
 impl gpui::Global for Switches {}
 
+/// Whether `a` and `b` hold the same switches, each as many times, in any order (each window
+/// lists its own DOMs last, so two windows list the same ones differently). Counted, never
+/// "each in the other": two DOMs alike but for one's switch must see that switch go off.
+pub fn same_switches(a: &[crate::workspace::DomSwitch], b: &[crate::workspace::DomSwitch]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|d| a.iter().filter(|x| *x == d).count() == b.iter().filter(|x| *x == d).count())
+}
+
 /// Keep [`Switches`] as `now`: set only when it changed, so the charts observing it
 /// (`ChartView::new`) wake only for a real arm or disarm.
 pub fn publish_switches(now: &[crate::workspace::DomSwitch], cx: &mut gpui::App) {
-    // The same switches in another order (each window lists its own DOMs last) are no change.
-    let same = |old: &[crate::workspace::DomSwitch]| {
-        old.len() == now.len() && now.iter().all(|d| old.contains(d))
-    };
-    if cx.try_global::<Switches>().is_none_or(|s| !same(&s.0)) {
+    if cx
+        .try_global::<Switches>()
+        .is_none_or(|s| !same_switches(&s.0, now))
+    {
         cx.set_global(Switches(now.to_vec()));
     }
 }
@@ -2223,6 +2231,25 @@ mod tests {
         m.refresh(|_| false);
         assert_eq!(m.cancel_all(), None, "nothing to cancel");
         assert_eq!(m.cancel_all(), None);
+    }
+
+    /// The published switches change on every arm and disarm, but not on the same switches
+    /// listed in another order: two DOMs alike but for one's switch, disarmed, is a change.
+    #[test]
+    fn switches_compare_counted_in_any_order() {
+        let a = AccountId::new("paper");
+        let k = es_contract();
+        let sw = |on: bool| (Some(0u8), Some(a.clone()), Some(k), on);
+        let armed = [sw(true), sw(false)];
+        let off = [sw(false), sw(false)];
+        assert!(!same_switches(&armed, &off), "a disarm is a change");
+        assert!(!same_switches(&off, &armed), "an arm is a change");
+        assert!(
+            same_switches(&armed, &[sw(false), sw(true)]),
+            "order doesn't matter"
+        );
+        assert!(!same_switches(&armed, &[sw(true)]));
+        assert!(same_switches(&[], &[]));
     }
 
     /// A position tag stepped off its line (under the legend) drags as if pressed on its line:

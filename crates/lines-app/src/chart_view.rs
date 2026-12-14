@@ -4477,8 +4477,9 @@ impl ChartView {
             } else {
                 let (_, y) = self.local(ev.position);
                 let tick = self.instrument.price.tick;
-                // The position line's drag, as if pressed on the line (its tag may sit off it).
-                let at = if self.ct.pos_drag {
+                // The position line's drag and its handles', as if pressed on the line (its tag
+                // may sit off it).
+                let at = if self.ct.pos_drag || self.ct.adding.is_some() {
                     y + f64::from(self.ct.pos_grab_dy)
                 } else {
                     y
@@ -4885,8 +4886,14 @@ impl ChartView {
             // too, with the price).
             TagHit::Handle(above) => {
                 let qty = self.ct.position.map_or(0, |p| p.0);
+                // A tag stepped off its line carries its handles: read them as if on the line.
+                self.ct.pos_grab_dy = self
+                    .ct
+                    .pos_tag
+                    .map_or(0.0, |t| crate::chart_trade::pos_grab_dy(&t));
+                let at = y + f64::from(self.ct.pos_grab_dy);
                 if let Some(to) =
-                    lines_core::geometry::snap_price(&self.vp, y, self.instrument.price.tick)
+                    lines_core::geometry::snap_price(&self.vp, at, self.instrument.price.tick)
                 {
                     self.ct.adding = Some(crate::chart_trade::AddExit {
                         target: handle_is_target(qty, above),
