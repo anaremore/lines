@@ -270,6 +270,10 @@ impl TradingCore {
                     ));
                 }
             }
+            // Ratchet-only stops: the pair never replaces a tighter stop with a wider one.
+            if !adopt {
+                self.ratchet_bracket(now, env, account, contract, &exits, stop)?;
+            }
         }
         let mut cancelled = Vec::new();
         if adopt {

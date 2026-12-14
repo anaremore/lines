@@ -60,6 +60,15 @@ pub fn summary(g: &Guardrails) -> String {
     if let Some(n) = g.no_entries_before_close_min {
         parts.push(format!("Close {n} min"));
     }
+    if let Some(n) = g.loss_cooldown_secs {
+        parts.push(format!("Pause {n} s after a loss"));
+    }
+    if let Some(n) = g.post_loss_max_qty {
+        parts.push(format!("Size {n} after a loss"));
+    }
+    if g.ratchet_stops {
+        parts.push("Ratchet stops".to_owned());
+    }
     if let Some(r) = g.news {
         let w = if r.before_min == r.after_min {
             format!("±{} min", r.before_min)
@@ -162,10 +171,13 @@ mod tests {
             max_position: Some(4),
             no_entries_before_close_min: Some(10),
             news: Some(NewsBlackout::new(NewsAction::Block)),
+            loss_cooldown_secs: Some(60),
+            post_loss_max_qty: Some(1),
+            ratchet_stops: true,
         };
         assert_eq!(
             summary(&g),
-            "Max 5 trades · 3 losses → 15 min · Daily loss 500 · Position 4 · Close 10 min · News block ±2 min"
+            "Max 5 trades · 3 losses → 15 min · Daily loss 500 · Position 4 · Close 10 min · Pause 60 s after a loss · Size 1 after a loss · Ratchet stops · News block ±2 min"
         );
         let one = Guardrails {
             max_trades_per_day: Some(1),

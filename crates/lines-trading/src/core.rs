@@ -48,6 +48,7 @@ mod cancels;
 mod flatten;
 mod groups;
 mod position_bracket;
+mod ratchet;
 mod reset;
 mod reverse;
 mod strategy_gate;
@@ -945,6 +946,8 @@ impl TradingCore {
                 ..
             } => {
                 let o = self.open_order(&account, order)?;
+                // Ratchet-only stops: a protective stop never moves away from profit.
+                self.ratchet_modify(now, env, &o, qty, price)?;
                 let exempt = self.triggers.exempt;
                 let a = self.accounts.get_mut(&account).expect("checked");
                 if let Some(max) = a.cfg.limits.max_modifies_per_sec.filter(|_| !exempt)
@@ -1163,11 +1166,24 @@ impl TradingCore {
             } => self.set_bracket_mode(env, now, &account, contract, mode, replace),
             Command::CancelOrder { order, .. } => {
                 self.open_order(&account, order)?;
+                // Ratchet-only stops: a position's last stop goes only with the position.
+                self.ratchet_cancel(now, env, &account, order)?;
                 self.send_cancel(env, now, order);
                 Ok(vec![order])
             }
             Command::CancelAll { contract, .. } => {
-                Ok(self.cancel_all(env, now, &account, contract))
+                // Ratchet-only stops: everything else goes, the open positions' stops stay.
+                let Some(keep) = self.ratchet_keeps(now, env, &account) else {
+                    return Ok(self.cancel_all(env, now, &account, contract));
+                };
+                let scope = self.cancel_scope(env.source);
+                let ids = self
+                    .open_orders(&account)
+                    .filter(|o| scope.as_ref().is_none_or(|s| s.contains(&o.id)))
+                    .filter(|o| !keep.contains(&o.id))
+                    .map(|o| o.id)
+                    .collect();
+                Ok(self.cancel_scoped(env, now, &account, contract, Some(ids)))
             }
             Command::SetMaxOrderQty { max, .. } => {
                 if matches!(env.source, Source::Strategy(_)) {
