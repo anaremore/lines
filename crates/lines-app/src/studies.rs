@@ -277,6 +277,10 @@ struct AxisMark {
     key: (usize, Tag, i64),
     color: Hsla,
     at: [f32; 4],
+    /// For a tag at its line's price: where its leader starts (plot x, the plot's or the
+    /// label column's right edge) and the line's y. A tag stacked off that price draws a
+    /// short elbow back to it, as the levels layer's tags do.
+    lead: Option<(f32, f32)>,
 }
 
 /// Whether a marker box `[y, y + h)` stays clear of every blocked span (the last-price tag,
@@ -345,13 +349,35 @@ fn taken_tops(marks: &[Option<AxisMark>]) -> ([f32; MAX_AXIS_MARKS], usize) {
 
 /// The nearest free row for a tag `h` tall that wants top `want` on a plot `ph` tall: its own,
 /// else a row up or down, at most two rows away, clear of `blocked` and of `taken` (tops of
-/// tags already there, each `h` tall). `None`: none is free (the tag isn't drawn).
+/// tags already there, each `h` tall), and never across a blocked row (the last-price tag
+/// among them): a price below the last price keeps its tag below that price's tag, so the
+/// tags' order never says the wrong side. `None`: none is free (the tag isn't drawn).
 fn free_row(want: f32, h: f32, ph: f32, blocked: &[(f32, f32)], taken: &[f32]) -> Option<f32> {
     let top = |y: f32| y.clamp(0.0, (ph - h).max(0.0));
+    let mid = want + h * 0.5;
+    let same_side = |y: f32| {
+        blocked.iter().all(|&(t, b)| {
+            let c = (t + b) * 0.5;
+            (mid - c) * (y + h * 0.5 - c) >= 0.0
+        })
+    };
     [0.0f32, -1.0, 1.0, -2.0, 2.0]
         .iter()
         .map(|k| top(want + k * (h + crate::zoom::f(1.0))))
-        .find(|&y| clear_of(blocked, y, h) && taken.iter().all(|&t| y + h <= t || y >= t + h))
+        .find(|&y| {
+            clear_of(blocked, y, h)
+                && same_side(y)
+                && taken.iter().all(|&t| y + h <= t || y >= t + h)
+        })
+}
+
+/// Where a tag's leader starts under `place` (plot x): the label column's right edge for a tag
+/// in the price axis, the plot's edge for one in the column.
+fn lead_x(room: &TagRoom<'_>, place: crate::levels_layer::LabelPlace, pw: f32) -> f32 {
+    match place {
+        crate::levels_layer::LabelPlace::Axis => pw + room.column,
+        _ => pw,
+    }
 }
 
 /// Where an off-scale marker `w` wide goes when the strip right of the newest bar (clear from
@@ -380,8 +406,8 @@ enum Tag {
     /// An off-scale line's band edge at the end, right of the newest bar: "ETH −1σ 6002.25"
     /// (`+k` / `-k`: the ±kσ edge).
     Band(i8),
-    /// Session levels meeting at one price (bits by `LevelKind` index), partial or not:
-    /// "PDH = ONH 6012.25 · partial".
+    /// Session levels meeting at one price (bits by `LevelKind` index; bit 15: the product
+    /// has RTH), partial or not: "PDH = ONH 6012.25 · partial".
     Level(u16, bool),
 }
 
@@ -1187,6 +1213,27 @@ impl Studies {
                 continue;
             };
             let [x, y, w, h] = m.at;
+            // Stacked off its line's price: a 1 px elbow from that price to the tag.
+            if let Some((lx, ly)) = m.lead
+                && (ly - (y + h * 0.5)).abs() > 0.5
+                && x - lx >= crate::zoom::f(3.0)
+            {
+                let (ox, oy) = origin;
+                let hair = 1.0;
+                let stub = ((x - lx) * 0.5).floor();
+                let mid = y + h * 0.5;
+                let (a, b) = (ly.min(mid), ly.max(mid));
+                for [qx, qy, qw, qh] in [
+                    [lx, ly - hair * 0.5, stub + hair, hair],
+                    [lx + stub, a - hair * 0.5, hair, b - a + hair],
+                    [lx + stub, mid - hair * 0.5, x - lx - stub, hair],
+                ] {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox + qx), px(oy + qy)), size(px(qw), px(qh))),
+                        m.color,
+                    ));
+                }
+            }
             let (x, y) = (origin.0 + x, origin.1 + y);
             window.paint_quad(fill(
                 Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
@@ -1419,6 +1466,7 @@ impl Studies {
                             key: (k, Tag::Edge(above, band), v),
                             color: colors[k],
                             at: [x, ty, w, h],
+                            lead: None,
                         });
                         n_axis += 1;
                         continue;
@@ -1444,6 +1492,7 @@ impl Studies {
                             key: (k, Tag::Edge(above, band), v),
                             color: colors[k],
                             at: [x, ty, w, h],
+                            lead: None,
                         });
                         n_axis += 1;
                     }
@@ -1605,6 +1654,7 @@ impl Studies {
                     key: (first, tag, v),
                     color: colors[first],
                     at: [x, ty, w, h],
+                    lead: Some((lead_x(&room, place, pw), y)),
                 });
                 n_axis += 1;
                 continue;
@@ -2030,13 +2080,16 @@ impl Studies {
                 let w = f32::from(look.width.clamp(1, 4));
                 let c = level_color(theme, &s.looks, r.kind);
                 let d = dash(look.line, w);
-                // On whole device pixels, so a 1 px level is crisp at every DPI.
+                // On whole device pixels, so a level is crisp at every DPI: an odd number of
+                // device pixels wide is centered on a pixel's middle, an even one on its edge.
                 let scale = window.scale_factor();
-                let y =
-                    ((r.y * scale).round() + if look.width % 2 == 1 { 0.5 } else { 0.0 }) / scale;
+                let dev = (w * scale).round().max(1.0);
+                let half = if dev as i32 % 2 == 1 { 0.5 } else { 0.0 };
+                let y = (((oy + r.y) * scale).floor() + half) / scale;
+                let w = dev / scale;
                 let mut b = crate::eyedropper::Stroke::new(stroke(px(w), &d), w);
-                b.move_to(point(px(ox + r.x0.max(0.0)), px(oy + y)));
-                b.line_to(point(px(ox + pw), px(oy + y)));
+                b.move_to(point(px(ox + r.x0.max(0.0)), px(y)));
+                b.line_to(point(px(ox + pw), px(y)));
                 b.paint(window, c, "Session level");
             }
         }
@@ -2395,27 +2448,43 @@ impl Studies {
                             .child(format!("partial: {}", partial.join(", "))),
                     );
                 }
-                // Groups shown without a level: the prior day needs history the store doesn't
-                // hold; the others haven't happened yet (an opening range still forming).
+                // Groups shown without a level: missing history (a window begun with no bars,
+                // or an open before the first bar held), else not happened yet (an opening
+                // range still forming). Nothing when the product has no session hours (said
+                // next).
                 use lines_indicators::LevelGroup as G;
                 let missing = |g: G| {
-                    spec.shows(g)
+                    s.levels_key.is_some()
+                        && spec.shows(g)
                         && (g != G::Overnight || s.has_rth)
                         && !s.levels.iter().any(|l| l.kind.group() == g)
                 };
-                if s.levels_key.is_some() && missing(G::Prior) {
-                    row = row.child(div().text_color(theme.text_dim).child("no history: PD"));
+                let (mut none, mut later) = ([""; 4], [""; 4]);
+                let (mut n_none, mut n_later) = (0, 0);
+                for g in G::ALL {
+                    if !missing(g) {
+                        continue;
+                    }
+                    if s.levels.no_history(g) {
+                        none[n_none] = g.short();
+                        n_none += 1;
+                    } else if g != G::Prior {
+                        later[n_later] = g.short();
+                        n_later += 1;
+                    }
                 }
-                let later: Vec<&str> = [G::Overnight, G::Open, G::Range]
-                    .into_iter()
-                    .filter(|g| missing(*g))
-                    .map(|g| g.short())
-                    .collect();
-                if s.levels_key.is_some() && !later.is_empty() {
+                if n_none > 0 {
                     row = row.child(
                         div()
                             .text_color(theme.text_dim)
-                            .child(format!("not yet: {}", later.join(", "))),
+                            .child(format!("no history: {}", none[..n_none].join(", "))),
+                    );
+                }
+                if n_later > 0 {
+                    row = row.child(
+                        div()
+                            .text_color(theme.text_dim)
+                            .child(format!("not yet: {}", later[..n_later].join(", "))),
                     );
                 }
                 if lines_feed::catalog::sessions(product.id).is_none() {
@@ -2624,14 +2693,15 @@ fn paint_level_tags(
     groups.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
     for &(mask, y, price, partial, first) in groups.iter() {
         let color = level_color(theme, &s.looks, first);
-        let line = shaped_tag(
-            tags,
-            (k, Tag::Level(mask, partial), price.0),
-            theme.text_main,
-            ctx.label_px,
-            window,
-            |o| write_levels(mask, s.has_rth, partial, price, ctx.fmt, o),
+        // Keyed by the words too: the ETH open is "Open" for a product without RTH.
+        let key = (
+            k,
+            Tag::Level(mask | (u16::from(s.has_rth) << 15), partial),
+            price.0,
         );
+        let line = shaped_tag(tags, key, theme.text_main, ctx.label_px, window, |o| {
+            write_levels(mask, s.has_rth, partial, price, ctx.fmt, o)
+        });
         let w = f32::from(line.width) + pad * 2.0 + bars_w(1);
         let want = y - h * 0.5;
         let mut at = None;
@@ -2644,9 +2714,10 @@ fn paint_level_tags(
                 && !covered(ctx.covers, ox + x, oy + ty, w, h)
             {
                 axis_marks[*n_axis] = Some(AxisMark {
-                    key: (k, Tag::Level(mask, partial), price.0),
+                    key,
                     color,
                     at: [x, ty, w, h],
+                    lead: Some((lead_x(ctx.room, ctx.place, pw), y)),
                 });
                 *n_axis += 1;
                 continue;
@@ -3037,6 +3108,19 @@ mod tests {
         assert_eq!(free_row(-10.0, h, ph, &[], &[]), Some(0.0));
         // Everything near it blocked: none.
         assert_eq!(free_row(100.0, h, ph, &[(40.0, 170.0)], &[]), None);
+        // A price just below the last price's: its tag goes below that tag, never above it
+        // (the nearer row up would say the wrong side), and one just above goes above.
+        assert_eq!(free_row(104.0, h, ph, &[(100.0, 116.0)], &[]), Some(121.0));
+        assert_eq!(free_row(96.0, h, ph, &[(100.0, 116.0)], &[]), Some(79.0));
+        // Below with the row under it taken: further down, else none (never across).
+        assert_eq!(
+            free_row(104.0, h, ph, &[(100.0, 116.0)], &[121.0]),
+            Some(138.0)
+        );
+        assert_eq!(
+            free_row(104.0, h, ph, &[(100.0, 116.0)], &[121.0, 138.0]),
+            None
+        );
     }
 
     /// A late VWAP's legend names the first time it covers, on the display zone's clock.

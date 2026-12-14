@@ -128,13 +128,23 @@ impl LevelGroup {
         }
     }
 
-    /// Its short name (the legend's "partial: PD, ON").
+    /// Its bit in [`Levels::no_history`].
+    pub fn bit(self) -> u8 {
+        match self {
+            LevelGroup::Prior => 1,
+            LevelGroup::Overnight => 2,
+            LevelGroup::Open => 4,
+            LevelGroup::Range => 8,
+        }
+    }
+
+    /// Its name in the legend's lists ("partial: prior day, overnight").
     pub fn short(self) -> &'static str {
         match self {
-            LevelGroup::Prior => "PD",
-            LevelGroup::Overnight => "ON",
-            LevelGroup::Open => "open",
-            LevelGroup::Range => "OR",
+            LevelGroup::Prior => "prior day",
+            LevelGroup::Overnight => "overnight",
+            LevelGroup::Open => "opens",
+            LevelGroup::Range => "opening range",
         }
     }
 }
@@ -213,6 +223,10 @@ pub struct Level {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Levels {
     pub list: [Option<Level>; 9],
+    /// Groups whose window has begun but whose levels the bars held can't give (no bars in
+    /// it, or an open before the first bar held), by [`LevelGroup::bit`]: missing history,
+    /// never "not yet".
+    pub no_history: u8,
 }
 
 impl Levels {
@@ -222,6 +236,11 @@ impl Levels {
 
     pub fn iter(&self) -> impl Iterator<Item = &Level> {
         self.list.iter().flatten()
+    }
+
+    /// Whether `group`'s window has begun with no history to give its levels.
+    pub fn no_history(&self, group: LevelGroup) -> bool {
+        self.no_history & group.bit() != 0
     }
 
     /// Whether any shown level of `group` is partial.
@@ -292,6 +311,9 @@ pub fn compute(cal: &SessionCalendar, bars: &[Bar], spec: &SessionLevelsSpec) ->
         };
         if let Some(p) = prior_session(cal, &cur, kind) {
             let w = window(bars, p.open, p.close);
+            if w.is_empty() {
+                out.no_history |= LevelGroup::Prior.bit();
+            }
             if let (Some((h, l)), Some(c)) = (high_low(w), w.last()) {
                 let partial = partial(p.open);
                 for (kind, price) in [
@@ -311,48 +333,64 @@ pub fn compute(cal: &SessionCalendar, bars: &[Bar], spec: &SessionLevelsSpec) ->
     }
     if spec.overnight
         && let Some(r) = rth.filter(|r| cur.open < r.open)
-        && let Some((h, l)) = high_low(window(bars, cur.open, r.open))
     {
-        for (kind, price) in [(LevelKind::Onh, h), (LevelKind::Onl, l)] {
-            out.put(Level {
-                kind,
-                price,
-                since: cur.open,
-                partial: partial(cur.open),
-            });
+        match high_low(window(bars, cur.open, r.open)) {
+            Some((h, l)) => {
+                for (kind, price) in [(LevelKind::Onh, h), (LevelKind::Onl, l)] {
+                    out.put(Level {
+                        kind,
+                        price,
+                        since: cur.open,
+                        partial: partial(cur.open),
+                    });
+                }
+            }
+            None => out.no_history |= LevelGroup::Overnight.bit(),
         }
     }
     if spec.open {
-        let mut opens = [(LevelKind::EthOpen, Some(cur)), (LevelKind::RthOpen, rth)];
-        if !cal.has_rth() {
-            opens[1].1 = None;
-        }
-        for (kind, s) in opens {
-            let Some(s) = s else { continue };
-            if let Some(b) = window(bars, s.open, s.close).first() {
-                out.put(Level {
+        for (kind, s) in [(LevelKind::EthOpen, Some(cur)), (LevelKind::RthOpen, rth)] {
+            let Some(s) = s.filter(|s| s.open <= now) else {
+                continue;
+            };
+            // An open is one price: from a bar at the window's start or not at all (the first
+            // bar held after it opened is not its open).
+            match window(bars, s.open, s.close).first() {
+                Some(b) if !partial(s.open) => out.put(Level {
                     kind,
                     price: b.open,
                     since: s.open,
-                    partial: partial(s.open),
-                });
+                    partial: false,
+                }),
+                _ => out.no_history |= LevelGroup::Open.bit(),
             }
         }
     }
-    if spec.range {
-        let o = rth.map_or(cur.open, |r| r.open);
+    // The opening range: from the RTH open, or the session's for a product without RTH (a
+    // trade date with no RTH session has none).
+    let range_open = match rth {
+        Some(r) => Some(r.open),
+        None if !cal.has_rth() => Some(cur.open),
+        None => None,
+    };
+    if spec.range
+        && let Some(o) = range_open
+    {
         let end = UtcMillis(o.0 + i64::from(spec.range_minutes()) * UtcMillis::MINUTE);
         // Only once complete: a bar at or after its end exists.
-        if now >= end
-            && let Some((h, l)) = high_low(window(bars, o, end))
-        {
-            for (kind, price) in [(LevelKind::Orh, h), (LevelKind::Orl, l)] {
-                out.put(Level {
-                    kind,
-                    price,
-                    since: o,
-                    partial: partial(o),
-                });
+        if now >= end {
+            match high_low(window(bars, o, end)) {
+                Some((h, l)) => {
+                    for (kind, price) in [(LevelKind::Orh, h), (LevelKind::Orl, l)] {
+                        out.put(Level {
+                            kind,
+                            price,
+                            since: o,
+                            partial: partial(o),
+                        });
+                    }
+                }
+                None => out.no_history |= LevelGroup::Range.bit(),
             }
         }
     }
@@ -516,6 +554,26 @@ mod tests {
         assert!(!l.get(LevelKind::Onh).unwrap().partial);
         assert!(!l.partial(LevelGroup::Overnight));
         assert!(!l.get(LevelKind::Orh).unwrap().partial);
+        assert!(l.no_history == 0, "every window has bars");
+    }
+
+    /// History from inside today's session: the ETH open isn't the first bar held (it is
+    /// left out, as missing history, never "not yet"); a window with no bars is missing
+    /// history too.
+    #[test]
+    fn an_open_before_the_history_is_missing_not_partial() {
+        // From Thursday 05:00 CT (11:00Z): the ETH open (Wednesday 17:00 CT) and the prior
+        // day are before the first bar.
+        let bars = minutes("2026-11-12T11:00:00Z", "2026-11-12T16:00:00Z", |i| {
+            4_000 + i
+        });
+        let l = compute(cme(), &bars, &SessionLevelsSpec::default());
+        assert!(l.get(LevelKind::EthOpen).is_none());
+        assert!(l.get(LevelKind::RthOpen).is_some());
+        assert!(l.no_history(LevelGroup::Open));
+        assert!(l.no_history(LevelGroup::Prior));
+        assert!(!l.no_history(LevelGroup::Overnight));
+        assert!(l.get(LevelKind::Onh).unwrap().partial);
     }
 
     /// The day after a holiday takes the trade date before it as its prior day.
