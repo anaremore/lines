@@ -23,6 +23,9 @@ use crate::pnl::PnlDisplay;
 /// Shown when a handle is dragged with no linked DOM enabled (a chart shows no switch).
 pub const ENABLE_TO_ADD: &str = "Enable trading on the linked DOM to add a stop or target";
 
+/// A market strip button pressed again within a double click: never a second order.
+pub const SECOND_PRESS_IGNORED: &str = "Pressed twice: one order sent";
+
 /// A chart's resize upward with no linked DOM enabled.
 pub const ENABLE_TO_GROW: &str = "Enable trading on the linked DOM to add to an order";
 
@@ -45,6 +48,22 @@ pub fn linked_dom_enabled<'a>(
         && doms
             .into_iter()
             .any(|(l, a, k, on)| l == link && a == Some(account) && k == Some(contract) && on)
+}
+
+/// Every DOM's trading switch as the main windows last drew them (`workspace::dom_switches`,
+/// refreshed with the footer's armed count each frame): what a chart reads to draw its order
+/// strip and "+T"/"+S" handles live (solid) or dimmed. Drawing only: the window still checks
+/// the switches again when an order goes out (`linked_dom_enabled`).
+#[derive(Default)]
+pub struct Switches(pub Vec<crate::workspace::DomSwitch>);
+
+impl gpui::Global for Switches {}
+
+/// Keep [`Switches`] as `now` (set only when it changed, so nothing observes a no-op).
+pub fn publish_switches(now: &[crate::workspace::DomSwitch], cx: &mut gpui::App) {
+    if cx.try_global::<Switches>().is_none_or(|s| s.0 != now) {
+        cx.set_global(Switches(now.to_vec()));
+    }
 }
 
 /// Money per (price unit × quantity unit), exact (1e-10 currency units), as the trading core
@@ -161,9 +180,41 @@ pub struct GroupMenu {
     pub tag_bottom: f32,
     /// Cancel all pressed once, with this many orders open.
     pub confirm: Option<usize>,
+    /// The row ↑/↓ selected (Del or Backspace cancels its order). None until a key moves it,
+    /// so a stray Del never cancels.
+    pub selected: Option<usize>,
 }
 
 impl GroupMenu {
+    /// ↑ (`down` false) or ↓: the next row with an open order that way, from the selected one
+    /// (the first press picks the first or last open row). Finished rows are skipped; at the
+    /// end it stays. Returns whether the selection moved.
+    pub fn select_step(&mut self, down: bool) -> bool {
+        let n = self.rows.len();
+        let open = |i: usize| self.rows.get(i).is_some_and(|r| r.open);
+        let found = match self.selected {
+            None if down => (0..n).find(|&i| open(i)),
+            None => (0..n).rev().find(|&i| open(i)),
+            Some(at) if down => (at + 1..n).find(|&i| open(i)),
+            Some(at) => (0..at.min(n)).rev().find(|&i| open(i)),
+        };
+        match found {
+            Some(i) if Some(i) != self.selected => {
+                self.selected = Some(i);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The selected row's order, if it is still open (Del cancels it).
+    pub fn selected_open(&self) -> Option<lines_trading::OrderId> {
+        self.selected
+            .and_then(|i| self.rows.get(i))
+            .filter(|r| r.open)
+            .map(|r| r.mark.id)
+    }
+
     pub fn open_count(&self) -> usize {
         self.rows.iter().filter(|r| r.open).count()
     }
@@ -2156,6 +2207,46 @@ mod tests {
         m.refresh(|_| false);
         assert_eq!(m.cancel_all(), None, "nothing to cancel");
         assert_eq!(m.cancel_all(), None);
+    }
+
+    /// ↑/↓ select a row with an open order (finished ones are skipped, nothing moves), and Del
+    /// acts only on a selected open row: none until a key picks one.
+    #[test]
+    fn arrows_select_open_rows_and_del_takes_only_the_selected() {
+        let row = |id, open| GroupRow {
+            mark: OrderMark {
+                id: OrderId(id),
+                ..mark(Side::Sell, 5820.00, false, Role::TakeProfit, false)
+            },
+            open,
+        };
+        let mut m = GroupMenu {
+            rows: vec![row(1, true), row(2, false), row(3, true)],
+            ..GroupMenu::default()
+        };
+        assert_eq!(
+            m.selected_open(),
+            None,
+            "no stray Del before a key picks a row"
+        );
+        assert!(m.select_step(true));
+        assert_eq!(m.selected_open(), Some(OrderId(1)));
+        assert!(m.select_step(true), "past the finished row");
+        assert_eq!(m.selected_open(), Some(OrderId(3)));
+        assert!(!m.select_step(true), "at the end it stays");
+        assert!(m.select_step(false));
+        assert_eq!(m.selected_open(), Some(OrderId(1)));
+        assert!(!m.select_step(false));
+        // ↑ first picks the last open row.
+        let mut up = GroupMenu {
+            rows: vec![row(1, true), row(2, true), row(3, false)],
+            ..GroupMenu::default()
+        };
+        assert!(up.select_step(false));
+        assert_eq!(up.selected_open(), Some(OrderId(2)));
+        // Its order finishes: Del has nothing to cancel there.
+        up.refresh(|o| o != OrderId(2));
+        assert_eq!(up.selected_open(), None);
     }
 
     /// A list belongs to its account and contract: another symbol or account closes it, so no

@@ -276,8 +276,25 @@ const VOL_NO_SIDE: u8 = 5;
 
 /// Drawing price tags on the axis considered per frame (labels they cover aren't drawn).
 const MAX_DRAWING_TAGS: usize = 8;
-/// A drawing tag's height: shorter than the last-price tag (`tag_h()`), never mistaken for it.
+/// The header's Stop all chip (decision 0025).
+const STOP_ALL_LABEL: &str = "Stop all";
+
+/// A press on the order strip waiting for its release (`ChartView::strip_press`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StripPress {
+    Order(crate::chart_trade::StripOrder),
+    /// − (false) or + (true).
+    Step(bool),
+}
+
+/// A drawing tag's height at 100 %: shorter than the last-price tag (`tag_h()`), never
+/// mistaken for it.
 const DRAWING_TAG_H: f32 = 16.0;
+/// [`DRAWING_TAG_H`] at the UI zoom (`crate::zoom`), as its text is.
+#[inline]
+fn drawing_tag_h() -> f32 {
+    crate::zoom::f(DRAWING_TAG_H)
+}
 /// A drawing tag starts this far into the axis, joined to the plot by its notch.
 const DRAWING_TAG_INSET: f32 = 4.0;
 
@@ -522,6 +539,9 @@ pub struct ChartView {
     column_drag: Option<(f32, f32)>,
     /// The pointer is on the label column's edge (its resize cursor).
     column_edge_hover: bool,
+    /// The pointer is over a divider between the plot and a sub-pane (or between two): its
+    /// up-down resize cursor, as while one is dragged.
+    divider_hover: bool,
     /// A press on the plot while a strip limit's pick is armed: where (window px), and the
     /// price there (the crosshair's, computed at the press). Sent on release if still a click.
     pick_press: Option<(Point<Pixels>, PickPrice)>,
@@ -683,6 +703,26 @@ pub struct ChartView {
     trade_press: Option<(Point<Pixels>, String)>,
     /// The P&L display as last rendered (trade labels follow it; the poll has no app).
     pnl_mode: crate::pnl::PnlDisplay,
+    /// Whether this chart can send orders now (a DOM linked to it, on its account and
+    /// contract, has trading enabled: `chart_trade::Switches`), as last rendered. Its order
+    /// strip and the position's "+T"/"+S" handles draw dimmed while it can't.
+    live: bool,
+    /// A strategy instance on this chart's account and contract (decision 0025): the header
+    /// shows Stop all. From the marker poll (never paint).
+    strategy_here: bool,
+    /// What `strategy_here` was worked out for: the source's revision, the contract and the
+    /// account (it is worked out again only when one moves).
+    strategy_seen: Option<(
+        u64,
+        Option<lines_core::ContractKey>,
+        Option<lines_trading::AccountId>,
+    )>,
+    /// When the wheel last zoomed or panned the plot: a wheel just after never resizes an
+    /// order (a tag moving under a scrolling pointer must not take the next notch).
+    wheel_moved: Option<Instant>,
+    /// A strip button pressed and not yet released (it acts on release over itself, so a
+    /// press that drags off it does nothing).
+    strip_press: Option<StripPress>,
     strategies: Option<Arc<dyn crate::strategy_panel::StrategySource>>,
     trading_cache: Option<Arc<crate::trading::TradeCache>>,
     /// Screenshot fixture: the position line held dragged to this plot-local y.
@@ -821,6 +861,20 @@ impl crate::trade_bar::TradePane for ChartView {
         cx: &mut Context<Self>,
     ) {
         let issued = std::time::Instant::now();
+        // Quick clicks step on from a resize still awaiting the broker (its ghost's new total,
+        // less what has filled), never from the size the order shows until it answers.
+        let pending = self
+            .ct
+            .ghosts
+            .iter()
+            .rev()
+            .find_map(|g| g.qty.filter(|_| g.order == order))
+            .and_then(|total| {
+                let t = crate::trading::Trading::try_global(cx)?;
+                let s = t.cache.read();
+                s.order(order).map(|o| total.0 - o.filled.0)
+            });
+        let step = step.after(pending);
         let plan = crate::trade_bar::resize_plan(order, step, one_leg, cx);
         let (plan, Some(t)) = (plan, crate::trading::Trading::try_global(cx)) else {
             return;
@@ -957,6 +1011,7 @@ impl ChartView {
             label_col: 0.0,
             column_drag: None,
             column_edge_hover: false,
+            divider_hover: false,
             study_draft: None,
             anchoring: None,
             pick_press: None,
@@ -1069,6 +1124,11 @@ impl ChartView {
                 .try_global::<crate::picker_view::AppSettings>()
                 .map(|a| a.settings.pnl_display)
                 .unwrap_or_default(),
+            live: false,
+            strategy_here: false,
+            strategy_seen: None,
+            wheel_moved: None,
+            strip_press: None,
             strategies: cx
                 .try_global::<crate::strategy_panel::Strategies>()
                 .map(|s| s.0.clone()),
@@ -2385,6 +2445,30 @@ impl ChartView {
             cx.stop_propagation();
             return;
         }
+        // The group tag's list: ↑/↓ select an open order's row, Del or Backspace cancels it
+        // (its row stays, marked done). Plain keys only.
+        if let Some(menu) = &mut self.ct.group_menu
+            && !(m.control || m.alt || m.platform || m.shift)
+        {
+            match k.key.as_str() {
+                "up" | "down" => {
+                    if menu.select_step(k.key == "down") {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "delete" | "backspace" => {
+                    if let Some(id) = menu.selected_open() {
+                        self.cancel_listed(id.0, cx);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if (self.tf_menu || self.trade.account_menu || self.ct.group_menu.is_some())
             && popover::closes_on_key(&k.key)
         {
@@ -2906,14 +2990,15 @@ impl ChartView {
 
     /// The order strip over the plot's bottom-left corner: the shared size, BUY/SELL MKT
     /// filled in the side's color, BUY/SELL LMT outlined (as the DOM's buttons; filled while
-    /// its price pick is armed). Dimmed while the chart is in no link group (no DOM's switch
-    /// can send).
+    /// its price pick is armed). Dimmed while the chart can't send (no DOM linked to it, on its
+    /// account and contract, has trading enabled: `live`). Its buttons act on release over
+    /// themselves, so a press that drags off one does nothing.
     fn order_strip_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::chart_trade::{
             STRIP_GAP, STRIP_LMT_W, STRIP_MKT_W, STRIP_PAD, STRIP_QTY_W, StripOrder,
         };
         let b = self.strip_box()?;
-        let dim = self.common.link.is_none();
+        let dim = !self.live;
         let pick = self.ct.strip_pick;
         let size = crate::trade_bar::pane_size(self, cx);
         let over = crate::dom_trade::over_max(size, crate::trade_bar::max_order_qty(self, cx));
@@ -2938,7 +3023,17 @@ impl ChartView {
                     cx.listener(move |v, _, window, cx| {
                         cx.stop_propagation();
                         v.focus.focus(window, cx);
-                        crate::trade_bar::step_size(v, up, cx);
+                        v.strip_press = Some(StripPress::Step(up));
+                    }),
+                )
+                // On release over it, as the order buttons.
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |v, _, _, cx| {
+                        cx.stop_propagation();
+                        if v.strip_press.take() == Some(StripPress::Step(up)) {
+                            crate::trade_bar::step_size(v, up, cx);
+                        }
                     }),
                 )
         };
@@ -3049,7 +3144,7 @@ impl ChartView {
                 .cursor_pointer()
                 .child(label);
             // Filled in the side's color, text in the background color (as the DOM's). Dimmed
-            // (no link group: nothing can send): a dashed edge in the side's color and dim text,
+            // (no linked DOM enabled: nothing can send): a dashed edge in the side's color and dim text,
             // unfilled, never faded (design.md §6). The edge stays 1 px here: the buttons are a
             // fixed 96 px and a 5-digit size's label needs the room. An armed pick on a dimmed
             // strip (unlinking doesn't drop it, and Esc must have something to cancel) is unfilled
@@ -3061,24 +3156,45 @@ impl ChartView {
                 None if dim => el.text_color(t.text_dim),
                 None => el.text_color(t.text_main),
             };
-            strip = strip.child(el.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    // A popover open elsewhere: this press only closes it (never an order).
-                    if popover::press_closes_popover(cx) {
-                        cx.notify();
-                        return;
-                    }
-                    // The chart takes focus, so Esc reaches an armed pick.
-                    v.focus.focus(window, cx);
-                    // Recorded for what's pressed next; its verdict can't refuse more than this.
-                    let _ = crate::popover::second_press(ev.click_count, ev.position);
-                    if crate::chart_trade::strip_press_acts(o, ev.click_count) {
-                        v.strip_pressed(o, cx);
-                    }
-                }),
-            ));
+            // Acts on release over the button it was pressed on (a press that drags off does
+            // nothing): a chart pan begun on the strip by mistake can be aborted.
+            strip = strip.child(
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        v.strip_press = None;
+                        // A popover open elsewhere: this press only closes it (never an order).
+                        if popover::press_closes_popover(cx) {
+                            cx.notify();
+                            return;
+                        }
+                        // The chart takes focus, so Esc reaches an armed pick.
+                        v.focus.focus(window, cx);
+                        // Recorded for what's pressed next; its verdict can't refuse more than
+                        // this.
+                        let _ = crate::popover::second_press(ev.click_count, ev.position);
+                        v.strip_press = Some(StripPress::Order(o));
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseUpEvent, _, cx| {
+                        cx.stop_propagation();
+                        if v.strip_press.take() != Some(StripPress::Order(o)) {
+                            return;
+                        }
+                        if crate::chart_trade::strip_press_acts(o, ev.click_count) {
+                            v.strip_pressed(o, cx);
+                        } else {
+                            // A fast second press on a market button: one order per click,
+                            // and the trader sees the second one went nowhere.
+                            v.trade.flash(crate::chart_trade::SECOND_PRESS_IGNORED);
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
         }
         Some(strip.into_any_element())
     }
@@ -3637,8 +3753,10 @@ impl ChartView {
         Some(
             div()
                 .absolute()
-                .top(px(30.0))
-                .left(px(8.0))
+                // Under the readout at the UI zoom (`legend_band` is measured the same way), so
+                // a 150 % zoom never sets it over the hovered bar's values.
+                .top(crate::zoom::ui(30.0))
+                .left(crate::zoom::ui(8.0))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -4256,9 +4374,15 @@ impl ChartView {
                 cx.notify();
             }
         }
-        let edge = self.region(ev.position) == Some(Region::ColumnEdge);
+        let region = self.region(ev.position);
+        let edge = region == Some(Region::ColumnEdge);
         if edge != self.column_edge_hover {
             self.column_edge_hover = edge;
+            cx.notify();
+        }
+        let divider = matches!(region, Some(Region::Divider(_)));
+        if divider != self.divider_hover {
+            self.divider_hover = divider;
             cx.notify();
         }
         self.set_hover(ev.position, cx);
@@ -4373,6 +4497,8 @@ impl ChartView {
 
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.column_drag = None;
+        // Released off the strip button it was pressed on: nothing.
+        self.strip_press = None;
         if std::mem::take(&mut self.note_drag) {
             return;
         }
@@ -4778,6 +4904,7 @@ impl ChartView {
             title,
             tag_bottom,
             confirm: None,
+            selected: None,
         });
         popover::opened(
             cx,
@@ -5089,15 +5216,18 @@ impl ChartView {
 
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.set_hover(ev.position, cx);
-        // Under the pointer now, and hovered since the pointer last moved.
+        // Under the pointer now, on the − / size / + control itself (never the tag's body: a
+        // wheel meant to zoom the chart over a tag must not step a working stop), hovered
+        // since the pointer last moved, and not just after the wheel moved the chart.
         let (tx, ty) = self.local(ev.position);
         let typing = self.trade.resize_edit.as_ref().map(|(id, _)| id.0);
+        let now = Instant::now();
+        let settled = wheel_settled(self.wheel_moved, now);
         let hovered = self
             .ct
             .resize_target(tx as f32, ty as f32, typing)
-            .map(|(id, _)| id)
-            .filter(|id| self.ct.resize_hover == Some(*id))
-            .map(lines_trading::OrderId);
+            .filter(|(id, hit)| hit.is_some() && self.ct.resize_hover == Some(*id) && settled)
+            .map(|(id, _)| lines_trading::OrderId(id));
         if crate::trade_bar::wheel_resize(self, hovered, ev, window, cx) {
             return;
         }
@@ -5120,12 +5250,14 @@ impl ChartView {
             if amount == 0.0 {
                 return;
             }
+            self.wheel_moved = Some(now);
             self.vp.pan(amount, 0.0, len);
         } else if dy == 0.0 {
             return;
         } else {
             // Wheel up (positive delta) zooms in. ~10% per notch.
             let factor = (dy * 0.005).exp();
+            self.wheel_moved = Some(now);
             if ev.modifiers.control {
                 if in_sub {
                     return;
@@ -5684,7 +5816,7 @@ impl ChartView {
     fn draw_position_tag(
         &mut self,
         (qty, avg, pnl, mode): (i64, f64, lines_trading::Money, PnlDisplay),
-        y: f32,
+        (y, tag_y): (f32, f32),
         (ox, oy): (f32, f32),
         hair: f32,
         tm: &lines_core::geometry::order_tags::Metrics,
@@ -5721,7 +5853,9 @@ impl ChartView {
         };
         // Sized like the order tags (`tm`), so its handles (`order_tags::handles`) fit it.
         let (x, h) = (ox + (4.0 * s).round(), tm.tag_h);
-        let top = oy + y - h * 0.5;
+        // Centred on `tag_y`: its line's y, unless that would put its handles under the legend
+        // or the flash (the caller keeps it clear of them).
+        let top = oy + tag_y - h * 0.5;
         let w = w_head + w_money + tm.text_pad;
         window.paint_quad(fill(
             Bounds::new(point(px(x), px(top)), size(px(w), px(h))),
@@ -5921,12 +6055,18 @@ impl ChartView {
         let rect = |x: f32, y: f32, w: f32, h: f32| {
             Bounds::new(point(px(ox + x), px(oy + y)), size(px(w), px(h)))
         };
+        // Every order line breaks where it crosses a footprint cell (never through its
+        // numbers), as the last-price and crosshair lines do.
+        let fp = &self.footprint;
         let dashed = |window: &mut Window, y: f32, c: Colour, dash: f32| {
-            let mut x = 0.0;
-            while x < pw {
-                window.paint_quad(fill(rect(x, y, dash.min(pw - x), hair), c));
-                x += dash * 2.0;
-            }
+            dashes_between(fp, y, pw, (dash, dash), |a, b| {
+                window.paint_quad(fill(rect(a, y, b - a, hair), c));
+            });
+        };
+        let solid = |window: &mut Window, y: f32, c: Colour| {
+            fp.hline_segments(y, 0.0, pw, |a, b| {
+                window.paint_quad(fill(rect(a, y, b - a, hair), c));
+            });
         };
         // Every order, for the edge markers.
         self.ct.lines.clear();
@@ -5935,7 +6075,7 @@ impl ChartView {
             self.ct.lines.push(LineIn {
                 id: m.id.0,
                 price: m.price,
-                text_w: 0.0,
+                ..LineIn::default()
             });
         }
         // The tags' column (Settings › Order entry › Order tags on the chart): on the left it
@@ -6066,6 +6206,7 @@ impl ChartView {
                 id: g.id,
                 price: at,
                 text_w: w,
+                ..LineIn::default()
             });
         }
         // The staged order's tags: the entry ends in Place and × Esc, a leg in its ×.
@@ -6121,10 +6262,23 @@ impl ChartView {
                     }
                     w
                 };
+                // The entry keeps room for its "+T"/"+S" handles: a working tag beside it
+                // steps past them, never under them (where a drag would take it instead).
+                let reach = |on: bool| {
+                    if on { tm.handle_gap + tm.handle_h } else { 0.0 }
+                };
+                let (pad_above, pad_below) = if part == StagedPart::Entry {
+                    let want = st.wanted_handles();
+                    (reach(want[0]), reach(want[1]))
+                } else {
+                    (0.0, 0.0)
+                };
                 self.ct.tag_lines.push(LineIn {
                     id: part.id(),
                     price: at,
                     text_w: w,
+                    pad_above,
+                    pad_below,
                 });
             }
         }
@@ -6146,18 +6300,18 @@ impl ChartView {
         // a band over its price range between two such lines (one line at one price).
         for k in 0..self.ct.n_groups {
             let g = self.ct.groups[k];
-            let line =
-                |window: &mut Window, m: &crate::dom_trade::OrderMark, p: Price, c: Colour| {
-                    let y = self.vp.price_to_y(p.0 as f64) as f32;
-                    if (0.0..=ph).contains(&y) {
-                        match m.style {
-                            MarkStyle::Working | MarkStyle::Partial => {
-                                window.paint_quad(fill(rect(0.0, y, pw, hair), c.opacity(0.8)))
-                            }
-                            _ => dashed(window, y, c.opacity(0.8), 3.0),
-                        }
+            let line = |window: &mut Window,
+                        m: &crate::dom_trade::OrderMark,
+                        p: Price,
+                        c: Colour| {
+                let y = self.vp.price_to_y(p.0 as f64) as f32;
+                if (0.0..=ph).contains(&y) {
+                    match m.style {
+                        MarkStyle::Working | MarkStyle::Partial => solid(window, y, c.opacity(0.8)),
+                        _ => dashed(window, y, c.opacity(0.8), 3.0),
                     }
-                };
+                }
+            };
             if g.is_group() && g.key != MIXED_KEY {
                 let Some(m) = self.ct.mark(g.id) else {
                     continue;
@@ -6530,20 +6684,29 @@ impl ChartView {
         if let (Some(tag), Some((qty, _))) = (pos_tag, self.ct.position) {
             let (has_t, has_s) = self.ct.exits();
             self.ct.handles = handles(&tag, wanted_handles(qty, has_t, has_s), tm);
+            // Dimmed (a dashed edge in the role's color, dim text, never faded) while the chart
+            // can't send: a drag still says how (`ENABLE_TO_ADD`).
+            let live = self.live;
             for h in self.ct.handles.iter().flatten() {
                 let target = lines_core::geometry::order_tags::handle_is_target(qty, h.above);
                 let c = if target { t.order_target } else { t.order_stop };
                 let r = rect(h.left, h.top, h.w, h.h);
                 window.paint_quad(fill(r, t.label_bg));
-                self.outline(r, c, hair, window);
+                let text = if live {
+                    self.outline(r, c, hair, window);
+                    c
+                } else {
+                    self.dashed_outline(r, c, hair, window);
+                    t.text_dim
+                };
                 let label = if target { "+T" } else { "+S" };
-                let lw = self.pos_glyphs.width(label, c, true, window);
+                let lw = self.pos_glyphs.width(label, text, true, window);
                 self.pos_glyphs.paint(
                     label,
                     ox + h.left + (h.w - lw) * 0.5,
                     oy + h.top,
                     h.h,
-                    c,
+                    text,
                     true,
                     window,
                     cx,
@@ -6982,7 +7145,7 @@ impl ChartView {
                     let mut at = [0.0f32; MAX_DRAWING_TAGS];
                     drawing_tag_ys(&lines[..n], last_y, ph, &mut at[..n]);
                     for y in &at[..n] {
-                        blocked[n_blocked] = (y - DRAWING_TAG_H * 0.5, y + DRAWING_TAG_H * 0.5);
+                        blocked[n_blocked] = (y - drawing_tag_h() * 0.5, y + drawing_tag_h() * 0.5);
                         n_blocked += 1;
                     }
                 }
@@ -7078,11 +7241,10 @@ impl ChartView {
             if let Some((_, avg, _, _)) = position {
                 let y = self.vp.price_to_y(avg) as f32;
                 let d = crate::theme::POSITION_DASH;
-                let mut x = 0.0;
-                while x < pw {
-                    window.paint_quad(fill(rect(x, y, d.on.min(pw - x), hair), t.text_dim));
-                    x += d.on + d.off;
-                }
+                // Broken at footprint cells, as the order lines are.
+                dashes_between(fp, y, pw, (d.on, d.off), |a, b| {
+                    window.paint_quad(fill(rect(a, y, b - a, hair), t.text_dim));
+                });
             }
             if self.cross.is_none()
                 && let Some((x, _)) = self.sync_marker
@@ -7159,7 +7321,7 @@ impl ChartView {
             let mut at = [0.0f32; MAX_DRAWING_TAGS];
             drawing_tag_ys(&lines[..n], last_y, ph, &mut at[..n]);
             for (slot, y) in drawing_tags.iter_mut().zip(&at[..n]) {
-                *slot = Some(Span::around(*y, DRAWING_TAG_H * 0.5));
+                *slot = Some(Span::around(*y, drawing_tag_h() * 0.5));
             }
         }
         let tags = [
@@ -7361,7 +7523,26 @@ impl ChartView {
         if let Some(pos) = position {
             let y = self.vp.price_to_y(pos.1) as f32;
             if (0.0..=ph).contains(&y) {
-                pos_tag = Some(self.draw_position_tag(pos, y, (ox, oy), hair, &tm, window, cx));
+                // Its handles ("+T" above or below) stay clear of the legend and readout over
+                // the plot's top left, and of the refusal flash there: the tag steps down off
+                // its line rather than put a handle under them (and inside the plot at the
+                // bottom).
+                let want = {
+                    let (has_t, has_s) = self.ct.exits();
+                    lines_core::geometry::order_tags::wanted_handles(pos.0, has_t, has_s)
+                };
+                let reach = |on: bool| {
+                    if on { tm.handle_gap + tm.handle_h } else { 0.0 }
+                };
+                let mut clear = self.legend_band.get().1;
+                if self.trade.local_flash().is_some() {
+                    clear = clear.max((4.0 * tm.scale).round() + tm.tag_h + tm.tag_gap);
+                }
+                let lo = clear + reach(want[0]) + tm.tag_h * 0.5;
+                let hi = ph - reach(want[1]) - tm.tag_h * 0.5;
+                let tag_y = if lo <= hi { y.clamp(lo, hi) } else { y };
+                pos_tag =
+                    Some(self.draw_position_tag(pos, (y, tag_y), (ox, oy), hair, &tm, window, cx));
             }
         }
         let mode = position.map_or_else(
@@ -8169,12 +8350,14 @@ impl ChartView {
         }
         let mut at = [0.0f32; MAX_DRAWING_TAGS];
         drawing_tag_ys(&lines[..n], last_y, ph, &mut at[..n]);
+        // Its box and text at the UI zoom, like the price labels beside it.
+        let tag_hh = drawing_tag_h();
         for (&(price, line_y, style), &y) in tags[..n].iter().zip(&at[..n]) {
             let color = t.style_color(style.line.color, &t.drawing, 100);
             let (border, text) = t.drawing_tag(color);
             // The box: kept inside the plot, off the last-price tag and off the other tags it
             // was stepped onto; the notch stays at the line's own level.
-            let top = snap(f64::from(y - DRAWING_TAG_H * 0.5), scale);
+            let top = snap(f64::from(y - tag_hh * 0.5), scale);
             let mid = snap(f64::from(line_y), scale);
             // The notch: the line's level carried from the plot's edge to the tag (and along
             // its edge to the box when the box moved).
@@ -8185,7 +8368,7 @@ impl ChartView {
                 ),
                 border,
             ));
-            let (box_top, box_bottom) = (top, top + DRAWING_TAG_H);
+            let (box_top, box_bottom) = (top, top + tag_hh);
             if mid < box_top || mid > box_bottom {
                 let (a, b) = if mid < box_top {
                     (mid - hair, box_top)
@@ -8204,10 +8387,7 @@ impl ChartView {
                 fill(
                     Bounds::new(
                         point(px(x0 + DRAWING_TAG_INSET), px(oy + top)),
-                        size(
-                            px(self.axis_now - DRAWING_TAG_INSET - 2.0),
-                            px(DRAWING_TAG_H),
-                        ),
+                        size(px(self.axis_now - DRAWING_TAG_INSET - 2.0), px(tag_hh)),
                     ),
                     t.bg,
                 )
@@ -8217,8 +8397,8 @@ impl ChartView {
             self.paint_label(
                 LabelKind::DrawingTag(crate::theme::rgb_of(text).to_u32()),
                 price.0,
-                point(px(ox + pw + 8.0), px(oy + y - LABEL_PX_100 * 0.65)),
-                px(LABEL_PX_100 * 1.3),
+                point(px(ox + pw + 8.0), px(oy + y - label_px() * 0.65)),
+                px(label_px() * 1.3),
                 text,
                 window,
                 cx,
@@ -8313,9 +8493,11 @@ impl ChartView {
         let (ox, oy) = origin;
         let line_h = px(label_px() * 1.3);
         let box_h = label_px() * 1.3 + NOTE_PAD;
+        // A placed note being edited: its text is drawn as typed, in its place (below).
+        let editing = self.drawings.note_editing();
         for i in 0..self.drawings.drawn().len() {
             let d = self.drawings.drawn()[i];
-            if d.tool != Tool::Note {
+            if d.tool != Tool::Note || Some(d.id) == editing {
                 continue;
             }
             let Some(text) = self.drawings.note_text(d.id) else {
@@ -9398,6 +9580,84 @@ impl ChartView {
         })
     }
 
+    /// Whether a strategy instance runs on this chart's account and contract, worked out
+    /// again when the instances, the contract or the account moved (the poll). True when it
+    /// changed.
+    fn poll_strategy_here(&mut self) -> bool {
+        use crate::trade_bar::TradePane;
+        let Some(source) = self.strategies.clone() else {
+            return false;
+        };
+        let contract = crate::trade_bar::contract_now(&self.store);
+        let account = self.trade_ref().switch_id();
+        let key = (source.revision(), contract, account);
+        if self.strategy_seen.as_ref() == Some(&key) {
+            return false;
+        }
+        let here = match (&key.1, &key.2) {
+            (Some(c), Some(a)) => source
+                .snapshot()
+                .iter()
+                .any(|i| i.contract == *c && i.account == *a),
+            _ => false,
+        };
+        self.strategy_seen = Some(key);
+        std::mem::replace(&mut self.strategy_here, here) != here
+    }
+
+    /// Stop all strategies from the chart's header (as its key, Ctrl+Shift+R: every
+    /// instance, flattening their positions; never gated, decision 0025).
+    fn stop_all_strategies(&mut self, cx: &mut Context<Self>) {
+        match crate::trading::Trading::try_global(cx) {
+            Some(t) => {
+                crate::strategy_panel::submit_stop_all(t, true, lines_trading::Source::Chart)
+            }
+            None => self.trade.flash("trading isn't running"),
+        }
+        cx.notify();
+    }
+
+    /// The header's Stop all chip (only while a strategy runs on this chart's account and
+    /// contract): outlined in `warn`, bold, its key in the tooltip.
+    fn stop_all_chip(
+        &self,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.strategy_here {
+            return None;
+        }
+        let chip = div()
+            .id("chart-stop-all")
+            .flex_shrink_0()
+            .px_2()
+            .rounded_sm()
+            .border_2()
+            .border_color(t.warn)
+            .font_weight(FontWeight::BOLD)
+            .text_color(t.text_main)
+            .cursor_pointer()
+            .child(STOP_ALL_LABEL)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    cx.stop_propagation();
+                    // A popover open elsewhere: this press only closes it.
+                    if popover::press_closes_popover(cx) {
+                        cx.notify();
+                        return;
+                    }
+                    v.stop_all_strategies(cx);
+                }),
+            );
+        Some(crate::tooltip::tip_div(
+            chip,
+            "Stop all strategies (flatten their positions)",
+            Some(Command::Strategy(crate::commands::StrategyCmd::StopAll)),
+            t,
+        ))
+    }
+
     /// The hovered strategy marker's text, beside it.
     fn strategy_mark_tip(&self, t: &Theme) -> Option<AnyElement> {
         // Never over what the trader is aiming at or typing in: any drag, a drawing in
@@ -9767,13 +10027,7 @@ impl ChartView {
         if needs_shaping(&self.labels, (kind, key), color) {
             let mut s = FixedStr::<32>::new();
             text(&mut s);
-            // A drawing's tag sits in a box that doesn't zoom (`DRAWING_TAG_H`).
-            let size = if matches!(kind, LabelKind::DrawingTag(_)) {
-                LABEL_PX_100
-            } else {
-                label_px()
-            };
-            let line = self.shape_sized(s.as_str(), color, size, kind.numeric(), window);
+            let line = self.shape_sized(s.as_str(), color, label_px(), kind.numeric(), window);
             self.labels.insert((kind, key), (color, line));
         }
         &self.labels[&(kind, key)].1
@@ -10028,6 +10282,14 @@ impl ChartView {
             );
             f32::from(line.width) / z
         };
+        // Stop all strategies (a strategy runs here): never gives way, so the rest fits beside
+        // it (its padding, 2 px edges and the row's gap, at 100 %).
+        let stop_all = self.stop_all_chip(&t, cx);
+        let room = if stop_all.is_some() {
+            room - (measure(STOP_ALL_LABEL) + 16.0 + 4.0 + 8.0)
+        } else {
+            room
+        };
         let chip_text = pane::chip_text(self.timeframe, self.tick_continuous(), to_go);
         let fit_in = |room: f32| {
             pane::chart_header_fit(
@@ -10088,6 +10350,7 @@ impl ChartView {
                                 .child(tg)
                         }))
                         .children(account)
+                        .children(stop_all)
                         // Whole unless nothing else is left to give way: then "…", never cut.
                         .children(word.map(|w| {
                             let d = div().text_color(t.text_main);
@@ -10628,6 +10891,8 @@ impl Pane for ChartView {
         }
         // Kept current while hidden, but only asks for a repaint while shown.
         let marks = self.poll_marks() && !self.marks.hidden;
+        // Stop all in the header follows the instances on this chart's account and contract.
+        let marks = marks | self.poll_strategy_here();
         // Trade history does no work at all while hidden (on the chart, or by Clean chart or
         // Hide studies): built again on the first poll once shown, if its inputs moved.
         let marks = marks | (self.trade_marks.shown() && self.poll_trade_marks());
@@ -10668,6 +10933,39 @@ fn clear_drawings_question(n: usize, symbol: &str) -> String {
     )
 }
 
+/// How long after the wheel last moved the chart before it may resize an order under the
+/// pointer: a scroll that zooms the chart and lands a tag's control under the pointer keeps
+/// zooming, never steps the order.
+const WHEEL_RESIZE_COOLDOWN: Duration = Duration::from_millis(400);
+
+/// Whether the wheel may resize an order now: the chart's wheel last moved it at `moved`.
+fn wheel_settled(moved: Option<Instant>, now: Instant) -> bool {
+    moved.is_none_or(|t| now.saturating_duration_since(t) >= WHEEL_RESIZE_COOLDOWN)
+}
+
+/// The dashes (`on` long, `off` apart, from x = 0) of a horizontal line across `[0, x1)` at
+/// plot-local `y`, cut where it crosses a footprint cell (`FootprintLayer::hline_segments`):
+/// `f(a, b)` for each piece. The pattern keeps its phase across a break. Allocation-free.
+fn dashes_between(
+    fp: &crate::footprint::FootprintLayer,
+    y: f32,
+    x1: f32,
+    (on, off): (f32, f32),
+    mut f: impl FnMut(f32, f32),
+) {
+    let period = (on + off).max(1.0);
+    fp.hline_segments(y, 0.0, x1, |a, b| {
+        let mut x = (a / period).floor() * period;
+        while x < b {
+            let (s, e) = (x.max(a), (x + on).min(b));
+            if e > s {
+                f(s, e);
+            }
+            x += period;
+        }
+    });
+}
+
 /// Centre of a drawing's axis tag for its line at plot-local `y`: inside the plot, and moved
 /// one tag off the last-price tag (centre `last`) when that would cover it, to the line's side
 /// if there is room, else the other.
@@ -10676,11 +10974,11 @@ fn drawing_tag_y(y: f32, last: Option<f32>, plot_h: f32) -> f32 {
     let Some(last) = last else {
         return at;
     };
-    let reach = (tag_h() + DRAWING_TAG_H) * 0.5 + 1.0;
+    let reach = (tag_h() + drawing_tag_h()) * 0.5 + 1.0;
     if (at - last).abs() >= reach {
         return at;
     }
-    let fits = |v: f32| v >= DRAWING_TAG_H * 0.5 && v <= plot_h - DRAWING_TAG_H * 0.5;
+    let fits = |v: f32| v >= drawing_tag_h() * 0.5 && v <= plot_h - drawing_tag_h() * 0.5;
     let (above, below) = (last - reach, last + reach);
     let (first, second) = if y <= last {
         (above, below)
@@ -10699,41 +10997,98 @@ fn drawing_tag_y(y: f32, last: Option<f32>, plot_h: f32) -> f32 {
 /// Centres of the drawings' axis tags (`out[i]` for the line at `lines[i]`, plot-local):
 /// each as [`drawing_tag_y`], and a tag stepped off the last-price tag that lands on another
 /// drawing's tag steps again, away from the last price, until it is clear (kept where it was
-/// when that would leave the plot). Tags left on their own lines are never moved (two lines a
-/// tick apart keep overlapping tags, as without a last price). Allocation-free.
+/// when that would leave the plot). Then any two tags still on top of each other (two lines a
+/// few ticks apart) are spread apart, in price order, top to bottom, stepping past the
+/// last-price tag, and the stack is pulled back inside the plot: a crowded axis reads as
+/// separate prices, never a stack of illegible text. Allocation-free.
 fn drawing_tag_ys(lines: &[f32], last: Option<f32>, plot_h: f32, out: &mut [f32]) {
     let n = lines.len().min(out.len());
     for i in 0..n {
         out[i] = drawing_tag_y(lines[i], last, plot_h);
     }
-    let Some(last) = last else {
-        return;
-    };
-    let gap = DRAWING_TAG_H + 1.0;
-    let fits = |v: f32| v >= DRAWING_TAG_H * 0.5 && v <= plot_h - DRAWING_TAG_H * 0.5;
-    for i in 0..n {
-        if out[i] == cross_tag_y(lines[i], plot_h) {
-            continue; // on its own line
-        }
-        let away = if out[i] < last { -1.0 } else { 1.0 };
-        // Settled: every tag left on its line, and the stepped ones before this one.
-        let clash = |v: f32, out: &[f32]| {
-            (0..n).any(|j| {
-                j != i
-                    && (j < i || out[j] == cross_tag_y(lines[j], plot_h))
-                    && (out[j] - v).abs() < gap
-            })
-        };
-        let mut v = out[i];
-        for _ in 0..n {
-            if !clash(v, out) {
-                break;
+    let h = drawing_tag_h();
+    let gap = h + 1.0;
+    let fits = |v: f32| v >= h * 0.5 && v <= plot_h - h * 0.5;
+    if let Some(last) = last {
+        for i in 0..n {
+            if out[i] == cross_tag_y(lines[i], plot_h) {
+                continue; // on its own line
             }
-            v += away * gap;
+            let away = if out[i] < last { -1.0 } else { 1.0 };
+            // Settled: every tag left on its line, and the stepped ones before this one.
+            let clash = |v: f32, out: &[f32]| {
+                (0..n).any(|j| {
+                    j != i
+                        && (j < i || out[j] == cross_tag_y(lines[j], plot_h))
+                        && (out[j] - v).abs() < gap
+                })
+            };
+            let mut v = out[i];
+            for _ in 0..n {
+                if !clash(v, out) {
+                    break;
+                }
+                v += away * gap;
+            }
+            if fits(v) && !clash(v, out) {
+                out[i] = v;
+            }
         }
-        if fits(v) && !clash(v, out) {
-            out[i] = v;
+    }
+    spread_drawing_tags(&mut out[..n], last, plot_h);
+}
+
+/// Spread tag centres `out` (any order) so no two are closer than one tag (and a pixel),
+/// none covers the last-price tag (centre `last`), and all stay inside the plot where there
+/// is room for them. Insertion order by y (few tags, no allocation).
+fn spread_drawing_tags(out: &mut [f32], last: Option<f32>, plot_h: f32) {
+    let n = out.len().min(MAX_DRAWING_TAGS);
+    let h = drawing_tag_h();
+    let gap = h + 1.0;
+    let reach = (tag_h() + h) * 0.5 + 1.0;
+    let mut ord = [0usize; MAX_DRAWING_TAGS];
+    for (k, o) in ord.iter_mut().enumerate().take(n) {
+        *o = k;
+    }
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && out[ord[j - 1]] > out[ord[j]] {
+            ord.swap(j - 1, j);
+            j -= 1;
         }
+    }
+    let covers = |v: f32| last.is_some_and(|l| (v - l).abs() < reach - 0.01);
+    // Down: each tag at least a gap under the one above it, and past the last-price tag.
+    for k in 1..n {
+        let floor = out[ord[k - 1]] + gap;
+        // (A tolerance: a tag already a gap away, give or take rounding, stays put.)
+        let mut v = if out[ord[k]] < floor - 0.01 {
+            floor
+        } else {
+            out[ord[k]]
+        };
+        if covers(v)
+            && let Some(l) = last
+        {
+            v = (l + reach).max(floor);
+        }
+        out[ord[k]] = v;
+    }
+    // Back up from the bottom when the stack ran off the plot, past the last-price tag the
+    // other way; never above the top.
+    let mut ceiling = plot_h - h * 0.5;
+    for k in (0..n).rev() {
+        let i = ord[k];
+        if out[i] > ceiling {
+            let mut v = ceiling;
+            if covers(v)
+                && let Some(l) = last
+            {
+                v = l - reach;
+            }
+            out[i] = v.max(h * 0.5);
+        }
+        ceiling = out[i] - gap;
     }
 }
 
@@ -11348,6 +11703,10 @@ impl Render for ChartView {
         if mode != self.pnl_mode {
             self.pnl_mode = mode;
         }
+        // Live or dimmed: a linked DOM's switch for this chart's account and contract.
+        self.live = cx
+            .try_global::<crate::chart_trade::Switches>()
+            .is_some_and(|s| crate::workspace::chart_trades(self, &s.0));
         // Text shaped at another UI zoom is the wrong size: shaped again on demand.
         let zoom = crate::zoom::generation();
         if zoom != self.zoom_generation {
@@ -11440,8 +11799,21 @@ impl Render for ChartView {
         // choice stands. A pane too narrow for it shows none (`drawing_toolbar::MIN_PANE`).
         let dock = if self.drawing_tools {
             let w = self.pane_width(f32::from(self.chart.size.width));
+            // The pane's body height: the chart's, plus the row while it is docked on top.
+            let h = f32::from(self.chart.size.height)
+                + if self.toolbar_dock == Some(crate::drawing_toolbar::Dock::Top) {
+                    crate::zoom::f(crate::drawing_toolbar::STRIP)
+                } else {
+                    0.0
+                };
             let plugins = self.drawings.tool_maps().tools().count();
-            crate::drawing_toolbar::dock_now((w > 0.0).then_some(w), self.toolbar_dock, plugins, cx)
+            crate::drawing_toolbar::dock_now(
+                (w > 0.0).then_some(w),
+                (w > 0.0 && h > 0.0).then_some(h),
+                self.toolbar_dock,
+                plugins,
+                cx,
+            )
         } else {
             None
         };
@@ -11491,6 +11863,11 @@ impl Render for ChartView {
             .when(self.column_edge_hover || self.column_drag.is_some(), |d| {
                 d.cursor(gpui::CursorStyle::ResizeLeftRight)
             })
+            // A sub-pane's divider, hovered or dragged: it resizes up and down.
+            .when(
+                self.divider_hover || matches!(self.drag, Some(Drag::Divider { .. })),
+                |d| d.cursor(gpui::CursorStyle::ResizeUpDown),
+            )
             .when(
                 !self.drawings.active()
                     && self.drawings.measure_grip().is_none()
@@ -11852,6 +12229,44 @@ mod tests {
         }
     }
 
+    /// Order and position lines break where they cross footprint cells, as the last-price
+    /// line does: no dash runs through a cell, the pattern keeps its phase across the break,
+    /// and with no cells the dashes run as before.
+    #[test]
+    fn order_dashes_break_at_footprint_cells() {
+        let mut fp = crate::footprint::FootprintLayer::new(Default::default());
+        let mut plain = Vec::new();
+        dashes_between(&fp, 50.0, 100.0, (6.0, 6.0), |a, b| plain.push((a, b)));
+        assert_eq!(plain.len(), 9);
+        assert_eq!((plain[0], plain[8]), ((0.0, 6.0), (96.0, 100.0)));
+        // A cell from x 20 to 50 across y 50; another row's cell isn't crossed.
+        fp.set_drawn(vec![[20.0, 50.0, 45.0, 55.0], [60.0, 90.0, 0.0, 10.0]]);
+        let mut cut = Vec::new();
+        dashes_between(&fp, 50.0, 100.0, (6.0, 6.0), |a, b| cut.push((a, b)));
+        assert!(cut.iter().all(|&(a, b)| b <= 20.0 || a >= 50.0), "{cut:?}");
+        // The phase holds: a dash after the cell starts on the 12 px grid (or at its edge).
+        assert!(cut.contains(&(60.0, 66.0)), "{cut:?}");
+        assert!(
+            cut.contains(&(50.0, 54.0)),
+            "cut at the cell's edge: {cut:?}"
+        );
+        // Solid lines too (`hline_segments`): two pieces either side.
+        let mut solid = Vec::new();
+        fp.hline_segments(50.0, 0.0, 100.0, |a, b| solid.push((a, b)));
+        assert_eq!(solid, vec![(0.0, 20.0), (50.0, 100.0)]);
+    }
+
+    /// The wheel resizes an order only once it has stopped moving the chart for a moment: a
+    /// zoom that lands a tag's control under the pointer keeps zooming.
+    #[test]
+    fn the_wheel_resizes_only_after_it_stopped_moving_the_chart() {
+        let t0 = Instant::now();
+        assert!(wheel_settled(None, t0), "never moved: settled");
+        assert!(!wheel_settled(Some(t0), t0));
+        assert!(!wheel_settled(Some(t0), t0 + WHEEL_RESIZE_COOLDOWN / 2));
+        assert!(wheel_settled(Some(t0), t0 + WHEEL_RESIZE_COOLDOWN));
+    }
+
     /// A tag stepped off the last-price tag never lands on another drawing's tag: it steps
     /// again, away from the last price; tags on their own lines stay there.
     #[test]
@@ -11895,9 +12310,36 @@ mod tests {
                 }
             }
         }
-        // No last price: every tag on its line.
+        // No last price: lines far apart keep their tags on them; lines a few ticks apart
+        // are spread so no two tags overlap (each still in price order and inside the plot).
+        let apart = [50.0, 120.0, 300.0];
+        let mut at3 = [0.0; 3];
+        drawing_tag_ys(&apart, None, ph, &mut at3);
+        assert_eq!(at3, apart);
         drawing_tag_ys(&lines, None, ph, &mut at);
-        assert_eq!(at, lines);
+        for i in 0..lines.len() {
+            assert!(at[i] >= DRAWING_TAG_H * 0.5 && at[i] <= ph - DRAWING_TAG_H * 0.5);
+            for j in 0..lines.len() {
+                assert!(
+                    j == i || (at[j] - at[i]).abs() >= gap - 0.01,
+                    "{i} {j}: {at:?}"
+                );
+                if lines[i] < lines[j] {
+                    assert!(at[i] < at[j], "price order kept: {at:?}");
+                }
+            }
+        }
+        // Crowded at the bottom edge: pulled back inside, still apart.
+        let low = [396.0, 398.0, 399.0];
+        drawing_tag_ys(&low, None, ph, &mut at3);
+        assert!(
+            at3.iter().all(|y| *y <= ph - DRAWING_TAG_H * 0.5 + 0.01),
+            "{at3:?}"
+        );
+        assert!(
+            at3[1] - at3[0] >= gap - 0.01 && at3[2] - at3[1] >= gap - 0.01,
+            "{at3:?}"
+        );
     }
 
     /// While the style editor is open it takes plain, Shift and Alt keys (moves, hex digits,

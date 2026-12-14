@@ -957,6 +957,9 @@ fn chart_order_tags_do_not_allocate() {
             id: i,
             price: Price(585_000 + (i as i64) * 700),
             text_w: 90.0,
+            // One with a staged entry's handle room (the layout's pad lookup is checked too).
+            pad_above: if i == 0 { 23.0 } else { 0.0 },
+            pad_below: if i == 0 { 23.0 } else { 0.0 },
         })
         .collect();
     let mut tags = [TagBox::default(); MAX_TAGS];

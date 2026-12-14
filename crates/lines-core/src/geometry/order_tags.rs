@@ -167,11 +167,16 @@ impl Column {
 
 /// One line to tag: an id the caller chooses (order id; the position uses its own), its
 /// price, and the tag's text width (measured by the caller, logical px).
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct LineIn {
     pub id: u64,
     pub price: Price,
     pub text_w: f32,
+    /// Room kept clear above and below the tag (logical px; 0 for most): a staged entry's
+    /// "+T"/"+S" handles ([`handles`]), so a neighbouring tag steps around them instead of
+    /// being drawn over them (and taking their drag).
+    pub pad_above: f32,
+    pub pad_below: f32,
 }
 
 /// A laid-out tag (plot-local logical px).
@@ -447,6 +452,13 @@ pub fn layout_tags(
         n += 1;
     }
     let tags = &mut out[..n];
+    // A tag's clearance above and below (its line's pads; a few lines: a scan, no allocation).
+    let pads = |id: u64| {
+        lines
+            .iter()
+            .find(|l| l.id == id)
+            .map_or((0.0, 0.0), |l| (l.pad_above.max(0.0), l.pad_below.max(0.0)))
+    };
     // Price order, top of the plot first (insertion sort: few tags, no allocation).
     for i in 1..tags.len() {
         let mut j = i;
@@ -460,10 +472,11 @@ pub fn layout_tags(
     }
     // Push apart downwards, then pull the whole stack back inside the band.
     for i in 0..tags.len() {
+        let above = pads(tags[i].id).0;
         let floor = if i == 0 {
-            lo
+            lo + above
         } else {
-            tags[i - 1].top + tag_h + gap
+            tags[i - 1].top + tag_h + gap + pads(tags[i - 1].id).1 + above
         };
         tags[i].top = tags[i].top.max(floor);
         // Past the taken span: above it for a line above its middle when there is room under
@@ -483,15 +496,17 @@ pub fn layout_tags(
     // the one tag a band too short for it still gets.)
     let mut ceiling = hi;
     for t in tags.iter_mut().rev() {
-        if t.top + tag_h > ceiling {
-            t.top = (ceiling - tag_h).max(0.0);
+        let (above, below) = pads(t.id);
+        let ceiling_here = ceiling - below;
+        if t.top + tag_h > ceiling_here {
+            t.top = (ceiling_here - tag_h).max(0.0);
             if meets(t.top)
                 && let Some((a, _)) = taken
             {
                 t.top = (a - gap - tag_h).max(lo);
             }
         }
-        ceiling = t.top - gap;
+        ceiling = t.top - gap - above;
     }
     n
 }
@@ -755,6 +770,7 @@ mod tests {
             id,
             price: Price(price),
             text_w: 80.0,
+            ..LineIn::default()
         }
     }
 
@@ -839,6 +855,63 @@ mod tests {
             top_of(2) < top_of(1) && top_of(1) < top_of(3),
             "price order kept"
         );
+    }
+
+    /// A tag with handles (a staged entry's "+T"/"+S") keeps their room clear: a working
+    /// tag next to it steps past the handles, above and below, never onto them; with no
+    /// pads the layout is as before.
+    #[test]
+    fn tags_step_around_a_staged_entrys_handles() {
+        let v = vp();
+        let mut out = [TagBox::default(); 4];
+        let reach = M.handle_gap + M.handle_h;
+        let staged = LineIn {
+            pad_above: reach,
+            pad_below: reach,
+            ..line(9, 605_000)
+        };
+        // Working orders just above and just below the staged entry's price.
+        let lines = [staged, line(1, 605_100), line(2, 604_900)];
+        let n = layout_tags(
+            &v,
+            &lines,
+            400.0,
+            200.0,
+            (0.0, 200.0),
+            1.0,
+            &Column::RIGHT,
+            &M,
+            &mut out,
+        );
+        assert_eq!(n, 3);
+        let tag = |id| *out[..n].iter().find(|t| t.id == id).unwrap();
+        let (s, a, b) = (tag(9), tag(1), tag(2));
+        let hs = handles(&s, [true, true], &M);
+        let (up, down) = (hs[0].unwrap(), hs[1].unwrap());
+        assert!(
+            a.top + a.h <= up.top,
+            "the tag above clears the handle above: {a:?} {up:?}"
+        );
+        assert!(
+            b.top >= down.top + down.h,
+            "the tag below clears the handle below"
+        );
+        assert!(a.top < s.top && s.top < b.top, "price order kept");
+        // No pads: the neighbours only clear the tag itself (closer than with handles).
+        let plain = [line(9, 605_000), line(1, 605_100), line(2, 604_900)];
+        let n = layout_tags(
+            &v,
+            &plain,
+            400.0,
+            200.0,
+            (0.0, 200.0),
+            1.0,
+            &Column::RIGHT,
+            &M,
+            &mut out,
+        );
+        let tag = |id| *out[..n].iter().find(|t| t.id == id).unwrap();
+        assert!(tag(2).top < b.top, "nearer without the handles' room");
     }
 
     /// Code review: an order on the plot but outside the band (under an edge marker) still

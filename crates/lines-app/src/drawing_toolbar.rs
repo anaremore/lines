@@ -140,17 +140,40 @@ pub fn dock_for(chosen: Dock, width: f32, plugins: usize) -> Dock {
 pub const MIN_PANE: f32 = 180.0;
 
 /// Where the toolbar goes from where it is now (`was`; `None`: not shown), on a pane `width`
-/// logical px wide (at 100 %): [`dock_for`], or `None` on a pane under [`MIN_PANE`]. Each
-/// change needs a pixel to spare (the column back to the row, the toolbar back at all), so a
-/// width that pixel rounding moves by a fraction never flips it back and forth (each flip
-/// renders again).
-pub fn dock_from(chosen: Dock, width: f32, was: Option<Dock>, plugins: usize) -> Option<Dock> {
+/// logical px wide and `height` tall (at 100 %; `None`: not laid out yet): [`dock_for`], or
+/// `None` on a pane under [`MIN_PANE`]. A column too long for the pane's height becomes the
+/// row when the row fits (never a column cut at the bottom), and steps aside when neither
+/// does. Each change needs a pixel to spare (the column back to the row, the row back to the
+/// column, the toolbar back at all), so a size that pixel rounding moves by a fraction never
+/// flips it back and forth (each flip renders again).
+pub fn dock_from(
+    chosen: Dock,
+    width: f32,
+    height: Option<f32>,
+    was: Option<Dock>,
+    plugins: usize,
+) -> Option<Dock> {
     let back = if was.is_none() { 1.0 } else { 0.0 };
     if width < MIN_PANE + back {
         return None;
     }
     let slack = if was == Some(Dock::Left) { 1.0 } else { 0.0 };
-    Some(dock_for(chosen, width - slack, plugins))
+    let dock = dock_for(chosen, width - slack, plugins);
+    let len = row_len(plugins);
+    match (dock, height) {
+        (Dock::Left, Some(h)) => {
+            // Back to the column (from the row it flipped to) with a pixel to spare.
+            let spare = if was == Some(Dock::Top) { 1.0 } else { 0.0 };
+            if h >= len + spare {
+                Some(Dock::Left)
+            } else if width >= len {
+                Some(Dock::Top)
+            } else {
+                None
+            }
+        }
+        (d, _) => Some(d),
+    }
 }
 
 /// A chart pane's width (window logical px) from its chart's (the body beside the toolbar)
@@ -346,13 +369,21 @@ pub fn render(
     strip.child(group).child(gap).child(del)
 }
 
-/// The toolbar's place on a pane `width` wide (window logical px; `None` before the first
-/// layout: the choice stands) with the app's choice, from where it is now (`was`); `None`:
-/// the pane is too narrow for it ([`MIN_PANE`]).
-pub fn dock_now(width: Option<f32>, was: Option<Dock>, plugins: usize, cx: &App) -> Option<Dock> {
+/// The toolbar's place on a pane `width` wide and `height` tall (window logical px; `None`
+/// before the first layout: the choice stands) with the app's choice, from where it is now
+/// (`was`); `None`: the pane is too small for it ([`MIN_PANE`], or too short for the column
+/// and too narrow for the row).
+pub fn dock_now(
+    width: Option<f32>,
+    height: Option<f32>,
+    was: Option<Dock>,
+    plugins: usize,
+    cx: &App,
+) -> Option<Dock> {
     let chosen = crate::picker_view::settings(cx).drawing_tools_dock;
+    let z = crate::zoom::f(1.0);
     width.map_or(Some(chosen), |w| {
-        dock_from(chosen, w / crate::zoom::f(1.0), was, plugins)
+        dock_from(chosen, w / z, height.map(|h| h / z), was, plugins)
     })
 }
 
@@ -373,27 +404,56 @@ mod tests {
         assert_eq!(dock_for(Dock::Left, 100.0, 0), Dock::Left);
         // Back from the column only with a pixel to spare (no flip-flop on rounding).
         assert_eq!(
-            dock_from(Dock::Top, 245.5, Some(Dock::Left), 0),
+            dock_from(Dock::Top, 245.5, None, Some(Dock::Left), 0),
             Some(Dock::Left)
         );
         assert_eq!(
-            dock_from(Dock::Top, 246.0, Some(Dock::Left), 0),
+            dock_from(Dock::Top, 246.0, None, Some(Dock::Left), 0),
             Some(Dock::Top)
         );
         assert_eq!(
-            dock_from(Dock::Top, 245.0, Some(Dock::Top), 0),
+            dock_from(Dock::Top, 245.0, None, Some(Dock::Top), 0),
             Some(Dock::Top)
         );
-        assert_eq!(dock_from(Dock::Top, 245.0, None, 0), Some(Dock::Top));
+        assert_eq!(dock_from(Dock::Top, 245.0, None, None, 0), Some(Dock::Top));
         // Under 180 px the toolbar steps aside (never squeezing the price axis); back with a
         // pixel to spare.
-        assert_eq!(dock_from(Dock::Left, 179.0, Some(Dock::Left), 0), None);
         assert_eq!(
-            dock_from(Dock::Top, 185.0, Some(Dock::Top), 0),
+            dock_from(Dock::Left, 179.0, None, Some(Dock::Left), 0),
+            None
+        );
+        assert_eq!(
+            dock_from(Dock::Top, 185.0, None, Some(Dock::Top), 0),
             Some(Dock::Left)
         );
-        assert_eq!(dock_from(Dock::Left, 180.5, None, 0), None);
-        assert_eq!(dock_from(Dock::Left, 181.0, None, 0), Some(Dock::Left));
+        assert_eq!(dock_from(Dock::Left, 180.5, None, None, 0), None);
+        assert_eq!(
+            dock_from(Dock::Left, 181.0, None, None, 0),
+            Some(Dock::Left)
+        );
+        // A short pane: the column would be cut at the bottom, so the row when it fits; back
+        // to the column with a pixel to spare; neither fits: it steps aside.
+        let len = row_len(0);
+        assert_eq!(
+            dock_from(Dock::Left, 400.0, Some(len), Some(Dock::Left), 0),
+            Some(Dock::Left)
+        );
+        assert_eq!(
+            dock_from(Dock::Left, 400.0, Some(len - 1.0), Some(Dock::Left), 0),
+            Some(Dock::Top)
+        );
+        assert_eq!(
+            dock_from(Dock::Left, 400.0, Some(len + 0.5), Some(Dock::Top), 0),
+            Some(Dock::Top)
+        );
+        assert_eq!(
+            dock_from(Dock::Left, 400.0, Some(len + 1.0), Some(Dock::Top), 0),
+            Some(Dock::Left)
+        );
+        assert_eq!(
+            dock_from(Dock::Top, 200.0, Some(100.0), Some(Dock::Left), 0),
+            None
+        );
         const { assert!(MIN_PANE >= STRIP + crate::chart_view::AXIS_W_100 + 64.0) };
     }
 

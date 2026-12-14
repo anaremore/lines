@@ -453,3 +453,29 @@ fn the_dropper_button_toggles_and_the_picker_disarms_it() {
     e.custom_hue(0.5);
     assert!(!e.dropper, "the hue slider used: cancelled");
 }
+
+/// The picker opened on a theme palette color with only its opacity moved keeps the palette
+/// color (it still follows the theme); moving the color itself makes it a custom one.
+#[test]
+fn an_opacity_only_change_keeps_the_palette_color() {
+    let start = Style::DEFAULT.with_line_color(Color::Palette(2));
+    let mut e = StyleEditor::for_drawing(Tool::Trend, &start);
+    click(&mut e, Control::Custom);
+    e.open_custom(false, Rgb::hex(0x4a90d9));
+    assert_eq!(e.custom_opacity(0.5), Outcome::Preview);
+    let s = e.drawing_style(&start);
+    assert_eq!(s.line.color, Color::Palette(2), "still the palette's");
+    assert_eq!(s.line.opacity, 50);
+    // Kept: still the palette's, and no custom color joins the recent ones.
+    assert_eq!(e.key("enter", false, None), Outcome::Changed);
+    assert_eq!(e.drawing_style(&start).line.color, Color::Palette(2));
+    assert!(e.recent.is_empty());
+    // The color itself moved: a custom color from then on.
+    click(&mut e, Control::Custom);
+    e.open_custom(false, Rgb::hex(0x4a90d9));
+    e.custom_square(1.0, 0.0);
+    assert!(matches!(
+        e.drawing_style(&start).line.color,
+        Color::Custom(_)
+    ));
+}

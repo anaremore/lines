@@ -3920,6 +3920,8 @@ impl WindowView {
         safety.recording = recording;
         // Armed DOMs and the account word from this frame (an arm shows at once).
         let doms = dom_switches(cx, Some((self.window_id, &self.tabs)));
+        // Charts draw their order strip live or dimmed from these (`chart_trade::Switches`).
+        crate::chart_trade::publish_switches(&doms, cx);
         (safety.armed, safety.account) = footer::accounts(&doms, cx);
         let ws = cx.global::<Workspace>();
         // Notices that need action: reports, a loud update word, a trigger that can't fire.

@@ -224,6 +224,10 @@ pub struct StyleEditor {
     pub col: usize,
     /// The custom color picker, while open.
     pub custom: Option<crate::color_picker::Custom>,
+    /// The color the picker opened on, as the theme showed it: while the picked color is still
+    /// that (only the opacity moved), a theme palette color stays the palette's
+    /// (`Color::Palette`), following the theme, never frozen into a custom copy.
+    custom_from: Option<Rgb>,
     /// The eyedropper is armed (the chart shows the color under the pointer).
     pub dropper: bool,
     /// The last ten custom colors, newest first (settings `recent_colors`).
@@ -394,6 +398,7 @@ impl StyleEditor {
             row: 0,
             col: 0,
             custom: None,
+            custom_from: None,
             dropper: false,
             recent: Vec::new(),
             recent_changed: false,
@@ -819,6 +824,7 @@ impl StyleEditor {
     pub fn open_custom(&mut self, fill: bool, rgb: Rgb) {
         if let Some((c, o)) = self.picked(fill) {
             self.custom = Some(crate::color_picker::Custom::open(fill, c, rgb, o));
+            self.custom_from = Some(rgb);
             self.dropper = false;
             self.warn_slot = None;
         }
@@ -848,7 +854,15 @@ impl StyleEditor {
         let Some(p) = self.custom.as_ref() else {
             return Outcome::Nothing;
         };
-        let (fill, c, o) = (p.fill, Color::Custom(p.color()), p.opacity);
+        // Only the opacity changed (the color is still the one it opened on): the palette's
+        // color stays the palette's, so it still follows the theme.
+        let c = match p.initial.0 {
+            Color::Palette(i) if p.exact.is_some() && p.exact == self.custom_from => {
+                Color::Palette(i)
+            }
+            _ => Color::Custom(p.color()),
+        };
+        let (fill, o) = (p.fill, p.opacity);
         self.put(fill, c, o);
         Outcome::Preview
     }

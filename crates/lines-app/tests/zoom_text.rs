@@ -17,7 +17,6 @@ const NOT_YET: &[(&str, &str, usize)] = &[
         "a note being typed (drawings don't zoom)",
         1,
     ),
-    ("order_group_view.rs", "the group tag's order list", 1),
     (
         "footprint.rs",
         "footprint cell text (its cells are sized to it)",

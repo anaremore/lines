@@ -1247,3 +1247,54 @@ fn a_stroke_stays_where_it_was_drawn() {
         2
     );
 }
+
+/// A placed note's text can be edited: Enter on the selected note types it again in place,
+/// with its text so far; Enter writes it back (one undo step), Esc leaves it as it was, and
+/// an emptied note goes (Undo brings it back). A new note typed after never edits the old.
+#[test]
+fn a_selected_note_edits_its_text() {
+    let mut r = Rig::new();
+    r.d.set_tool(Tool::Note);
+    assert!(r.down(100.0, 100.0));
+    for c in ["H", "i"] {
+        r.d.key(c, Some(c));
+    }
+    r.d.key("enter", None);
+    let note = r.items()[0].clone();
+    // The note just placed is selected (a tool still armed only takes clicks on the plot).
+    assert_eq!(r.d.selected, Some(note.id));
+    assert!(r.d.can_edit_note());
+    // Enter: typing again, the old text there.
+    assert_eq!(r.d.key("enter", None), Key::Handled);
+    assert!(r.d.typing());
+    assert_eq!(r.d.note_editing(), Some(note.id));
+    r.d.key("end", None);
+    r.d.key("!", Some("!"));
+    r.d.key("enter", None);
+    assert!(!r.d.typing() && r.d.note_editing().is_none());
+    assert_eq!(r.items().len(), 1, "the same note, not a second one");
+    assert_eq!(r.items()[0].text, "Hi!");
+    assert_eq!((r.items()[0].id, r.items()[0].a), (note.id, note.a));
+    assert!(r.d.undo());
+    assert_eq!(r.items()[0].text, "Hi", "one undo step");
+    // Esc leaves it as it was.
+    r.d.selected = Some(note.id);
+    r.d.key("enter", None);
+    r.d.key("x", Some("x"));
+    r.d.key("escape", None);
+    assert_eq!(r.items()[0].text, "Hi");
+    assert!(r.d.note_editing().is_none());
+    // Emptied: the note goes; Undo brings it back.
+    r.d.selected = Some(note.id);
+    r.d.key("enter", None);
+    for _ in 0..2 {
+        r.d.key("backspace", None);
+    }
+    r.d.key("enter", None);
+    assert!(r.items().is_empty());
+    assert!(r.d.undo());
+    assert_eq!(r.items()[0].text, "Hi");
+    // Not a note: Enter isn't taken.
+    r.d.selected = None;
+    assert!(!r.d.can_edit_note());
+}
