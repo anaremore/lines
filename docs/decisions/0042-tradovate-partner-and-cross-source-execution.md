@@ -38,8 +38,8 @@ accepted, it reverses the ROADMAP row "Not planned: Tradovate".
 2. **Stage B: execution only, in parallel.** A private `tradovate` `BrokerExtension` (orders,
    accounts, positions, fills) **with no Tradovate market data**. Its accounts trade on a
    separate data source the trader already has (Databento, Rithmic, or another connector).
-   - This avoids the sub-vendor data license, because Lines never redistributes Tradovate's
-     prices.
+   - As reported (T2 in the brief, to confirm), this avoids the sub-vendor data license,
+     because Lines never shows Tradovate's prices.
    - It works first on the trader's personal API access (a retail account), and on prop
      accounts once Stage A grants OAuth.
 3. **Finish decision 0018's cross-source rule for every broker, publicly:**
@@ -64,15 +64,19 @@ accepted, it reverses the ROADMAP row "Not planned: Tradovate".
    - `orderStrategy/startOrderStrategy` and `modifyOrderStrategy` give server-held brackets.
      With them the broker may declare `BrokerCaps { oco: true, server_brackets: true, .. }`
      once a Sim test proves the semantics.
-5. **The safety stages from 0023 apply unchanged:** observe; then the venue's demo
-   environment and Sim accounts; then live accounts behind the owner's live gate. Accounts are
-   `Simulated` only from the demo environment or the venue's explicit marker; anything else is
-   `Live` or `Unknown`.
+5. **The safety stages from 0023 apply, with 0041's account class rule:** observe; then the
+   venue's demo environment; then live accounts behind the owner's live gate.
+   - An account is `Simulated` only when it is in the demo environment **and** isn't a
+     prop-firm account (no prop or OAuth-firm marker).
+   - A prop evaluation or funded account is `Live`, wherever the venue hosts it. A prop
+     evaluation run on the venue's demo servers shows LIVE and gets the live gate, never
+     stage 2.
+   - Anything the venue doesn't describe is `Unknown`.
 
 **Alternatives considered:**
 - **Personal API keys with Tradovate market data.** Rejected: it doesn't reach prop accounts
-  (the main use), and showing the streamed data makes Lines a sub-vendor (license cost per
-  month, with reporting duties).
+  (the main use), and, as reported (T2), showing the streamed data would make Lines a
+  sub-vendor (a monthly license cost, with reporting duties).
 - **Wait for the partnership before building anything.** Rejected: the execution-only
   broker, the cross-source badge and alignment are needed anyway (Rithmic data with a
   different broker, the copier in roadmap 14). Building them first loses nothing if

@@ -140,12 +140,17 @@ each core only its own members, with the origin attached.
      reaches panes.
    - The merged `Event::Command` carries the union of every member's order ids.
    - It is `Err` when every member in every part was refused, so a group order never reads as
-     placed when nothing was (`core/groups.rs`). A part that doesn't answer
-   within 5 s (a venue thread stalled or disconnected) is filled with a per-member "no answer
-   from the venue" result, never dropped silently. A late answer still updates the orders it
-   names.
-4. **Paper-only groups keep today's path**, so nothing changes for them. The split runs only
-   when at least one member is a venue account. That avoids churn in existing tests.
+     placed when nothing was (`core/groups.rs`).
+   - A part that doesn't answer within 5 s (a venue thread stalled or disconnected; timed on
+     the passed clock, so tests use a manual clock, never sleeps) gets a per-member
+     **unknown** result ("no answer from the venue yet"). It is never dropped silently, and
+     it **never counts as refused**: with any unknown member, the merged `Event::Command` is
+     an unknown outcome, not `Err`. The venue may have placed the order.
+   - A late answer still updates the orders it names, and the group row then shows it.
+4. **Paper-only groups keep today's path**, so nothing changes for them. The split runs
+   whenever any member is **not a home-core account**: a listed venue account, or a member B2
+   kept whose venue isn't connected. Such a member gets `NOT_LISTED` from the app, never
+   `UnknownAccount` from the home core. That avoids churn in existing tests.
 
 **Tests:** a fake venue core (the existing test broker) plus paper. One group with paper, Sim
 and venue members, where one venue member is refused by its prop rule: one merged event, ids
@@ -291,12 +296,13 @@ Purpose: no copied runner trade pushes a follower's day past its firm's consiste
     includes today, so `D` is not added again.
   - No `profit_target` in the preset: the policy can't be switched on for that follower, and
     Settings says why.
-- **Trigger**, exact in `Money` (i128): `D × 100 ≥ pct × B`. Then:
+- **Trigger**, exact in `Money` (i128): `D × 100 ≥ pct × B`. The preset's `profit_target` is
+  whole currency units (`i64`), so `B` is `Money::whole(profit_target)` before comparing. Then:
   - `Pause`: the follower stops receiving new **entries** for the rest of the trade date. Exits
     and bracket legs of copies already open still follow the leader, so a pause never strands
     a position. The row reads "Paused: consistency ceiling (28 % of target today)".
-  - `PauseAndFlatten`: also flattens that follower as a rule command (`Source::Rule`, like
-    `liquidate_on_breach`). Off by default. It is an order the trader didn't place, so on a
+  - `PauseAndFlatten`: also flattens that follower, as `Source::Copier` (not `Source::Rule`,
+    which no automation gate holds). Off by default. It is an order the trader didn't place, so on a
     venue account it requires the copier gate's live or Sim permission.
 - **Warning band:** at `pct − 3`, the row shows the figure in warning style, with a glyph and
   text (not color alone).
@@ -327,7 +333,8 @@ inventing a fractional contract.
   next trade date, so a bounce doesn't resize mid-session. The tier is evaluated when a copy
   is made. Open copies are **never** trimmed by a tier change; Match leader uses the current
   tier.
-- **Exact arithmetic:** `C × 100 ≥ min_pct × A` in `Money` (i128).
+- **Exact arithmetic:** `C × 100 ≥ min_pct × A` in `Money` (i128), with
+  `A = Money::whole(TrailingDrawdown::amount)` (that amount is whole currency units, `i64`).
 - **Tests:** each boundary, a step down while a position is open (no trim), step up only at
   the date change, an end-of-day drawdown mode (the threshold moves at the close only), and a
   locked threshold (the threshold stops trailing up; the cushion still shrinks as equity

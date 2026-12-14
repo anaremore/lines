@@ -87,9 +87,12 @@ tests.
 
 ### Accounts
 
-- Demo environment accounts are `Simulated`.
-- On live: `Simulated` only if the venue's account record explicitly marks it as simulated.
-  Otherwise it is `Live`, and `Unknown` when the field is missing.
+- **Personal demo-environment accounts** (the trader's own, no prop firm) are `Simulated`.
+- **Prop-firm accounts** (signed in through Stage A OAuth, or carrying the venue's
+  prop/firm marker) are `Live` whatever environment hosts them, including evaluations on demo
+  servers. They are never `Simulated`, and never get stage 2 entry (the same rule as 0041 §6).
+- On the live environment: `Live`; `Unknown` when the account record lacks the fields Lines
+  reads.
 - Prop accounts are never inferred from names.
 
 ### Orders
@@ -167,7 +170,9 @@ data.
 
 - **Entry points:** the Connections card (fields, plus Sign in, Test, Connect and Disconnect
   once the broker-actions addition in item 6 lands),
-  the account list section "Tradovate · Demo" or "· Live", the palette's account switch.
+  the account list (section header `short_label`, plus " · Sim" only when every tradable
+  account is SIM; the environment goes in each account's `label`), the palette's account
+  switch.
 - **Panes:** chart, DOM, T&S, popped-out windows, narrow widths (the badge's short form
   "prices: DB"), hidden tabs.
 - **Themes:** dark and light, standard and colorblind, at DPI 1.0 and 2.0 (screenshots).

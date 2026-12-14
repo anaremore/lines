@@ -142,8 +142,9 @@ exactly what the session saw.
   except keepalive).
 - **One session per user (V6):** a replaced-session notice ends the connection with
   `on_end`, and the status reads "market data in use by another app on this login". The
-  driver's reconnect backoff is overridden to **no automatic reconnect** for this reason only;
-  the card's Connect retries. A hub close with a 429 backs off and never hammers the server.
+  session reports it as an error that isn't retryable (`ConnectionError::is_retryable` is
+  `false`, in `lines-feed/src/connection.rs`), so the driver stops reconnecting; the card's
+  Connect retries. A hub close with a 429 backs off and never hammers the server.
 - **Local store and recordings:** nothing special. `local_store()` is `true`, and
   `decodes(provider, protocol)` matches `projectx` / `signalr-json-1`. Recordings made from it
   are marked as licensed data (0030 consequences) and never leave the machine (0010).
@@ -164,16 +165,20 @@ exactly what the session saw.
 ### Accounts (`AccountSource`)
 
 - `Account/search` with `onlyActiveAccounts: true`, then the user hub's `SubscribeAccounts`.
-- `ExtensionAccount.kind`:
-  - `Simulated` only when the venue's explicit marker (V8) says practice or simulated;
-  - `Live` when the marker says otherwise;
-  - `Unknown` when the field is missing or has a value Lines doesn't know.
+- **Account class** (connector-internal): Practice, Evaluation, Funded or Unknown, from the
+  explicit venue field V8 finds, **never from names**. A missing field or an unknown value
+  gives Unknown.
+- `ExtensionAccount.kind`, from the class only:
 
-  Unknown is treated as live (0006).
-- **Account class** (connector-internal, shown in the label's section): Practice, Evaluation,
-  Funded or Unknown, from the explicit venue field V8 finds, **never from names**. `Simulated`
-  alone never admits a stage 2 order, because a combine may also be simulated money at the
-  venue.
+  | Class | Kind | Badge |
+  |-------|------|-------|
+  | Practice | `Simulated` | SIM |
+  | Evaluation (combine) | `Live`, even if the venue calls it simulated money | LIVE |
+  | Funded | `Live` | LIVE |
+  | Unknown | `Unknown` (treated as live, 0006) | LIVE |
+
+  So the app's live-only protections (0024 alignment, the live gate) cover every prop
+  account, and SIM never appears on one.
 - `tradable`:
   - `Err("observe only")` in stage 1;
   - in stage 2, `Err("practice accounts only")` for any account whose class isn't Practice
@@ -264,8 +269,10 @@ Flatten and Cancel all work in stages 2 and 3, for the accounts that stage cover
 ## Surfaces checklist (CLAUDE.md "Hit every surface")
 
 - **Entry points:** Settings › Connections card (fields, Test, Connect and Disconnect), the
-  picker (source tag), the account list (section header "TopstepX · Practice" from
-  `short_label`).
+  picker (source tag), the account list (its section header is `short_label`, plus " · Sim" only when every
+  tradable account is SIM: `account_menu::sections`). Showing the class ("Practice",
+  "Combine", "Funded") needs no public change: the connector puts it in each account's
+  `label`.
 - **Panes:** chart, DOM and T&S on the source; "unavailable" when it isn't set up; stale when
   the hub goes quiet; the replaced-session status.
 - **Saved state:** a pane saves `projectx` as its source (0030 §6). The account choice is

@@ -53,14 +53,17 @@
    that steals the session back from the trader's other app. HTTP 429 backs off on the
    server's terms.
 6. **Execution is a `BrokerExtension` with the 0023 safety rules, adapted:**
-   - **Account kinds fail closed:** an account is `AccountKind::Simulated` only when the venue
-     says so explicitly. Everything else is `Live`, and an account the venue doesn't describe
-     is `Unknown`, which is treated as live.
-   - **Account class, separate from kind:** each account also gets a class (Practice,
+   - **Account class first, then kind, failing closed:** each account gets a class (Practice,
      Evaluation, Funded or Unknown), taken only from an explicit venue field, never from its
-     name. Combines may well be simulated money at the venue, so `Simulated` alone never
-     admits an order in stage 2. Stage 2 needs the class to be Practice. If the venue has no
-     field that marks practice specifically, stage 2 stays closed, and practice accounts wait
+     name.
+     - **Only class Practice maps to `AccountKind::Simulated`.**
+     - Evaluation (combine) and Funded map to `Live`, even when the venue marks them
+       simulated money. A prop evaluation is a real commitment to the trader, and a SIM badge
+       on it would skip the app's live-only protections (0006: paper and live are
+       unmistakable; 0024 alignment).
+     - Unknown maps to `Unknown`, which is treated as live.
+   - Stage 2 needs the class to be Practice. If the venue has no field that marks practice
+     specifically, every account is Unknown, stage 2 stays closed, and practice accounts wait
      for stage 3's gate.
    - **Startup reconciliation:** accounts, open orders, positions and fills are rebuilt from the
      venue before an account is listed (`BrokerCaps::external_fills` contract).
@@ -81,20 +84,21 @@
 **Alternatives considered:**
 - **Wait for Rithmic to reach Topstep.** Rejected: new Topstep accounts aren't on Rithmic, and
   nothing announced says that will change.
-- **Route TopstepX orders through Sierra Chart (0023).** Rejected: Sierra doesn't connect to
-  TopstepX accounts, and a second hop adds a failure point to every order.
+- **Route TopstepX orders through Sierra Chart (0023).** Rejected: as far as the planning
+  thread knows, Sierra has no TopstepX connection, and a second hop adds a failure point to every order.
 - **Use a SignalR client crate.** Not ruled out, but the protocol subset Lines needs (JSON
   hub protocol, no negotiation fallbacks, no long polling) is small, and a hand-written framer
   keeps the transport testable from recorded frames and keeps the TLS stack the one Lines
   already audits (`rustls`, `ring`). Decided in the brief: hand-written, about 300 lines and
   fuzzed.
-- **A server component (VPS) for order routing.** Excluded by the vendor's terms, and by Lines'
-  design: the trader's machine is the only place keys and orders live.
+- **A server component (VPS) for order routing.** Excluded by the vendor's terms as reported
+  (V3 in the brief), and by Lines' design either way: the trader's machine is the only place keys and orders live.
 
 **Consequences:**
 - The ROADMAP's vendor-access section and milestone 12 gain a ProjectX line when this is
   accepted. Owner only: the API subscription and any vendor agreement.
-- `docs/known-gaps.md` keeps stating that no TopstepX path exists until the connector ships.
+- No TopstepX path exists until the connector ships. ROADMAP "Vendor access status" already
+  says so; when 0041 is accepted, that line points here.
 - Decision 0018's cross-source warning badge isn't needed while a pane uses ProjectX's own
   data, which is the default. A pane that pairs a ProjectX account with another source gets
   the badge proposed in 0042 §3.
