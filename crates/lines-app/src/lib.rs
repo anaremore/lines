@@ -1489,7 +1489,7 @@ fn replay_setup(
         calendar,
         note: None,
         closable: cli.replay_window,
-        close_armed: false,
+        close_armed: None,
     })
 }
 
@@ -2821,9 +2821,13 @@ where
         tracing::info!("--instrument/--layout: this run's layout is not autosaved");
     }
 
-    let drawings = drawings_store::Drawings::new(dir.clone(), Some(writer.clone()));
+    // A replay window reads the drawings but never saves them: each product's file is written
+    // whole, so its copy would undo the first window's newer lines.
+    let drawings =
+        drawings_store::Drawings::new(dir.clone(), (!cli.replay_window).then(|| writer.clone()));
     let no_update_check = cli.no_update_check;
-    let refresh_calendar = interactive && cli.econ_calendar.is_none();
+    // The first window refreshes the calendar (one request, one writer of its cache).
+    let refresh_calendar = interactive && cli.econ_calendar.is_none() && !cli.replay_window;
     // The UI font: `--ui-font` for this run, else Settings › Appearance (applied once the
     // text system can list the installed fonts).
     let ui_font_flag = cli.ui_font.clone();

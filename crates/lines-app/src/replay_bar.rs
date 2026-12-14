@@ -38,8 +38,9 @@ pub struct Replay {
     pub note: Option<String>,
     /// A replay window opened from another (`--replay-window`): the bar's ✕ closes it.
     pub closable: bool,
-    /// ✕ was pressed once while a replay position or order was open: the next press closes.
-    pub close_armed: bool,
+    /// ✕ was pressed once with these replay positions and orders open: the next press closes
+    /// while they are the same (any change warns again).
+    pub close_armed: Option<(usize, usize)>,
 }
 
 impl Global for Replay {}
@@ -82,11 +83,16 @@ pub fn replay_window_args(path: &std::path::Path) -> Vec<std::ffi::OsString> {
     v
 }
 
-/// What ✕ does with `positions` open and `orders` working on the replay's paper accounts:
-/// close at once when nothing would be lost (or on the second press), else a note that says
-/// what is open and that ✕ again closes.
-pub fn close_step(positions: usize, orders: usize, armed: bool) -> Result<(), String> {
-    if armed || positions + orders == 0 {
+/// What ✕ does with `positions` open and `orders` working (triggers included) on the
+/// replay's paper accounts: close at once when nothing would be lost, or on a second press
+/// while the same are open (`armed`: what the first press saw); else a note that says what is
+/// open and that ✕ again closes.
+pub fn close_step(
+    positions: usize,
+    orders: usize,
+    armed: Option<(usize, usize)>,
+) -> Result<(), String> {
+    if armed == Some((positions, orders)) || positions + orders == 0 {
         return Ok(());
     }
     let words =
@@ -122,7 +128,14 @@ pub fn close(cx: &mut App) -> Result<Option<String>, &'static str> {
             .map(|a| a.id)
             .collect();
         let st = t.cache.read();
-        paper.iter().fold((0, 0), |(p, o), a| {
+        let triggers = st
+            .triggers()
+            .filter(|tr| {
+                paper.contains(&tr.account)
+                    && tr.state != lines_trading::trigger::TriggerState::Ended
+            })
+            .count();
+        paper.iter().fold((0, triggers), |(p, o), a| {
             (
                 p + st.positions_of(a).count(),
                 o + st.open_orders_of(a).count(),
@@ -136,7 +149,7 @@ pub fn close(cx: &mut App) -> Result<Option<String>, &'static str> {
         }
         Err(note) => {
             let r = cx.global_mut::<Replay>();
-            r.close_armed = true;
+            r.close_armed = Some((positions, orders));
             r.note = Some(note.clone());
             Ok(Some(note))
         }
@@ -562,10 +575,7 @@ impl ReplayBar {
                         if !s.paused && v.note.is_some() && s.seeking.is_none() {
                             v.note = None;
                             if cx.has_global::<Replay>() {
-                                let r = cx.global_mut::<Replay>();
-                                r.note = None;
-                                // ✕ warns again once the replay has moved on.
-                                r.close_armed = false;
+                                cx.global_mut::<Replay>().note = None;
                             }
                         }
                         cx.notify();
@@ -1111,16 +1121,19 @@ mod tests {
     /// order open the first press says what and the second closes.
     #[test]
     fn closing_a_replay_with_something_open_takes_a_second_press() {
-        assert_eq!(close_step(0, 0, false), Ok(()));
+        assert_eq!(close_step(0, 0, None), Ok(()));
         assert_eq!(
-            close_step(1, 0, false),
+            close_step(1, 0, None),
             Err("1 replay position open: ✕ again closes the replay".into())
         );
         assert_eq!(
-            close_step(2, 3, false),
+            close_step(2, 3, None),
             Err("2 replay positions and 3 replay orders open: ✕ again closes the replay".into())
         );
-        assert_eq!(close_step(2, 3, true), Ok(()));
+        // The second press closes while the same are open (the replay may have played on)...
+        assert_eq!(close_step(2, 3, Some((2, 3))), Ok(()));
+        // ...and warns again once something changed since the first.
+        assert!(close_step(3, 3, Some((2, 3))).is_err());
     }
 
     /// A replay window's run: the replay, its own window, no workspace saves or update checks.
