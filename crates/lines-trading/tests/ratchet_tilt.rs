@@ -451,13 +451,12 @@ fn flatten_reverse_and_cancel_all_always_work() {
 #[test]
 fn a_brackets_stop_ratchets_and_its_target_fill_ends_it() {
     let mut r = Rig::new(ratchet());
-    let ids = r
-        .cmd(Command::PlaceBracket(BracketSpec {
-            entry: Rig::spec(Side::Buy, 1, OrderKind::Market),
-            take_profit: Some(px(6004.00)),
-            stop_loss: Some(px(5996.00)),
-        }))
-        .expect("bracket");
+    r.cmd(Command::PlaceBracket(BracketSpec {
+        entry: Rig::spec(Side::Buy, 1, OrderKind::Market),
+        take_profit: Some(px(6004.00)),
+        stop_loss: Some(px(5996.00)),
+    }))
+    .expect("bracket");
     r.wait(LAT);
     r.wait(LAT);
     assert_eq!(r.position(), 1);
