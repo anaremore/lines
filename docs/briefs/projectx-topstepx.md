@@ -130,8 +130,9 @@ exactly what the session saw.
   Until the first reset or full snapshot arrives, the book is shown as building, never as a
   thin market (0030 §5).
 - **Exact parsing (0002):** arguments are kept as `&RawValue`. Prices go through
-  `PriceFormat::parse_decimal` on the raw text, and sizes through `Qty::parse_decimal`. A
-  number in exponent form, or off the grid or tick, is counted in the session's
+  the product's `PriceScale::parse_decimal` on the raw text, followed by a separate tick check
+  (`parse_decimal` checks the grid, not the tick). Sizes go through
+  `QtyFormat::parse_decimal`. A number in exponent form, or off the grid or tick, is counted in the session's
   `unrepresentable` counter and dropped. No `f64` anywhere on this path.
 - **History stitch:** the bars answer becomes `MarketEvent::History { bars, as_of }`, where
   `as_of` is the end time asked for. `HistoryComplete` follows once every page has arrived
@@ -202,8 +203,16 @@ exactly what the session saw.
 | client order id | `customTag` = a Lines-made id, unique per account (V9) |
 | order and fill events | user hub `GatewayUserOrder`, `GatewayUserTrade`, `GatewayUserPosition`, `GatewayUserAccount` |
 
-- **Idempotency:** a REST call that times out is never retried blind. The broker searches open
-  orders by `customTag` first, and only places again if none is found.
+- **Idempotency: an order is never re-placed automatically.** If an `Order/place` or
+  `Order/modify` call times out or its answer is lost:
+  1. The broker searches **every** order state by `customTag`: open, filled, canceled,
+     rejected and expired (`Order/search` over the session, not `Order/searchOpen`). A market
+     order that filled is no longer open.
+  2. If it finds the order, it adopts that state and its fills.
+  3. If the search is inconclusive (not found, or the search itself fails), the command's
+     outcome is reported as **unknown** ("order state unknown: check the venue"). The account
+     chip warns until the user hub or a later search settles it.
+  4. The trader decides whether to place again. Placing again blind could double a position.
 - **Rejections vs denials (0018):** a vendor refusal is `BrokerEvent::Rejected` with the
   vendor's words. A stage or allowlist refusal is `Broker::admit` returning `Err`, so nothing
   is sent.

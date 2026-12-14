@@ -68,7 +68,13 @@ vendor-neutral.
 Any request, REST or WebSocket, can come back with `p-ticket` and `p-time`:
 1. The **whole connection's** request queue pauses for `p-time` seconds. Nothing else is sent
    to the venue in that time.
-2. The same request is then sent again with `p-ticket` added to its body.
+2. What happens to the request that drew the penalty depends on what it is:
+   - **Order entry** (`placeorder`, `modifyorder`, `startOrderStrategy`,
+     `modifyOrderStrategy`) is **never resent**. The command is answered as denied ("venue
+     rate limit: retry in Ns"), and the trader decides again on current prices.
+   - **Reads, the sync request and ways out** (cancel, interrupt strategy, liquidate) are sent
+     again after `p-time` with `p-ticket` added to the body. A cancel arriving late is still
+     safe, because it can only reduce exposure.
 3. A response with `p-captcha` stops all automated requests. The account chip shows "venue
    asks to sign in again (rate limit)", and only a manual Connect resumes.
 4. A trader command that arrives during a pause is **denied** with "venue rate limit: retry in
@@ -105,7 +111,7 @@ tests.
 | `Modify` (bracket leg) | `orderStrategy/modifyOrderStrategy` |
 | `Cancel` | `order/cancelorder` (strategy: `orderStrategy/interruptOrderStrategy`) |
 | `Flatten` | `order/liquidateposition` |
-| client order id | `customTag50` (unique per account), checked by search before any retry |
+| client order id | `customTag50` (unique per account). A lost answer is settled by searching every order state for the tag, never by placing again; inconclusive means "order state unknown" (as in the ProjectX brief) |
 
 - **Starting `BrokerCaps`:**
 

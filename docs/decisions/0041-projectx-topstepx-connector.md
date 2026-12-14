@@ -38,16 +38,18 @@
    - speaks SignalR JSON protocol v1 over WebSocket (handshake, `0x1E` record separators,
      invocation, ping and close messages), over `tokio-tungstenite` with `rustls` and the
      `ring` provider, never native TLS;
-   - hands the session one `Text` frame per SignalR message, with the token removed;
+   - hands the session one `Text` frame per SignalR message, with the `0x1E` separator removed
+     (no frame ever holds the token);
    - runs REST calls (POST with a bearer token) for the session's `Outgoing::HttpGet` requests
      to `projectx:` pseudo-URLs, and returns each body as an `Http` frame.
 
    The session is therefore the same code live, recorded (`.lfr`) and replayed, and feeds the
    local store (0019) like Databento and Kraken.
 4. **Exact numbers (0002).** Prices and sizes arrive as JSON numbers. They are read from the
-   raw JSON text (`serde_json` `RawValue`) with the product's `PriceFormat::parse_decimal` (and
-   `Qty::parse_decimal` for sizes), never through `f64`. A
-   value off the product's grid or tick is counted and dropped, never rounded.
+   raw JSON text (`serde_json` `RawValue`) with the product's `PriceScale::parse_decimal`, then a
+   separate tick check (it doesn't check the tick), and `QtyFormat::parse_decimal` for sizes.
+   Never through `f64`. A value off the product's grid or tick is counted and dropped, never
+   rounded.
 5. **One market session per user.** If the market hub refuses a second session or replaces
    it, Lines shows that as the source's status, in plain words. It never reconnects in a loop
    that steals the session back from the trader's other app. HTTP 429 backs off on the

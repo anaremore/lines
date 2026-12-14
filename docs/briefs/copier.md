@@ -102,18 +102,30 @@ each core only its own members, with the origin attached.
 
    ```rust
    /// A group order's part for this core's own members (sent by the app's split, never by
-   /// a pane). Each member is placed exactly as `GroupPlace` places it, and its orders map
-   /// to `origin` in `group_command_of`.
+   /// a pane). Each member's order is fully resolved by the sender: its own contract and
+   /// quantity. Its orders map to `origin` in `group_command_of`.
    GroupPlaceMembers {
        origin: CommandId,          // the app's id for the whole group command
        group: String,              // for messages and the origin journal only
-       order: GroupOrder,
-       members: Vec<(AccountId, MemberSize)>,  // this core's accounts only, in group order
+       order: GroupOrder,          // the leader's (or pane's) order: kind, side, prices, brackets
+       members: Vec<MemberOrder>,  // this core's accounts only, in group order
    },
+
+   pub struct MemberOrder {
+       account: AccountId,
+       contract: ContractKey,      // after the follower's ContractMap (NQ -> MNQ)
+       qty: Qty,                   // B3's copy_qty, already whole and > 0
+   }
    ```
 
-   It is handled in `core/groups.rs` by the same per-member code as `GroupPlace` (factor out
-   the closure). A member this core doesn't hold is refused for that member alone ("not on
+   - Sizing and mapping are done **before** the command, by the app's split (pane group
+     orders) or by the copier (B4), with B3's `copy_qty`. The core never re-sizes.
+   - The core builds each member's command with `GroupOrder::for_member`, substituting the
+     member's `contract` and `qty`.
+   - **Prices with a mapped contract:** NQ and MNQ share a price grid, so prices carry over
+     unchanged. A mapping between products whose price scale or tick differs is refused when
+     the `ContractMap` is saved.
+   - The per-member checks are the same code as `GroupPlace` (factor out the closure). A member this core doesn't hold is refused for that member alone ("not on
    this venue"). Strategies may not send it (the same refusal `GroupPlace` gives).
    `GroupCancelAll` and `GroupFlatten` get `GroupCancelMembers` and `GroupFlattenMembers`
    twins the same way: never gated, as now.
@@ -123,8 +135,9 @@ each core only its own members, with the origin attached.
       core).
    2. Check the pane's `members` snapshot the way `GroupPlace` does now: refuse the whole
       command if the members changed.
-   3. Take an **origin id** from the app's own range (like the read-only denial ids,
-      `u64::MAX - n`).
+   3. Take an **origin id** from the **same** `local_ids` counter the read-only denials use
+      (`u64::MAX - n`, `trading.rs`), never a second counter, so a denial and a group command
+      can never share an id in the shared cache.
    4. Partition the members by `AccountInfo::venue` (`None` = paper).
    5. Send each part as `GroupPlaceMembers` through that venue's `ids.to_local`.
    6. Record `origin → [(venue, local command id)]` in a `GroupFanout` table.
@@ -141,6 +154,11 @@ each core only its own members, with the origin attached.
    - The merged `Event::Command` carries the union of every member's order ids.
    - It is `Err` when every member in every part was refused, so a group order never reads as
      placed when nothing was (`core/groups.rs`).
+   - **Unknown needs a type:** `MemberResult.result` and `Event::Command`'s result are
+     `Result<Vec<OrderId>, Reject>` today and can't say "unknown". Add
+     `MemberResult::pending: bool` (serde default `false`, so no migration) and an
+     `Event::GroupCommand` field `incomplete: bool`. A pending member's `result` is
+     `Ok(vec![])`, and readers must check `pending` first; it never maps to `Err`.
    - A part that doesn't answer within 5 s (a venue thread stalled or disconnected; timed on
      the passed clock, so tests use a manual clock, never sleeps) gets a per-member
      **unknown** result ("no answer from the venue yet"). It is never dropped silently, and
@@ -159,7 +177,9 @@ result. A changed member list refuses everything.
 
 ## B2. Members not listed yet
 
-`SetGroupMembers` today takes known accounts only. Change it in the **home core**:
+`SetGroupMembers` and `CreateGroup` both take known accounts only today (the same
+`group_members` check in `core/groups.rs`). Change that one check in the **home core**, so a
+group can be created with venue members directly:
 
 - the app tells it which foreign accounts exist (`TradingCore::set_foreign_accounts`, called
   by the venue watcher whenever `ACCOUNTS_EPOCH` moves);
@@ -219,9 +239,17 @@ proposed 0042) applies per follower.
   clock passed in), testable on replays (like strategies, 0025). It runs on its own thread in
   `trading.rs`, fed by the merged event stream (all venues, shared ids), and never on the UI
   thread (0012).
-  - **Fills mode (Decided (proposal) as the first mode, for cross-venue):** each leader fill
-    (`Event::Fill` on the leader) produces one `GroupPlaceMembers` market order per follower,
-    through B1's split, with `origin` = a new copy-origin id.
+  - **Fills mode (Decided (proposal) as the first mode, for cross-venue):** on each leader
+    fill (`Event::Fill` on the leader), the copier sizes from the **cumulative** position,
+    not from the fill alone:
+    1. `target = map_position(leader position after the fill)` (B5).
+    2. `owed = target − (follower position + follower copy orders still working)`.
+    3. If `owed` is whole and non-zero, it sends one `GroupPlaceMembers` market order for
+       it, through B1's split, with `origin` = a new copy-origin id. A part that isn't whole
+       yet waits for the next fill.
+
+    Example: the leader's NQ 2 at 1:2 filling as 1 + 1 gives the follower 0 after the first
+    fill (1/2 isn't whole) and 1 after the second. A fill-by-fill copy would refuse both.
   - **Working-orders mode:** leader `Place`, `Modify` and `Cancel` are mirrored. Built after
     Fills, paper → paper first.
 - **Source:** `Source::Copier(CopyGroupId)`, a new `Source` variant (`Source` is `Copy`, so it
@@ -251,7 +279,7 @@ proposed 0042) applies per follower.
 
   ```json
   {"origin":…,"at":…,"group":"…","leader_event":{"account":…,"fill":…|"order":…},
-   "follower":…,"command":…,"orders":[…],"result":"placed"|"refused"|"rejected"|"partial","reason":"…"}
+   "follower":…,"command":…,"orders":[…],"result":"placed"|"refused"|"rejected"|"partial"|"unknown","reason":"…"}
   ```
 
   `group_command_of` keeps answering from memory. After a restart the journal answers for
