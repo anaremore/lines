@@ -2722,6 +2722,8 @@ impl Setting {
                 match unit {
                     "$" => format!("${n}"),
                     "" => n,
+                    // One of them: "1 contract", "1 trade", "1 loss".
+                    u if n == "1" => format!("1 {}", singular(u)),
                     u => format!("{n} {u}"),
                 }
             }
@@ -3179,6 +3181,16 @@ pub const REMOVE_ACCOUNT_KEY: &str = "accounts.remove";
 pub const MAX_ORDER_KEY: &str = "accounts.max_order";
 /// Settings › About › Roll back (a button, decision 0031).
 pub const ROLLBACK_KEY: &str = "about.rollback";
+
+/// A number's unit for a count of one.
+pub fn singular(unit: &str) -> &str {
+    match unit {
+        "contracts" => "contract",
+        "trades" => "trade",
+        "losses" => "loss",
+        u => u,
+    }
+}
 
 /// Thousands separators: 1500 → "1,500".
 pub fn grouped(n: i64) -> String {
@@ -4199,6 +4211,9 @@ mod tests {
         );
         let pause = by_key("guard.loss_cooldown").unwrap();
         assert_eq!(pause.value_text(&Value::Number(Some(30))), "30 s");
+        let size = by_key("guard.post_loss_max_qty").unwrap();
+        assert_eq!(size.value_text(&Value::Number(Some(1))), "1 contract");
+        assert_eq!(size.value_text(&Value::Number(Some(2))), "2 contracts");
         assert_eq!(stepped(pause.kind, None, true), Some(Some(15)));
         assert_eq!(stepped(pause.kind, Some(30), true), Some(Some(45)));
     }
