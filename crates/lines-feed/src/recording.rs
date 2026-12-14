@@ -439,6 +439,53 @@ impl<R: Read> Reader<R> {
     }
 }
 
+/// A whole recording read into memory: its header and every record [`Reader::next_record`]
+/// yields, in file order (the frames share their bytes, so a copy costs nothing). A replay
+/// that jumps back replays these instead of reading the file again
+/// (`transport::index_recording`); they are exactly what the reader gives, so the session
+/// sees the same frames at the same times either way.
+#[derive(Debug)]
+pub struct Loaded {
+    pub header: Header,
+    pub records: Vec<Record>,
+    /// Records the reader skipped for a time that doesn't fit ([`wall_ms`]).
+    pub unrepresentable: u64,
+    /// The frames' bytes held.
+    pub bytes: usize,
+}
+
+/// The newest inbound frame's time and, when its frames fit in `budget` bytes, the whole
+/// recording in memory (`None` past the budget: the file is read to its end for the time
+/// anyway, holding nothing).
+pub fn load<R: Read>(
+    mut reader: Reader<R>,
+    budget: usize,
+) -> io::Result<(Option<i64>, Option<Loaded>)> {
+    let mut last: Option<i64> = None;
+    let mut records = Some(Vec::new());
+    let mut bytes = 0usize;
+    while let Some(rec) = reader.next_record()? {
+        if rec.direction == Direction::FromServer {
+            last = Some(last.map_or(rec.wall_ms, |l| l.max(rec.wall_ms)));
+        }
+        if let Some(v) = records.as_mut() {
+            bytes = bytes.saturating_add(rec.frame.data.len());
+            if bytes > budget {
+                records = None;
+            } else {
+                v.push(rec);
+            }
+        }
+    }
+    let loaded = records.map(|records| Loaded {
+        unrepresentable: reader.unrepresentable(),
+        header: reader.header,
+        records,
+        bytes,
+    });
+    Ok((last, loaded))
+}
+
 pub(crate) fn read_n<const N: usize, R: Read>(r: &mut R) -> io::Result<[u8; N]> {
     let mut b = [0u8; N];
     r.read_exact(&mut b)?;

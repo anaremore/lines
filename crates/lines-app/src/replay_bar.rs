@@ -36,9 +36,107 @@ pub struct Replay {
     pub calendar: Option<&'static SessionCalendar>,
     /// What the last jump back canceled, for the bar to show, from whichever window ran it.
     pub note: Option<String>,
+    /// A replay window opened from another (`--replay-window`): the bar's ✕ closes it.
+    pub closable: bool,
+    /// ✕ was pressed once while a replay position or order was open: the next press closes.
+    pub close_armed: bool,
 }
 
 impl Global for Replay {}
+
+/// Open the replay of `path` (a recording or a stored day) in a Lines window of its own: a
+/// separate run (`--source replay --replay <path> --replay-window`) that saves no workspace,
+/// checks for no update, finishes no data folder move and logs under `logs/replay`. This run,
+/// its live feeds and its paper or live positions and orders are untouched.
+pub fn open_in_window(path: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Couldn't start a replay: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(replay_window_args(path));
+    if let Some(logs) = crate::logs::config() {
+        cmd.env("LINES_LOG_DIR", logs.dir.join("replay"));
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't start a replay: {e}"))
+}
+
+/// The arguments of a replay window's run.
+pub fn replay_window_args(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut v: Vec<std::ffi::OsString> = [
+        "--source",
+        "replay",
+        "--speed",
+        "1",
+        "--no-update-check",
+        "--replay-window",
+        "--replay",
+    ]
+    .map(Into::into)
+    .to_vec();
+    v.push(path.as_os_str().to_owned());
+    v
+}
+
+/// What ✕ does with `positions` open and `orders` working on the replay's paper accounts:
+/// close at once when nothing would be lost (or on the second press), else a note that says
+/// what is open and that ✕ again closes.
+pub fn close_step(positions: usize, orders: usize, armed: bool) -> Result<(), String> {
+    if armed || positions + orders == 0 {
+        return Ok(());
+    }
+    let words =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let open = match (positions, orders) {
+        (p, 0) => words(p, "replay position", "replay positions"),
+        (0, o) => words(o, "replay order", "replay orders"),
+        (p, o) => format!(
+            "{} and {}",
+            words(p, "replay position", "replay positions"),
+            words(o, "replay order", "replay orders")
+        ),
+    };
+    Err(format!("{open} open: ✕ again closes the replay"))
+}
+
+/// ✕ in a replay window: quit this run (its paper accounts trade only the replay and aren't
+/// saved). With a replay position or order open, the first press only says so. `Err`: why
+/// it can't (not a replay window).
+pub fn close(cx: &mut App) -> Result<Option<String>, &'static str> {
+    let Some(r) = cx.try_global::<Replay>() else {
+        return Err("no replay is playing");
+    };
+    if !r.closable {
+        return Err("this replay was started with --replay: close the window");
+    }
+    let armed = r.close_armed;
+    let (positions, orders) = crate::trading::Trading::try_global(cx).map_or((0, 0), |t| {
+        let paper: Vec<_> = t
+            .accounts()
+            .into_iter()
+            .filter(|a| a.paper)
+            .map(|a| a.id)
+            .collect();
+        let st = t.cache.read();
+        paper.iter().fold((0, 0), |(p, o), a| {
+            (
+                p + st.positions_of(a).count(),
+                o + st.open_orders_of(a).count(),
+            )
+        })
+    });
+    match close_step(positions, orders, armed) {
+        Ok(()) => {
+            cx.quit();
+            Ok(None)
+        }
+        Err(note) => {
+            let r = cx.global_mut::<Replay>();
+            r.close_armed = true;
+            r.note = Some(note.clone());
+            Ok(Some(note))
+        }
+    }
+}
 
 /// The bar's height at 100 % UI zoom.
 pub const BAR_H_100: f32 = 36.0;
@@ -723,6 +821,54 @@ impl Render for ReplayBar {
                 }),
             );
 
+        // Open… (another recording or stored day, in a window of its own) and, in a replay
+        // window, ✕ (close it).
+        let text_button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .px_2()
+                .border_1()
+                .border_color(t.control_edge)
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(t.text_main)
+                .child(label)
+        };
+        let open = crate::tooltip::with_tip(
+            text_button("replay-open", "Open…"),
+            "Open recording",
+            Some(Command::OpenRecording),
+            &t,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                window.dispatch_action(Box::new(OpenRecording), cx);
+            }),
+        );
+        let closable = cx.try_global::<Replay>().is_some_and(|r| r.closable);
+        let close = closable.then(|| {
+            icons::button(
+                "replay-close",
+                Icon::Close,
+                "Close replay",
+                Some(Command::CloseReplay),
+                false,
+                &t,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Ok(note) = close(cx) {
+                        this.set_note(note, cx);
+                    }
+                }),
+            )
+        });
+
         div()
             .id("replay-bar")
             .h(px(bar_h()))
@@ -787,6 +933,8 @@ impl Render for ReplayBar {
                     .child(n)
             }))
             .child(go_to)
+            .child(open)
+            .children(close)
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_drag(cx)),
@@ -877,7 +1025,7 @@ impl ReplayBar {
     }
 }
 
-gpui::actions!(replay_bar, [GoTo]);
+gpui::actions!(replay_bar, [GoTo, OpenRecording]);
 
 #[cfg(test)]
 mod tests {
@@ -885,6 +1033,45 @@ mod tests {
 
     fn at(s: &str) -> UtcMillis {
         UtcMillis::parse_iso(s).unwrap()
+    }
+
+    /// ✕ in a replay window closes it at once with nothing open; with a replay position or
+    /// order open the first press says what and the second closes.
+    #[test]
+    fn closing_a_replay_with_something_open_takes_a_second_press() {
+        assert_eq!(close_step(0, 0, false), Ok(()));
+        assert_eq!(
+            close_step(1, 0, false),
+            Err("1 replay position open: ✕ again closes the replay".into())
+        );
+        assert_eq!(
+            close_step(2, 3, false),
+            Err("2 replay positions and 3 replay orders open: ✕ again closes the replay".into())
+        );
+        assert_eq!(close_step(2, 3, true), Ok(()));
+    }
+
+    /// A replay window's run: the replay, its own window, no workspace saves or update checks.
+    #[test]
+    fn a_replay_window_runs_the_replay_alone() {
+        let args = replay_window_args(std::path::Path::new("/data/recordings/x.lfr"));
+        let args: Vec<_> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--source",
+                "replay",
+                "--speed",
+                "1",
+                "--no-update-check",
+                "--replay-window",
+                "--replay",
+                "/data/recordings/x.lfr"
+            ]
+        );
     }
 
     /// Forward completes the current bar; back shows the bar before it complete, and from a

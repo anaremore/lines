@@ -759,7 +759,8 @@ fn start_recording(
 }
 
 /// The replay bar's timeline end: the last recorded frame's time, read on a helper thread
-/// (a large recording takes a while; the bar shows no end until then).
+/// (a large recording takes a while; the bar shows no end until then). A recording's records
+/// stay in memory after it (`transport::index_recording`) for the jumps back.
 fn scan_last_frame(path: PathBuf, control: Arc<replay_control::ReplayControl>) {
     let spawned = thread::Builder::new()
         .name("lines-replay-scan".into())
@@ -775,18 +776,8 @@ fn scan_last_frame(path: PathBuf, control: Arc<replay_control::ReplayControl>) {
                     Ok(last)
                 })
             } else {
-                recording::Reader::open(&path)
-                    .and_then(|mut r| {
-                        let mut last = None;
-                        while let Some(rec) = r.next_record()? {
-                            if rec.direction == recording::Direction::FromServer {
-                                let t = rec.wall_ms;
-                                last = Some(last.map_or(t, |l: i64| l.max(t)));
-                            }
-                        }
-                        Ok(last)
-                    })
-                    .map_err(anyhow::Error::from)
+                // Also keeps the recording in memory, so a jump back reads no file.
+                transport::index_recording(&path).map_err(anyhow::Error::from)
             };
             match last {
                 Ok(Some(t)) => control.set_last(UtcMillis(t)),

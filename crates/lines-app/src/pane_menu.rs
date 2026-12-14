@@ -604,6 +604,7 @@ pub fn tab_items(m: &TabMenu) -> Vec<MenuItem> {
         vec![
             MenuItem::of(Command::SaveAs, false),
             MenuItem::of(Command::Open, false),
+            MenuItem::of(Command::OpenRecording, false),
             MenuItem::sep(),
             MenuItem::of(Command::ExportDiagnostics, false),
         ],

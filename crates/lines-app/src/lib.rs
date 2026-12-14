@@ -672,6 +672,10 @@ struct Cli {
     /// Screenshot: the replay bar as it looks playing (play state shown; the time is --at).
     #[arg(long, requires = "replay_bar")]
     replay_playing: bool,
+    /// A replay opened from another Lines window (Open recording…): this run never saves the
+    /// workspace, and the replay bar's ✕ closes it.
+    #[arg(long, requires = "replay")]
+    replay_window: bool,
     /// Screenshot: required DPI scale. GPUI on Windows cannot override the monitor's DPI,
     /// so the run fails if the actual scale differs (rather than silently differing).
     #[arg(long)]
@@ -1483,6 +1487,8 @@ fn replay_setup(
         control,
         calendar,
         note: None,
+        closable: cli.replay_window,
+        close_armed: false,
     })
 }
 
@@ -2183,7 +2189,9 @@ where
     let mut data_notices = Vec::new();
     let store_prefs = if reads_user_files {
         let config = persist::config_dir();
-        data_notices = data_dir::init_from_env(config.as_deref(), interactive);
+        // A replay window leaves a data folder move to the window that opened it.
+        data_notices =
+            data_dir::init_from_env(config.as_deref(), interactive && !cli.replay_window);
         config
             .map(|d| data_dir::StorePrefs::peek(&d.join("settings.json")))
             .unwrap_or_default()
@@ -2695,7 +2703,9 @@ where
         ));
     }
     // `--instrument` and `--layout` are for this run only: don't save over the workspace.
-    let ad_hoc = instrument.is_some() || cli.layout.is_some();
+    // A replay opened from another window (`--replay-window`) leaves that window's workspace
+    // to it.
+    let ad_hoc = instrument.is_some() || cli.layout.is_some() || cli.replay_window;
     let mut autosave = !ad_hoc && dir.is_some();
     let mut doc = match (&cli.workspace, cli.layout) {
         (Some(name), _) => match &dir {
@@ -3187,6 +3197,18 @@ mod tests {
         // `--also-replay` is for screenshots only (a run that autosaves mustn't save its
         // run-only source names).
         assert!(parse(&["lines", "--also-replay", "x.lfr"]).is_err());
+        // A replay window (Open recording…) is a replay run: `--replay-window` needs one, and
+        // the arguments it is started with parse.
+        assert!(parse(&["lines", "--replay-window"]).is_err());
+        let args: Vec<String> = replay_bar::replay_window_args(std::path::Path::new("x.lfr"))
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let argv: Vec<&str> = std::iter::once("lines")
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        let cli = parse(&argv).unwrap();
+        assert!(cli.replay_window && !cli.several_sources());
         // A plain run's sources: extensions, Coinbase, Kraken, less those switched off;
         // every one off leaves none (the run then opens on the mock, limited).
         let names_with = |prefs: &[(&str, bool)], key: bool| -> Vec<String> {
