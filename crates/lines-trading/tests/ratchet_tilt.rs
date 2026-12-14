@@ -621,22 +621,15 @@ fn the_cores_own_commands_pass_the_ratchet() {
         },
     )
     .expect("a rule's cancel");
-    // Automated sources manage their own exits.
+    // A person's source, any of them, and the API acting for them, are held to it.
     let s2 = r.stop_exit(Side::Sell, 1, 5995.00);
-    r.cmd_from(
+    for src in [
+        Source::Dom,
+        Source::Hotkey,
+        Source::Palette,
+        Source::Test,
         Source::Api,
-        Command::ModifyOrder {
-            account: acct(),
-            order: s2,
-            qty: None,
-            price: Some(px(5994.00)),
-            move_bracket: false,
-        },
-    )
-    .expect("automated: its own exits");
-    r.wait(LAT);
-    // A person's source, any of them, is held to it.
-    for src in [Source::Dom, Source::Hotkey, Source::Palette, Source::Test] {
+    ] {
         let e = r
             .cmd_from(
                 src,

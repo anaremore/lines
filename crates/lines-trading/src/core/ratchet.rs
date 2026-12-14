@@ -6,9 +6,10 @@
 //!   reduce-only exit, or a plain stop of any size (a stop-and-reverse covers the position too;
 //!   counting only stops no larger than it would let one escape by growing). Each covers at
 //!   most the position.
-//! - **Whose commands**: a person's (`Origin::Manual`). Strategies, agents and the API manage
-//!   their own exits (a strategy canceling its stop to exit with a market order must not be
-//!   left with the stop working on a flat contract).
+//! - **Whose commands**: every source but the core's own (`Source::Rule`) and strategies. A
+//!   strategy acts only on its own orders (`cancel_scope`) and manages its own exits (one
+//!   canceling its stop to exit with a market order must not be left with the stop working on a
+//!   flat contract). An agent or the API acts for the person and is held to it.
 //! - **Modify**: a new trigger further from profit (lower for a long's sell stop, higher for a
 //!   short's buy stop) is refused; so is a smaller quantity that leaves the position less
 //!   covered by stops at least as tight as this one was. Breakeven, trailing and dragging
@@ -30,8 +31,7 @@ use std::collections::BTreeSet;
 use lines_core::{ContractKey, Price, Qty, UtcMillis};
 
 use super::TradingCore;
-use crate::broker::Origin;
-use crate::command::{Envelope, Reject, RejectCode};
+use crate::command::{Envelope, Reject, RejectCode, Source};
 use crate::order::{Order, OrderState, Role};
 use crate::types::{AccountId, OrderId, OrderKind, Side};
 
@@ -59,9 +59,9 @@ fn tightness(position: i64, trigger: Price) -> i64 {
 
 impl TradingCore {
     /// Whether ratchet-only stops hold for this command: the account's guardrail in force, and
-    /// a person's command (not the core's own, a fired trigger's exit, or an automated one).
+    /// not the core's own command, a fired trigger's exit or a strategy's.
     fn ratchet_on(&mut self, now: UtcMillis, env: &Envelope, account: &AccountId) -> bool {
-        if Origin::of(env.source) != Origin::Manual || self.triggers.exempt {
+        if matches!(env.source, Source::Rule | Source::Strategy(_)) || self.triggers.exempt {
             return false;
         }
         // A new trade date first: a looser setting waiting for it applies.
