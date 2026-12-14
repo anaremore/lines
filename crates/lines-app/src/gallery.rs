@@ -1102,6 +1102,47 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
         sc.chain = true;
         v.push(sc);
     }
+    // The positions pane's Orders list: a working bracket entry with its held legs, a working
+    // stop, a pending limit, beside the three positions (an option's working order too). Its
+    // row menu, narrow, light with the colorblind palette, and at 150 %.
+    let orders = format!(
+        "{three}; future ES; buy 1 @ 5990.00 bracket 8/16; sell 1 stop 5980.00; ack; buy 1 @ 5985.00"
+    );
+    for (name, quick, size, look) in [
+        ("positions-orders", true, "1400x600", "--theme dark"),
+        ("positions-orders-narrow", false, "760x520", "--theme dark"),
+        (
+            "positions-orders-light-cb",
+            false,
+            "1400x600",
+            "--theme light --palette cb",
+        ),
+        (
+            "positions-orders-zoom-150",
+            false,
+            "1400x600",
+            "--theme dark --ui-zoom 150",
+        ),
+        (
+            "positions-orders-menu",
+            false,
+            "1400x600",
+            "--theme dark --context-menu order@420,420",
+        ),
+    ] {
+        let mut a = vec![
+            "--workspace".to_owned(),
+            ws("positions-orders.json"),
+            "--size".to_owned(),
+            size.to_owned(),
+            "--paper".to_owned(),
+            orders.clone(),
+        ];
+        a.extend(args(look));
+        let mut sc = s(name, quick, CHAIN_AT, a);
+        sc.chain = true;
+        v.push(sc);
+    }
     // A trigger no pane on screen shows: the workspace says so, in the plain chain's status too.
     {
         let mut a = vec![
@@ -1823,6 +1864,20 @@ fn write_workspaces(dir: &Path) -> Result<()> {
         ),
     )
     .context("positions.json")?;
+    // The same, its positions pane on the Orders list (`positions.list`, optional).
+    std::fs::write(
+        dir.join("positions-orders.json"),
+        format!(
+            r#"{{ "version": 8, "name": "gallery", "crosshair_sync": false,
+  "windows": [ {{ "active_tab": 0, "tabs": [ {{ "focused": 1, "layout": {} }} ] }} ] }}"#,
+            positions.replacen(
+                r#""kind": "positions","#,
+                r#""kind": "positions", "positions": { "list": "orders" },"#,
+                1
+            )
+        ),
+    )
+    .context("positions-orders.json")?;
     // A chart of the same underlying, with no chain to show its triggers.
     let chart_only = chain.replacen(r#""kind": "chain""#, r#""kind": "chart""#, 1);
     std::fs::write(

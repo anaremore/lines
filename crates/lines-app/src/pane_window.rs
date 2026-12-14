@@ -89,6 +89,8 @@ fn command(cmd: Command) -> Option<Command> {
         | Command::JournalAllDates
         | Command::JournalFilter(_)
         | Command::JournalWhatIf(_) => Some(cmd),
+        // A popped-out positions pane's lists (its menu's Show and its tabs).
+        Command::PositionsShow(_) => Some(cmd),
         _ => None,
     }
 }
@@ -194,6 +196,11 @@ impl PaneWindow {
                     });
                 }
             }
+            Some(Command::PositionsShow(list)) => {
+                if let PaneHandle::Positions(p) = &self.handle {
+                    p.update(cx, |v, cx| v.set_list(list, cx));
+                }
+            }
             Some(Command::VolumeOverlay(overlay)) => {
                 if let PaneHandle::Chart(chart) = &self.handle {
                     chart.update(cx, |ch, cx| ch.place_volume(overlay, cx));
@@ -297,8 +304,11 @@ impl PaneWindow {
                 ) {
                     self.handle.focus(window, cx);
                 }
-                if let PaneHandle::Chart(chart) = &self.handle {
-                    chart.update(cx, |c, cx| c.order_command(o, cx));
+                match &self.handle {
+                    PaneHandle::Chart(chart) => chart.update(cx, |c, cx| c.order_command(o, cx)),
+                    // An order row's menu in a popped-out positions pane.
+                    PaneHandle::Positions(p) => p.update(cx, |v, cx| v.order_command(o, cx)),
+                    _ => {}
                 }
             }
             _ => {}
@@ -322,6 +332,7 @@ impl PaneWindow {
         );
         let object = match &self.handle {
             PaneHandle::Chart(chart) => chart.update(cx, |c, _| c.take_menu_object()),
+            PaneHandle::Positions(p) => p.update(cx, |v, _| v.take_menu_object()),
             _ => None,
         };
         // The right click's price is taken by this menu: no later one offers orders at it.
@@ -403,6 +414,16 @@ impl PaneWindow {
                 "Show trades on all charts",
                 Command::TradesOnAllCharts(true),
                 false,
+            ));
+            items.push(MenuItem::sep());
+        }
+        if let PaneHandle::Positions(p) = &self.handle {
+            let v = p.read(cx);
+            items.push(crate::pane_menu::positions_show(
+                &crate::pane_menu::PositionsMenu {
+                    list: v.list(),
+                    orders: v.order_count(),
+                },
             ));
             items.push(MenuItem::sep());
         }
@@ -738,6 +759,11 @@ mod tests {
             MenuObject::Drawing {
                 title: "Trend line".into(),
                 style: true,
+            },
+            MenuObject::ListedOrder {
+                id: 2,
+                title: "Limit Buy 2 @ 6010.00".into(),
+                off: None,
             },
             MenuObject::Measure {
                 show: crate::chart_draw::MeasureShow::default(),

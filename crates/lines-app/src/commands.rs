@@ -140,6 +140,9 @@ pub enum Command {
     OpenChain,
     /// Show the positions pane: focus one, else open one in a new tab.
     OpenPositions,
+    /// The positions pane's list: open positions or working orders (focusing or opening the
+    /// pane as `OpenPositions` does). No key: the palette, the pane's menu and its tabs.
+    PositionsShow(crate::wsdoc::PositionsList),
     /// Every account's guardrails and lockout state (roadmap 8b), a list in the palette's
     /// place; a row opens Settings › Accounts on its account.
     Guardrails,
@@ -960,6 +963,11 @@ pub fn label(c: Command) -> String {
         Command::OpenJournal => "Open journal".into(),
         Command::OpenChain => "Open option chain".into(),
         Command::OpenPositions => "Open positions".into(),
+        Command::PositionsShow(l) => match l {
+            crate::wsdoc::PositionsList::Positions => "Positions: show open positions",
+            crate::wsdoc::PositionsList::Orders => "Show working orders (cancel, cancel all)",
+        }
+        .into(),
         Command::Guardrails => "Trade: Guardrails and lockouts (every account)".into(),
         Command::EconCalendar => "Economic calendar: upcoming releases".into(),
         Command::StartRecording => "Start recording".into(),
@@ -1171,6 +1179,8 @@ pub fn palette() -> Vec<Command> {
         Command::OpenJournal,
         Command::OpenChain,
         Command::OpenPositions,
+        Command::PositionsShow(crate::wsdoc::PositionsList::Positions),
+        Command::PositionsShow(crate::wsdoc::PositionsList::Orders),
         Command::Guardrails,
         Command::EconCalendar,
         Command::ChainOneClick,
