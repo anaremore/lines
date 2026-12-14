@@ -118,7 +118,7 @@ enum Sent {
 const VENUE_NOTE: &str = "Paper accounts for now; venue accounts join with the cross-venue copier.";
 
 /// How long a first Delete group press waits for its second.
-const DELETE_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
+pub(crate) const DELETE_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
 /// The least time between its two presses: a double-click never deletes.
 const DELETE_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -274,6 +274,11 @@ impl GroupPage {
         }
         self.waiting = left;
         changed
+    }
+
+    /// When Delete group was last armed (its first press), if it is.
+    pub(crate) fn delete_armed_at(&self) -> Option<std::time::Instant> {
+        self.delete_armed.as_ref().map(|(_, at)| *at)
     }
 
     /// Whether Delete group on `group` waits for its second press.

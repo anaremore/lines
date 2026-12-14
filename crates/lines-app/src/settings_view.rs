@@ -1446,6 +1446,10 @@ impl SettingsWindow {
         if schema::flag_value(st, &self.facts).is_some() {
             return;
         }
+        if st.key == fonts::KEY {
+            // A font being tried ends first: what is saved here is what shows.
+            self.revert_font(cx);
+        }
         let mut before = current_prefs(cx);
         // A prop-rule change on an account without a settings entry builds on its rules in
         // force (not saved unless the change is).
@@ -1599,6 +1603,9 @@ impl SettingsWindow {
             return;
         };
         let i = entry.index;
+        if schema::all()[i].key == fonts::KEY {
+            self.revert_font(cx);
+        }
         // The setting it undoes, for its account: what is undone (or asked) is in view.
         self.show(i);
         if let (Some(then), Some(field)) = (entry.look, schema::LookField::of(schema::all()[i].key))
@@ -3903,7 +3910,20 @@ impl SettingsWindow {
 
     /// A press on the Groups page.
     pub(crate) fn groups_action(&mut self, a: crate::groups_view::Action, cx: &mut Context<Self>) {
+        let armed = self.groups.delete_armed_at();
         self.groups.press(a, cx);
+        if let Some(at) = self.groups.delete_armed_at()
+            && Some(at) != armed
+        {
+            // Delete group's second-press window: redraw when it ends.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::groups_view::DELETE_CONFIRM)
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
         cx.notify();
     }
 
