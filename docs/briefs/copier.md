@@ -133,8 +133,14 @@ each core only its own members, with the origin attached.
 3. **Merging answers:** each core answers its part with an `Event::GroupCommand`. The pump
    translates it with **`VenueIds::group_to_global`** (new: each `MemberResult.command`
    through `venue_command(tag, …)` and each order id through `ids.order(…)`), then gives it
-   to `GroupFanout`, which emits **one** merged `Event::GroupCommand { id: origin, members }`
-   once every part has answered, in the group's member order. A part that doesn't answer
+   to `GroupFanout`. Once every part has answered, `GroupFanout` emits **one** merged
+   `Event::GroupCommand { id: origin, group, results }`, in the group's member order, followed
+   by the group command's own `Event::Command { id: origin, … }`, as `group_each` does today.
+   - Each part's own `Event::Command` (its local id) is consumed by `GroupFanout` and never
+     reaches panes.
+   - The merged `Event::Command` carries the union of every member's order ids.
+   - It is `Err` when every member in every part was refused, so a group order never reads as
+     placed when nothing was (`core/groups.rs`). A part that doesn't answer
    within 5 s (a venue thread stalled or disconnected) is filled with a per-member "no answer
    from the venue" result, never dropped silently. A late answer still updates the orders it
    names.
@@ -214,22 +220,32 @@ proposed 0042) applies per follower.
   - **Working-orders mode:** leader `Place`, `Modify` and `Cancel` are mirrored. Built after
     Fills, paper → paper first.
 - **Source:** `Source::Copier(CopyGroupId)`, a new `Source` variant (`Source` is `Copy`, so it
-  carries a small id the copier assigns to each copy group, not the group's name). It is automated, so it is held
-  to a **copier gate** in the core, like `strategy_gate.rs` and `agent_gate.rs`:
+  carries a small id the copier assigns to each copy group, not the group's name). It is
+  automated, so it is held to a **copier gate** in the core, like `strategy_gate.rs` and
+  `agent_gate.rs`:
   - paper followers are always allowed;
-  - venue Sim followers need the owner's switch;
+  - venue followers need the owner's switch, and only on accounts that venue's own stage
+    admits (for TopstepX, class Practice only, never just `Simulated`: decision 0041 §6);
   - live followers need the live gate (0023) and a per-follower "copy to live" confirmation.
 
-  Only the owner enables live copying. Flatten and Cancel all on a copy group stay ungated.
+  Only the owner enables live copying. A **person's** Flatten and Cancel all on a copy group
+  (`Source::Dom`, `Chart`, `Hotkey` or `Palette`) stay ungated, as for every group now. The
+  copier's own flatten (B6's `PauseAndFlatten`) is `Source::Copier` and is held to this gate.
 
 ## B5. Origin journal, drift and "Match leader"
 
-- **Origin journal:** an append-only file `copier/origins.jsonl` beside the trading file. It
-  is written through `versioned` (a new saved format, so tier B with a migration test from
-  v1 onward). One record per follower action:
+- **Origin journal:** an append-only file `copier/origins.jsonl` beside the trading file, in the
+  trade journal's pattern (`docs/invariants.md`, trade journal):
+  - a header line `{"copier_origins":1}`;
+  - a torn last line is dropped on read and cut before appending;
+  - a newer version is left alone and not written;
+  - pruning rewrites the kept records to a temporary file beside it and renames it in.
+
+  It is a new saved format (tier B). A migration test comes with its first version bump, not
+  before. One record per follower action:
 
   ```json
-  {"v":1,"origin":…,"at":…,"group":"…","leader_event":{"account":…,"fill":…|"order":…},
+  {"origin":…,"at":…,"group":"…","leader_event":{"account":…,"fill":…|"order":…},
    "follower":…,"command":…,"orders":[…],"result":"placed"|"refused"|"rejected"|"partial","reason":"…"}
   ```
 
@@ -237,7 +253,10 @@ proposed 0042) applies per follower.
   orders the core no longer holds. Records are pruned after 30 trade dates. Account ids stay
   in the user's own data directory and are never logged.
 - **Drift** (pure, `copier::drift`): for each follower and contract,
-  `expected = copy_qty(leader_position, …)` (signed) and `drift = expected − follower_position`.
+  `expected = map_position(leader_position, …)` and `drift = expected − follower_position`.
+  - `map_position` is B3's formula without the "above zero" condition: signed, and 0 for a flat
+    leader. That makes "leader flat, follower long" a drift that Match leader closes.
+  - `copy_qty` (orders) keeps requiring a whole number above zero.
   - Unknown (not zero) when the leader's or the follower's venue isn't connected, or its
     positions aren't known yet.
   - A leader position that doesn't map to a whole number reads "can't mirror exactly", never
@@ -260,12 +279,18 @@ Purpose: no copied runner trade pushes a follower's day past its firm's consiste
   - `of`: `ProfitTarget` or `TotalProfit`;
   - `on_reach`: `Pause` | `PauseAndFlatten`.
 - **Today's figure** `D` = the follower's realized + open P&L for the current trade date, fees
-  included. That is exactly what `RuleTracker` already reports for the daily loss, so it comes
-  from the account's `RuleStatus` and isn't computed a second time.
+  included.
+  - `RuleTracker` computes this for the daily loss, but `RuleStatus` doesn't expose it, and
+    `daily_loss_left` is `None` without a daily loss limit.
+  - So this adds an optional `RuleStatus::today: Option<Money>` (always filled when a preset
+    applies), computed once in `RuleTracker`, not again in the copier.
 - **Base** `B`:
   - `ProfitTarget`: the preset's `profit_target`. Conservative, because a payout needs total
     ≥ target.
-  - `TotalProfit`: `max(profit_target, total profit so far + D)`.
+  - `TotalProfit`: `max(profit_target, balance + open P&L − start balance)`. That total already
+    includes today, so `D` is not added again.
+  - No `profit_target` in the preset: the policy can't be switched on for that follower, and
+    Settings says why.
 - **Trigger**, exact in `Money` (i128): `D × 100 ≥ pct × B`. Then:
   - `Pause`: the follower stops receiving new **entries** for the rest of the trade date. Exits
     and bracket legs of copies already open still follow the leader, so a pause never strands
@@ -304,8 +329,9 @@ inventing a fractional contract.
   tier.
 - **Exact arithmetic:** `C × 100 ≥ min_pct × A` in `Money` (i128).
 - **Tests:** each boundary, a step down while a position is open (no trim), step up only at
-  the date change, an end-of-day drawdown mode (the cushion moves at the close only), and a
-  locked threshold (the cushion stops shrinking).
+  the date change, an end-of-day drawdown mode (the threshold moves at the close only), and a
+  locked threshold (the threshold stops trailing up; the cushion still shrinks as equity
+  falls).
 
 ## B8. UI (needs an HTML mock shown to the owner first)
 

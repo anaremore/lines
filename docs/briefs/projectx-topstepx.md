@@ -21,7 +21,7 @@ planning thread. Don't code around it.
 | V5 | Hubs are `…/hubs/market` and `…/hubs/user`, using SignalR JSON protocol v1 with the token as `access_token` on the URL. | Slice 1 |
 | V6 | How the market hub treats a second session for the same user (the notice name reported as `GatewayMarketDataReplaced`, or a close). | Slice 2 |
 | V7 | Rate limits: `History/retrieveBars` (reported 50 per 30 s) and everything else (reported 200 per 60 s); a limit hit answers HTTP 429. | Slices 2, 4 |
-| V8 | Accounts carry an explicit simulated or practice marker, and its exact field name and values. | Slice 4 (account kinds) |
+| V8 | Accounts carry an explicit simulated marker, and a field that tells **practice** apart from **combine (evaluation)** and **funded**. Record the exact field names and values. | Slice 4 (account kinds); stage 2 stays closed without the practice field |
 | V9 | `Order/place` accepts a per-account unique `customTag`, and the user hub echoes it. | Slice 5 (idempotency) |
 | V10 | Bracket fields on `Order/place` (stop-loss and take-profit in ticks): whether the venue holds them after the client disconnects, and whether one leg's fill cancels or shrinks the other. | Slice 6 (`server_brackets`, `oco`) |
 
@@ -169,11 +169,15 @@ exactly what the session saw.
   - `Live` when the marker says otherwise;
   - `Unknown` when the field is missing or has a value Lines doesn't know.
 
-  Unknown is treated as live (0006), and **combine or evaluation accounts are never inferred
-  from their names.**
+  Unknown is treated as live (0006).
+- **Account class** (connector-internal, shown in the label's section): Practice, Evaluation,
+  Funded or Unknown, from the explicit venue field V8 finds, **never from names**. `Simulated`
+  alone never admits a stage 2 order, because a combine may also be simulated money at the
+  venue.
 - `tradable`:
   - `Err("observe only")` in stage 1;
-  - in stage 2, `Err("practice accounts only")` for any account that isn't `Simulated`;
+  - in stage 2, `Err("practice accounts only")` for any account whose class isn't Practice
+    (Unknown included). Without V8's practice field, stage 2 can't be turned on;
   - `Err("the venue says this account can't trade")` when the venue reports it can't;
   - stage 3 is ok only for accounts on the live allowlist.
 - `label` reveals only what the owner chooses (default: the account's display name with its
@@ -241,7 +245,7 @@ account label (not id), contract, stage, request, the venue's answer, and timest
 | Stage | What is sent | Who turns it on |
 |-------|--------------|-----------------|
 | 1 Observe (default) | Nothing. Accounts, orders, positions and fills are read. | On by default once the key is set |
-| 2 TopstepX Practice | Orders only to `Simulated` accounts | Owner (tier C: first order to a venue) |
+| 2 TopstepX Practice | Orders only to accounts whose class is Practice (never Evaluation, Funded or Unknown, even when `Simulated`) | Owner (tier C: first order to a venue) |
 | 3 Evaluation and funded | Orders to allowlisted accounts only. Needs a typed `LIVE` confirmation and contract alignment (0024: pane contract = resolver = venue contract id, exact). Switching from Practice to Live locks entry until confirmed again. | Owner only, in the app; agents never |
 
 Flatten and Cancel all work in stages 2 and 3, for the accounts that stage covers.

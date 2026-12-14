@@ -3,8 +3,8 @@
 **Status:** Proposed (drafted 2026-12-14 for the owner; not accepted, nothing built)
 
 **Context:**
-- Topstep accounts have been reachable only through TopstepX since 2025-07-07 (ROADMAP "Vendor
-  access status"), so the Rithmic path (decision 0014) never reaches a Topstep account.
+- New Topstep accounts have been TopstepX-only since 2025-07-07 (ROADMAP "Vendor access
+  status"), so the Rithmic path (decision 0014) doesn't reach them.
 - TopstepX runs on ProjectX. As reported to the planning thread, ProjectX narrowed to serving
   TopstepX alone in February 2026. Its **Gateway API** is a REST API plus two SignalR hubs
   (user and market).
@@ -45,21 +45,28 @@
    The session is therefore the same code live, recorded (`.lfr`) and replayed, and feeds the
    local store (0019) like Databento and Kraken.
 4. **Exact numbers (0002).** Prices and sizes arrive as JSON numbers. They are read from the
-   raw JSON text (`serde_json` `RawValue`) with `Price::parse_decimal`, never through `f64`. A
+   raw JSON text (`serde_json` `RawValue`) with the product's `PriceFormat::parse_decimal` (and
+   `Qty::parse_decimal` for sizes), never through `f64`. A
    value off the product's grid or tick is counted and dropped, never rounded.
 5. **One market session per user.** If the market hub refuses a second session or replaces
    it, Lines shows that as the source's status, in plain words. It never reconnects in a loop
    that steals the session back from the trader's other app. HTTP 429 backs off on the
    server's terms.
 6. **Execution is a `BrokerExtension` with the 0023 safety rules, adapted:**
-   - **Account kinds fail closed:** practice and combine accounts are `AccountKind::Simulated`
-     only when the venue says so explicitly. Everything else is `Live`, and an account the
-     venue doesn't describe is `Unknown`, which is treated as live.
+   - **Account kinds fail closed:** an account is `AccountKind::Simulated` only when the venue
+     says so explicitly. Everything else is `Live`, and an account the venue doesn't describe
+     is `Unknown`, which is treated as live.
+   - **Account class, separate from kind:** each account also gets a class (Practice,
+     Evaluation, Funded or Unknown), taken only from an explicit venue field, never from its
+     name. Combines may well be simulated money at the venue, so `Simulated` alone never
+     admits an order in stage 2. Stage 2 needs the class to be Practice. If the venue has no
+     field that marks practice specifically, stage 2 stays closed, and practice accounts wait
+     for stage 3's gate.
    - **Startup reconciliation:** accounts, open orders, positions and fills are rebuilt from the
      venue before an account is listed (`BrokerCaps::external_fills` contract).
    - **Staged enablement**, each stage a separate owner go:
      1. **Observe:** read only; no order message is ever sent. The default.
-     2. **TopstepX Practice:** order entry on accounts the venue marks as practice.
+     2. **TopstepX Practice:** order entry only on accounts whose class is Practice.
      3. **Evaluation (combine) and funded accounts:** behind the 0023 live gate (allowlist,
         typed confirmation, contract alignment per 0024, audit log). Funded accounts are real
         money to the trader.
@@ -72,8 +79,8 @@
    it. Lines draws it, as for every connector.
 
 **Alternatives considered:**
-- **Wait for Rithmic to reach Topstep.** Rejected: Topstep left Rithmic for new accounts, and
-  that isn't coming back.
+- **Wait for Rithmic to reach Topstep.** Rejected: new Topstep accounts aren't on Rithmic, and
+  nothing announced says that will change.
 - **Route TopstepX orders through Sierra Chart (0023).** Rejected: Sierra doesn't connect to
   TopstepX accounts, and a second hop adds a failure point to every order.
 - **Use a SignalR client crate.** Not ruled out, but the protocol subset Lines needs (JSON
@@ -88,6 +95,7 @@
 - The ROADMAP's vendor-access section and milestone 12 gain a ProjectX line when this is
   accepted. Owner only: the API subscription and any vendor agreement.
 - `docs/known-gaps.md` keeps stating that no TopstepX path exists until the connector ships.
-- Decision 0018's cross-source warning badge is not needed here: the account's own data is the
-  default.
+- Decision 0018's cross-source warning badge isn't needed while a pane uses ProjectX's own
+  data, which is the default. A pane that pairs a ProjectX account with another source gets
+  the badge proposed in 0042 §3.
 - The full engineering plan is in `docs/briefs/projectx-topstepx.md`.

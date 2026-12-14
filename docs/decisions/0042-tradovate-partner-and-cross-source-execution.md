@@ -27,10 +27,14 @@ accepted, it reverses the ROADMAP row "Not planned: Tradovate".
 
 1. **Stage A: apply for the vendor partnership (owner action).** The owner applies to
    NinjaTrader Group's OAuth vendor partner program. The partner credentials (`cid`, `sec`)
-   live only in the private `lines-connectors` repo's build secrets. They are never in the
-   public repo, a log, a recording or a screenshot (0010, 0014, 0020). A partner secret
-   compiled into a public binary would protect nothing, so the official build loads it from
-   its build environment, as the other vendor material is (0020).
+   are never in the public repo, a log, a recording or a screenshot (0010, 0014, 0020).
+   - A secret shipped inside any distributed binary can be extracted, official builds
+     included, so Lines doesn't pretend otherwise.
+   - **Preferred:** a public-client OAuth flow (authorization code with PKCE, no `sec` in the
+     app), if the vendor offers one.
+   - **Otherwise:** the owner decides, with the vendor, whether a `sec` embedded in the
+     official build (from the private repo's build secrets) is acceptable under the partner
+     terms, knowing it is extractable. That is a tier C call.
 2. **Stage B: execution only, in parallel.** A private `tradovate` `BrokerExtension` (orders,
    accounts, positions, fills) **with no Tradovate market data**. Its accounts trade on a
    separate data source the trader already has (Databento, Rithmic, or another connector).

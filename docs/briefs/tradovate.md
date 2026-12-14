@@ -21,9 +21,12 @@ vendor-neutral.
 
 - The owner applies to NinjaTrader Group's OAuth partner program and handles the agreement,
   fees and review. Agents draft text only if asked.
-- If it is granted: `cid` and `sec` are build-time secrets of the official build
-  (`lines-connectors` CI secret, or a local file outside every repo). They are never in this
-  repo, a log, a recording, a screenshot or an issue.
+- If it is granted: `cid` and, only if the vendor requires one, `sec` are never in this repo,
+  a log, a recording, a screenshot or an issue.
+  - Preferred: a PKCE public-client flow with no `sec` in the app.
+  - If a `sec` is required, it comes from the private repo's build secrets and is
+    **extractable from the shipped binary**. Whether that is acceptable is the owner's call
+    with the vendor (0042 §1).
 - The OAuth flow opens the system browser to the vendor's authorize URL. The redirect comes
   back to a loopback listener on `127.0.0.1` with a random port and a PKCE verifier if the
   vendor supports one. The resulting tokens go in the OS keychain (`FieldKind::Secret`
@@ -39,8 +42,8 @@ vendor-neutral.
   - `environment`: `FieldKind::Choice(&["demo", "live"])`, default `demo`.
 
   Live is also gated by the stage (below), not by this field alone.
-- **After Stage A:** a Sign in action (`ActionKind::Connect`) runs the OAuth flow instead. The
-  username and password fields go away.
+- **After Stage A:** a Sign in button runs the OAuth flow instead, and the username and
+  password fields go away.
 - `plan()`: "Orders only: prices from <the pane's source>".
 
 ### WebSocket protocol (private `tradovate/src/ws.rs`, pure framer plus fuzz target)
@@ -54,8 +57,9 @@ vendor-neutral.
   Authorize first: `authorize\n0\n\n<accessToken>`.
 - **Responses** in `a[...]` carry `{"i": requestId, "s": status, "d": data}`. Events carry
   `{"e": "props" | "shutdown" | …, "d": …}`.
-- **Heartbeat:** the client sends `[]` every 2.5 s (`Timing::keepalive_every`). No server
-  frame for 10 s means the connection is dead.
+- **Heartbeat:** the client sends `[]` every 2.5 s from the connector's own task (brokers have
+  no `Timing`; that is a `SourceExtension` setting). No server frame for 10 s means the
+  connection is dead.
 - **Request ids** are a per-connection counter. Each pending id maps to its waiting operation,
   and an answer to an unknown id is counted and ignored.
 
@@ -140,7 +144,13 @@ data.
    `Broker::contract_of(&ContractKey) -> Option<ContractCheck>` (default `None`: no check
    possible, so a live order is blocked and a Sim order gets a warning).
 5. **Price sanity:** see 0042 §3.
-6. **Tests:** pure functions for the badge decision and alignment, plus a screenshot of the
+6. **Broker card actions:** `BrokerExtension` has no actions, Test or Connect/Disconnect
+   today (those are `SourceExtension`'s). The Sign in, Test and Connect/Disconnect buttons
+   need an additive `fn actions(&self) -> Vec<SourceAction>` and
+   `fn run_action(&self, key: &str) -> Result<String>` on `BrokerExtension` (defaults: none),
+   mirroring the source's. They ship with `own_source` and `contract_of` in one public PR,
+   with its `lines-connectors` companion.
+7. **Tests:** pure functions for the badge decision and alignment, plus a screenshot of the
    badge on dark and light, standard and colorblind palettes, with the gallery entry.
 
 ## Slices
@@ -155,7 +165,8 @@ data.
 
 ## Surfaces checklist
 
-- **Entry points:** the Connections card (fields or Sign in, Test, Connect and Disconnect),
+- **Entry points:** the Connections card (fields, plus Sign in, Test, Connect and Disconnect
+  once the broker-actions addition in item 6 lands),
   the account list section "Tradovate · Demo" or "· Live", the palette's account switch.
 - **Panes:** chart, DOM, T&S, popped-out windows, narrow widths (the badge's short form
   "prices: DB"), hidden tabs.
