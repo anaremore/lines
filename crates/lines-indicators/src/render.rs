@@ -140,6 +140,49 @@ pub fn build_columns(
     }
 }
 
+/// Fill `out` (at most its capacity: never allocates) with a moving average's columns for the
+/// visible bars (`crate::ma`): one per bar that has a value, each joining the bar before, at
+/// the bar's own value (any timeframe; tick, volume, range and seconds bars included). Returns
+/// the last column's bar time and value (`None`: no column).
+pub fn build_ma_columns(
+    spec: &crate::ma::MaSpec,
+    bars: BarsView<'_>,
+    vp: &Viewport,
+    out: &mut Vec<Column>,
+) -> Option<(UtcMillis, f64)> {
+    out.clear();
+    let range = vp.visible_range(bars.len());
+    if range.is_empty() {
+        return None;
+    }
+    let half = (vp.bar_px * 0.5) as f32;
+    let mut prev: Option<usize> = None;
+    let mut last = None;
+    crate::ma::scan(spec, bars.bars, range.start, range.end, |i, v| {
+        if out.len() == out.capacity() {
+            return;
+        }
+        let x = vp.index_to_x(i as f64) as f32;
+        let y = vp.price_to_y(v) as f32;
+        out.push(Column {
+            left: x - half,
+            right: x + half,
+            y,
+            up: [y; 3],
+            down: [y; 3],
+            approx: false,
+            joins: prev.is_some_and(|p| p + 1 == i),
+            vwap: v,
+            sd: 0.0,
+            starts: false,
+            from: None,
+        });
+        prev = Some(i);
+        last = Some((bars.bars[i].time, v));
+    });
+    last
+}
+
 /// Point `k` begins its run: the first point, or the one before it is another run's.
 fn starts_run(points: &[Point], k: usize) -> bool {
     k == 0 || points[k - 1].period != points[k].period

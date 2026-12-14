@@ -1560,6 +1560,10 @@ impl ChartView {
                 ["external", i, rest @ ..] => {
                     Some((StudyRef::External(i.parse().ok()?), n(rest.first())))
                 }
+                ["ma", i, rest @ ..] => Some((StudyRef::Ma(i.parse().ok()?), n(rest.first()))),
+                ["session", i, rest @ ..] => {
+                    Some((StudyRef::Session(i.parse().ok()?), n(rest.first())))
+                }
                 ["profile", rest @ ..] => Some((StudyRef::Profile, n(rest.first()))),
                 ["footprint", rest @ ..] => Some((StudyRef::Footprint, n(rest.first()))),
                 ["levels", id, rest @ ..] => {
@@ -1691,6 +1695,10 @@ impl ChartView {
                     ss::read(c.style(), &ss::VOLUME).to_vec(),
                     None,
                 )
+            }
+            StudyRef::Ma(i) | StudyRef::Session(i) => {
+                let (title, defs, looks) = ss::line_study_parts(set.indicators.get(*i)?)?;
+                (title, defs, looks, None)
             }
             StudyRef::External(i) => {
                 let c = set.indicators.get(*i)?;
@@ -7462,10 +7470,8 @@ impl ChartView {
             return;
         };
         let r = match c {
-            C::CumDelta { .. } => StudyRef::Delta(i),
-            C::Volume { .. } => StudyRef::Volume(i),
-            C::External { .. } => StudyRef::External(i),
-            C::Vwap { .. } => return,
+            C::Vwap { .. } | C::Ma { .. } | C::SessionLevels { .. } => return,
+            c => crate::study_menu::study_ref(i, c),
         };
         let cmd = match b {
             LowerButton::Close => StudyCmd::Remove,
@@ -10844,7 +10850,15 @@ fn prepare_studies(
     for l in layers {
         l.prepare(d, bars, vp);
     }
-    studies.prepare(bars, d.profiles.footprint(), &*levels, vp, max_columns);
+    let base = d.series.bars();
+    studies.prepare(
+        bars,
+        base,
+        d.profiles.footprint(),
+        &*levels,
+        vp,
+        max_columns,
+    );
     // Placed by price before the scene; its VWAP-relative columns now, on the final time
     // axis.
     levels.columns(bars, vp);

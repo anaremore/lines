@@ -34,8 +34,8 @@ pub fn removed_text(name: &str, scope: &StudyScope) -> String {
 }
 
 /// A study named on the command line (screenshots: `--legend-hover`, `--context-menu
-/// study:SPEC`): `vwap:N`, `volume:N`, `delta:N`, `external:N` (its index in the chart's
-/// list), `profile`, `footprint` or `levels:ID`.
+/// study:SPEC`): `vwap:N`, `volume:N`, `delta:N`, `external:N`, `ma:N`, `session:N` (its
+/// index in the chart's list), `profile`, `footprint` or `levels:ID`.
 pub fn study_spec(s: &str) -> Result<StudyRef, String> {
     let n = |v: &str| {
         v.parse::<usize>()
@@ -46,12 +46,15 @@ pub fn study_spec(s: &str) -> Result<StudyRef, String> {
         Some(("volume", i)) => StudyRef::Volume(n(i)?),
         Some(("delta", i)) => StudyRef::Delta(n(i)?),
         Some(("external", i)) => StudyRef::External(n(i)?),
+        Some(("ma", i)) => StudyRef::Ma(n(i)?),
+        Some(("session", i)) => StudyRef::Session(n(i)?),
         Some(("levels", id)) if !id.is_empty() => StudyRef::Levels(id.to_owned()),
         None if s == "profile" => StudyRef::Profile,
         None if s == "footprint" => StudyRef::Footprint,
         _ => {
             return Err(format!(
-                "{s}: expected vwap:N, volume:N, delta:N, external:N, profile, footprint or levels:ID"
+                "{s}: expected vwap:N, volume:N, delta:N, external:N, ma:N, session:N, profile, \
+                 footprint or levels:ID"
             ));
         }
     })

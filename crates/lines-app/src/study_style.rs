@@ -129,6 +129,60 @@ pub const VWAP: [PartDef; 3] = [
 /// The band fill's own translucency (`VWAP_FILL` at 100 %).
 pub const VWAP_FILL_ALPHA: f32 = 0.24;
 
+/// A moving average: its line only (palette color index and width in the config, as a
+/// VWAP's). Drawn through the VWAP's path, so its looks are [`vwap_looks`] (no bands).
+pub const MA: [PartDef; 1] = [VWAP[VWAP_LINE]];
+
+pub const SESSION_PRIOR: usize = 0;
+pub const SESSION_OVERNIGHT: usize = 1;
+pub const SESSION_OPEN: usize = 2;
+pub const SESSION_RANGE: usize = 3;
+/// A session level group's default: the theme's text color (the one color that reads as no
+/// meaning in every theme and palette: none warns in the editor, tested), 1 px unless `width`,
+/// in its own line type.
+const fn level_line(line: LineType, width: u8) -> PartStyle {
+    PartStyle::Line(LineStyle {
+        color: Color::Own,
+        line,
+        width,
+        opacity: 100,
+    })
+}
+
+/// Session levels: one line look per group, told apart by line type, never by color alone
+/// (prior day solid, overnight dashed, opens dotted and heavier, the opening range dash-dot),
+/// all in the theme's text color by default; their tags name each level in words.
+pub const SESSION: [PartDef; 4] = [
+    part(
+        "prior",
+        "Prior day",
+        level_line(LineType::Solid, 1),
+        true,
+        own("Theme", OwnToken::Text),
+    ),
+    part(
+        "overnight",
+        "Overnight",
+        level_line(LineType::Dashed, 1),
+        true,
+        own("Theme", OwnToken::Text),
+    ),
+    part(
+        "open",
+        "Opens",
+        level_line(LineType::Dotted, 2),
+        true,
+        own("Theme", OwnToken::Text),
+    ),
+    part(
+        "range",
+        "Opening range",
+        level_line(LineType::DashDot, 1),
+        true,
+        own("Theme", OwnToken::Text),
+    ),
+];
+
 pub const DELTA_UP: usize = 0;
 pub const DELTA_DOWN: usize = 1;
 pub const DELTA: [PartDef; 2] = [
@@ -540,10 +594,12 @@ pub fn vwap_px(width: u8) -> f32 {
     }
 }
 
-/// A VWAP's looks: its line's palette color and width from the config, the rest saved.
+/// A VWAP's (or a moving average's) looks: its line's palette color and width from the
+/// config, the rest saved.
 pub fn vwap_looks(c: &IndicatorConfig) -> [Look; 3] {
     let mut looks = read(c.style(), &VWAP);
-    if let IndicatorConfig::Vwap { color, display, .. } = c
+    if let IndicatorConfig::Vwap { color, display, .. } | IndicatorConfig::Ma { color, display, .. } =
+        c
         && let PartStyle::Line(l) = &mut looks[VWAP_LINE].style
     {
         if !matches!(l.color, Color::Custom(_)) {
@@ -554,11 +610,29 @@ pub fn vwap_looks(c: &IndicatorConfig) -> [Look; 3] {
     looks
 }
 
-/// Restyle a VWAP: a palette line color goes to the config's `color`, the width to its
-/// `width` (what older builds read), everything else to its saved parts.
+/// The style editor's title, parts and looks for a moving average or session levels (`None`:
+/// another kind).
+pub fn line_study_parts(c: &IndicatorConfig) -> Option<(String, &'static [PartDef], Vec<Look>)> {
+    match c {
+        IndicatorConfig::Ma { spec, .. } => {
+            Some((spec.name(), &MA, vwap_looks(c)[..MA.len()].to_vec()))
+        }
+        IndicatorConfig::SessionLevels { style, .. } => Some((
+            "Session levels".to_owned(),
+            &SESSION,
+            read(style, &SESSION).to_vec(),
+        )),
+        _ => None,
+    }
+}
+
+/// Restyle a VWAP (or a moving average, whose looks are its line's only): a palette line
+/// color goes to the config's `color`, the width to its `width` (what older builds read),
+/// everything else to its saved parts.
 pub fn set_vwap(c: &mut IndicatorConfig, looks: &[Look]) {
     let mut looks: Vec<Look> = looks.to_vec();
-    if let IndicatorConfig::Vwap { color, display, .. } = c
+    if let IndicatorConfig::Vwap { color, display, .. } | IndicatorConfig::Ma { color, display, .. } =
+        c
         && let Some(PartStyle::Line(l)) = looks.get_mut(VWAP_LINE).map(|l| &mut l.style)
     {
         if let Color::Palette(i) = l.color {

@@ -1637,3 +1637,49 @@ fn a_hover_only_type_says_so_in_its_editor() {
     assert_eq!(note("Other"), None);
     assert!(HOVER_ONLY_NOTE.chars().count() <= 60 && !HOVER_ONLY_NOTE.contains('\n'));
 }
+
+/// Session levels' default looks warn about nothing in any theme or palette (they are neutral
+/// colors, told apart by line type); a moving average's editor has its line only.
+#[test]
+fn session_level_defaults_warn_about_nothing() {
+    let themes = crate::theme::Theme::all();
+    let ctxs: Vec<_> = themes.iter().map(crate::theme::Theme::study_ctx).collect();
+    let looks = Look::defaults(&SESSION);
+    let mut e = editor("Session levels".into(), &SESSION, &looks, None);
+    for (tab, def) in SESSION.iter().enumerate() {
+        e.select_tab(tab);
+        let w = e.warnings(&ctxs);
+        assert!(
+            w.is_empty(),
+            "{}: {:?}",
+            def.title,
+            w.iter().map(|w| w.text.clone()).collect::<Vec<_>>()
+        );
+    }
+    let types: Vec<_> = SESSION
+        .iter()
+        .map(|d| match d.style {
+            PartStyle::Line(l) => l.line,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        types,
+        [
+            LineType::Solid,
+            LineType::Dashed,
+            LineType::Dotted,
+            LineType::DashDot
+        ],
+        "each group its own line type"
+    );
+    let ma = IndicatorConfig::Ma {
+        spec: lines_indicators::MaSpec::default(),
+        color: 2,
+        display: Default::default(),
+        style: Default::default(),
+    };
+    let (title, defs, looks) = line_study_parts(&ma).unwrap();
+    assert_eq!((title.as_str(), defs.len(), looks.len()), ("EMA 20", 1, 1));
+    assert_eq!(looks[0].color(), Color::Palette(2));
+}

@@ -748,8 +748,8 @@ struct Cli {
     #[arg(long, requires = "screenshot")]
     hover_header: bool,
     /// Screenshot: the focused chart's legend row for this study shows its buttons as if the
-    /// pointer were over it: `vwap:N`, `volume:N`, `delta:N`, `external:N` (the study's index
-    /// on the chart), `profile`, `footprint` or `levels:ID`.
+    /// pointer were over it: `vwap:N`, `volume:N`, `delta:N`, `external:N`, `ma:N`,
+    /// `session:N` (the study's index on the chart), `profile`, `footprint` or `levels:ID`.
     #[arg(long, requires = "screenshot", value_parser = legend::study_spec_arg)]
     legend_hover: Option<String>,
     /// Screenshot: set a plugin's setting as typed, `ID.KEY=VALUE` (repeatable): a refused
@@ -944,8 +944,9 @@ struct Cli {
     /// Screenshot: render with the studies menu open: `open`, or `edit:STUDY` for that
     /// study's editor, or `style:STUDY[:TAB]` for the style editor on its parts (tab 0 =
     /// first), or `drop:STUDY:GROUP` for its editor with that setting's list open (`Anchor`,
-    /// `Bands`, `Mode`, `Label`, `Grouping`, `Kinds`). STUDY: `vwap:N`, `delta:N`, `volume:N`,
-    /// `profile`, `footprint`, `levels:ID`.
+    /// `Bands`, `Mode`, `Label`, `Grouping`, `Kinds`, `Average`, `Length`, `Source`, `Show`,
+    /// `Range`). STUDY: `vwap:N`, `delta:N`, `volume:N`, `ma:N`, `session:N`, `profile`,
+    /// `footprint`, `levels:ID`.
     #[arg(long, requires = "screenshot")]
     studies_menu: Option<String>,
     /// Screenshot: the footer as if recording for SECS seconds (REC, the time, Stop recording).
@@ -1026,6 +1027,19 @@ struct Cli {
     /// In the app: Studies… (Ctrl+I) › Add › Volume.
     #[arg(long, value_parser = parse_volume, num_args = 0..=1, default_missing_value = "pane")]
     volume: Option<lines_indicators::VolumeSpec>,
+    /// Add a moving average to the first chart (repeatable): `KIND:LENGTH` with KIND `ema`,
+    /// `sma` or `wma` and LENGTH 1 to 500 bars, optionally `:hl2` or `:hlc3` for its source
+    /// (the close by default). E.g. `--ma ema:20 --ma sma:200`. In the app: Studies… (Ctrl+I) ›
+    /// Add › Moving average.
+    #[arg(long, value_parser = parse_ma)]
+    ma: Vec<lines_indicators::MaSpec>,
+    /// Add session levels to the first chart: every group (prior day high/low/close, overnight
+    /// high/low, the opens, the opening range) with a 15-minute range, or only the groups
+    /// listed, comma separated: `prior`, `overnight`, `open`, `range`, and `or5`, `or15` or
+    /// `or30` for the range's minutes. E.g. `--session-levels prior,range,or5`. In the app:
+    /// Studies… (Ctrl+I) › Add › Session levels.
+    #[arg(long, value_parser = parse_session_levels, num_args = 0..=1, default_missing_value = "all")]
+    session_levels: Option<lines_indicators::SessionLevelsSpec>,
     /// The first chart's timeframe: 1m 2m 3m 5m 10m 15m 30m 1h 2h 4h 1d 1w (a bare number is
     /// minutes; bars align to the product's session open), or bars built from counted trades
     /// (reset at each session open): tick `500t` (100t 233t 500t 1000t 2000t, any 1t to
@@ -1206,6 +1220,73 @@ fn parse_volume(s: &str) -> Result<lines_indicators::VolumeSpec, String> {
                     ));
                 }
             },
+        }
+    }
+    Ok(v)
+}
+
+fn parse_ma(s: &str) -> Result<lines_indicators::MaSpec, String> {
+    use lines_indicators::{MaKind, MaSource, MaSpec};
+    let mut parts = s.split(':').map(str::trim);
+    let kind = match parts.next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "ema" => MaKind::Ema,
+        "sma" => MaKind::Sma,
+        "wma" => MaKind::Wma,
+        k => return Err(format!("unknown moving average {k:?} (ema, sma, wma)")),
+    };
+    let length = match parts.next() {
+        None => MaSpec::default().length,
+        Some(n) => n
+            .parse::<u16>()
+            .ok()
+            .filter(|n| (1..=MaSpec::MAX_LEN).contains(n))
+            .ok_or_else(|| format!("length {n:?}: 1 to {}", MaSpec::MAX_LEN))?,
+    };
+    let source = match parts.next().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("close") => MaSource::Close,
+        Some("hl2") => MaSource::Hl2,
+        Some("hlc3") | Some("typical") => MaSource::Hlc3,
+        Some(o) => return Err(format!("unknown source {o:?} (close, hl2, hlc3)")),
+    };
+    if parts.next().is_some() {
+        return Err("expected KIND:LENGTH[:SOURCE], e.g. ema:20".into());
+    }
+    Ok(MaSpec {
+        kind,
+        length,
+        source,
+    })
+}
+
+fn parse_session_levels(s: &str) -> Result<lines_indicators::SessionLevelsSpec, String> {
+    use lines_indicators::{LevelGroup, SessionLevelsSpec};
+    let mut v = SessionLevelsSpec::default();
+    let opts: Vec<String> = s
+        .split(',')
+        .map(|o| o.trim().to_ascii_lowercase())
+        .filter(|o| !o.is_empty() && o != "all")
+        .collect();
+    // Groups named: only those (a range length alone keeps every group).
+    if opts.iter().any(|o| !o.starts_with("or")) {
+        for g in LevelGroup::ALL {
+            v.set(g, false);
+        }
+    }
+    for o in &opts {
+        match o.as_str() {
+            "prior" => v.prior = true,
+            "overnight" => v.overnight = true,
+            "open" => v.open = true,
+            "range" => v.range = true,
+            "or5" => v.range_min = 5,
+            "or15" => v.range_min = 15,
+            "or30" => v.range_min = 30,
+            o => {
+                return Err(format!(
+                    "unknown session levels option {o:?} (prior, overnight, open, range, or5, \
+                     or15, or30)"
+                ));
+            }
         }
     }
     Ok(v)
@@ -2380,6 +2461,22 @@ where
                             style: Default::default(),
                         }),
                 )
+                .chain(cli.ma.iter().enumerate().map(|(i, spec)| {
+                    // Colors after the VWAPs' (never two lines the same).
+                    lines_indicators::IndicatorConfig::Ma {
+                        spec: *spec,
+                        color: ((cli.vwap.len() + i) % 4) as u8,
+                        display: Default::default(),
+                        style: Default::default(),
+                    }
+                }))
+                .chain(cli.session_levels.map(|spec| {
+                    lines_indicators::IndicatorConfig::SessionLevels {
+                        spec,
+                        display: Default::default(),
+                        style: Default::default(),
+                    }
+                }))
                 .collect(),
             profile: ProfileConfig {
                 mode: match cli.profile {
@@ -2958,6 +3055,32 @@ mod tests {
         assert_eq!(parse_volume("avg50").unwrap().average_len, 50);
         assert!(parse_volume("avg0").is_err());
         assert!(parse_volume("bars").is_err());
+    }
+
+    #[test]
+    fn moving_average_and_session_level_flags_parse() {
+        use lines_indicators::{MaKind, MaSource};
+        let m = parse_ma("ema:20").unwrap();
+        assert_eq!(
+            (m.kind, m.length, m.source),
+            (MaKind::Ema, 20, MaSource::Close)
+        );
+        let m = parse_ma("SMA:200:hl2").unwrap();
+        assert_eq!(
+            (m.kind, m.length, m.source),
+            (MaKind::Sma, 200, MaSource::Hl2)
+        );
+        assert_eq!(parse_ma("wma").unwrap().length, 20);
+        assert!(parse_ma("ema:0").is_err() && parse_ma("ema:501").is_err());
+        assert!(parse_ma("hma:9").is_err() && parse_ma("ema:9:open").is_err());
+        let all = parse_session_levels("all").unwrap();
+        assert_eq!(all, lines_indicators::SessionLevelsSpec::default());
+        let some = parse_session_levels("prior,range,or5").unwrap();
+        assert!(some.prior && some.range && !some.overnight && !some.open);
+        assert_eq!(some.range_minutes(), 5);
+        let or30 = parse_session_levels("or30").unwrap();
+        assert!(or30.prior && or30.overnight && or30.range_min == 30);
+        assert!(parse_session_levels("weekly").is_err());
     }
 
     #[test]

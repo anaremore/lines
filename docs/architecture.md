@@ -49,6 +49,8 @@ cargo test --release -p lines-app --lib -- --ignored dom_click_latency_budget --
 #   --tick-continuous: tick, volume, range and seconds bars run across sessions (no reset at the session open; a saved mode wins).
 # VWAP: --vwap eth|rth|week|month|anchor@TIME, optional bands after a slash ("eth/1,2,3", quoted in PowerShell); repeatable; first chart; also in screenshots. Ctrl+I in the app.
 # Volume: --volume (plain bars in a lower pane) or --volume color,avg20,split,overlay (any of them); first chart; also in screenshots. Studies… › Add › Volume in the app.
+# Moving average: --ma ema:20 (KIND ema|sma|wma, LENGTH 1-500, optional :hl2 or :hlc3 source); repeatable; first chart; also in screenshots. Studies… › Add › Moving average in the app.
+# Session levels: --session-levels (every group, 15-minute opening range) or --session-levels prior,overnight,open,range,or5|or15|or30 (only those groups); first chart. Studies… › Add › Session levels in the app.
 LINES_SIERRA_DATA="C:\SierraChart\SierraChart - Apex\Data" cargo test -p lines-sierra -- --ignored   # real Sierra data, ~1 min
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings   # includes screenshot + vendor-cqg

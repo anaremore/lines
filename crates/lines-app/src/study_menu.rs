@@ -1,6 +1,6 @@
 //! The studies menu (Ctrl+I, the chart's "Studies…", the palette): one place for everything
-//! drawn on a chart: VWAPs, cumulative delta, Volume, the footprint, the volume profile and external
-//! level sources. Pure (no GPUI):
+//! drawn on a chart: VWAPs, moving averages, session levels, cumulative delta, Volume, the
+//! footprint, the volume profile and external level sources. Pure (no GPUI):
 //! the chart renders [`StudyMenu::items`] and feeds keys and clicks back as [`MenuCmd`]s.
 //!
 //! - **On this chart:** each study with a hide toggle (eye) and an editor (gear). The editor
@@ -16,7 +16,8 @@
 
 use lines_core::{Bar, Viewport};
 use lines_indicators::{
-    Bands, DeltaReset, DeltaSpec, IndicatorConfig, Reset, VolumeSpec, VwapSpec,
+    Bands, DeltaReset, DeltaSpec, IndicatorConfig, LevelGroup, MaKind, MaSource, MaSpec, Reset,
+    SessionLevelsSpec, VolumeSpec, VwapSpec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +68,10 @@ pub enum StudyRef {
     Volume(usize),
     /// An external series study at this index of the indicators.
     External(usize),
+    /// A moving average at this index of the indicators.
+    Ma(usize),
+    /// Session levels at this index of the indicators.
+    Session(usize),
     Footprint,
     Profile,
     Levels(String),
@@ -92,6 +97,16 @@ pub enum StudyAction {
     AddExternal(String, String),
     /// Set Volume `index`'s options.
     SetVolume(usize, VolumeSpec),
+    /// Add a moving average (several per chart; the next free color).
+    AddMa(MaSpec),
+    /// Set moving average `index`'s options.
+    SetMa(usize, MaSpec),
+    /// Set moving average `index`'s length (a typed "Custom…" one; kept in range).
+    SetMaLength(usize, u16),
+    /// Add session levels; one per chart (adding again shows the one there).
+    AddSessionLevels,
+    /// Set session levels `index`'s options.
+    SetSessionLevels(usize, SessionLevelsSpec),
     SetDeltaReset(usize, DeltaReset),
     AddFootprint(FootprintMode),
     SetFootprintMode(FootprintMode),
@@ -141,9 +156,10 @@ fn next_color(set: &StudySet) -> u8 {
         .indicators
         .iter()
         .filter_map(|c| match c {
-            IndicatorConfig::Vwap { color, .. } => Some(*color),
+            IndicatorConfig::Vwap { color, .. } | IndicatorConfig::Ma { color, .. } => Some(*color),
             IndicatorConfig::CumDelta { .. }
             | IndicatorConfig::Volume { .. }
+            | IndicatorConfig::SessionLevels { .. }
             | IndicatorConfig::External { .. } => None,
         })
         .collect();
@@ -174,16 +190,33 @@ impl StudySet {
             } => Some((spec, color, display)),
             IndicatorConfig::CumDelta { .. }
             | IndicatorConfig::Volume { .. }
+            | IndicatorConfig::Ma { .. }
+            | IndicatorConfig::SessionLevels { .. }
             | IndicatorConfig::External { .. } => None,
+        }
+    }
+
+    /// A line drawn in the plot (a VWAP or a moving average): its display.
+    fn line_display(&mut self, i: usize) -> Option<&mut lines_indicators::Display> {
+        match self.indicators.get_mut(i)? {
+            IndicatorConfig::Vwap { display, .. } | IndicatorConfig::Ma { display, .. } => {
+                Some(display)
+            }
+            _ => None,
         }
     }
 
     fn delta(&mut self, i: usize) -> Option<&mut DeltaSpec> {
         match self.indicators.get_mut(i)? {
             IndicatorConfig::CumDelta { spec, .. } => Some(spec),
-            IndicatorConfig::Vwap { .. }
-            | IndicatorConfig::Volume { .. }
-            | IndicatorConfig::External { .. } => None,
+            _ => None,
+        }
+    }
+
+    fn ma(&mut self, i: usize) -> Option<&mut MaSpec> {
+        match self.indicators.get_mut(i)? {
+            IndicatorConfig::Ma { spec, .. } => Some(spec),
+            _ => None,
         }
     }
 
@@ -281,6 +314,48 @@ impl StudySet {
                     spec.average_len = spec.average_len.clamp(1, VolumeSpec::MAX_LEN);
                 }
             }
+            StudyAction::AddMa(spec) => {
+                let color = next_color(self);
+                self.indicators.push(IndicatorConfig::Ma {
+                    spec: *spec,
+                    color,
+                    display: Default::default(),
+                    style: Default::default(),
+                });
+            }
+            StudyAction::SetMa(i, v) => {
+                if let Some(spec) = self.ma(*i) {
+                    *spec = *v;
+                    spec.length = spec.length.clamp(1, MaSpec::MAX_LEN);
+                }
+            }
+            StudyAction::SetMaLength(i, n) => {
+                if let Some(spec) = self.ma(*i) {
+                    spec.length = (*n).clamp(1, MaSpec::MAX_LEN);
+                }
+            }
+            StudyAction::AddSessionLevels => {
+                // One per chart: adding again shows the one there.
+                match self
+                    .indicators
+                    .iter_mut()
+                    .find(|c| matches!(c, IndicatorConfig::SessionLevels { .. }))
+                {
+                    Some(c) => c.display_mut().hidden = false,
+                    None => self.indicators.push(IndicatorConfig::SessionLevels {
+                        spec: SessionLevelsSpec::default(),
+                        display: Default::default(),
+                        style: Default::default(),
+                    }),
+                }
+            }
+            StudyAction::SetSessionLevels(i, v) => {
+                if let Some(IndicatorConfig::SessionLevels { spec, .. }) =
+                    self.indicators.get_mut(*i)
+                {
+                    *spec = *v;
+                }
+            }
             StudyAction::SetDeltaReset(i, reset) => {
                 if let Some(spec) = self.delta(*i) {
                     spec.reset = *reset;
@@ -297,6 +372,8 @@ impl StudySet {
                 StudyRef::Vwap(i)
                 | StudyRef::Delta(i)
                 | StudyRef::Volume(i)
+                | StudyRef::Ma(i)
+                | StudyRef::Session(i)
                 | StudyRef::External(i) => {
                     if let Some(c) = self.indicators.get_mut(*i) {
                         let d = c.display_mut();
@@ -311,6 +388,8 @@ impl StudySet {
                 StudyRef::Vwap(i)
                 | StudyRef::Delta(i)
                 | StudyRef::Volume(i)
+                | StudyRef::Ma(i)
+                | StudyRef::Session(i)
                 | StudyRef::External(i) => {
                     if *i < self.indicators.len() {
                         self.indicators.remove(*i);
@@ -346,7 +425,9 @@ impl StudySet {
                 }
             }
             StudyAction::SetColor(i, c) => {
-                if let Some(cfg @ IndicatorConfig::Vwap { .. }) = self.indicators.get_mut(*i) {
+                if let Some(cfg @ (IndicatorConfig::Vwap { .. } | IndicatorConfig::Ma { .. })) =
+                    self.indicators.get_mut(*i)
+                {
                     // A theme color replaces a custom one (the style editor's line color).
                     let mut looks = study_style::vwap_looks(cfg);
                     if let crate::style_editor::PartStyle::Line(l) =
@@ -358,7 +439,7 @@ impl StudySet {
                 }
             }
             StudyAction::SetWidth(i, w) => {
-                if let Some((.., d)) = self.vwap(*i) {
+                if let Some(d) = self.line_display(*i) {
                     d.width = (*w).clamp(1, 4);
                 }
             }
@@ -392,6 +473,18 @@ impl StudySet {
                 StudyRef::Volume(i) => {
                     if let Some(c @ IndicatorConfig::Volume { .. }) = self.indicators.get_mut(*i) {
                         study_style::write(c.style_mut(), &study_style::VOLUME, looks);
+                    }
+                }
+                StudyRef::Ma(i) => {
+                    if let Some(c @ IndicatorConfig::Ma { .. }) = self.indicators.get_mut(*i) {
+                        study_style::set_vwap(c, looks);
+                    }
+                }
+                StudyRef::Session(i) => {
+                    if let Some(c @ IndicatorConfig::SessionLevels { .. }) =
+                        self.indicators.get_mut(*i)
+                    {
+                        study_style::write(c.style_mut(), &study_style::SESSION, looks);
                     }
                 }
                 StudyRef::External(i) => {
@@ -435,6 +528,8 @@ impl StudySet {
             StudyRef::Vwap(i)
             | StudyRef::Delta(i)
             | StudyRef::Volume(i)
+            | StudyRef::Ma(i)
+            | StudyRef::Session(i)
             | StudyRef::External(i) => *i,
             StudyRef::Footprint | StudyRef::Profile | StudyRef::Levels(_) => return None,
         };
@@ -444,6 +539,8 @@ impl StudySet {
             (StudyRef::Vwap(_), IndicatorConfig::Vwap { .. })
                 | (StudyRef::Delta(_), IndicatorConfig::CumDelta { .. })
                 | (StudyRef::Volume(_), IndicatorConfig::Volume { .. })
+                | (StudyRef::Ma(_), IndicatorConfig::Ma { .. })
+                | (StudyRef::Session(_), IndicatorConfig::SessionLevels { .. })
                 | (StudyRef::External(_), IndicatorConfig::External { .. })
         );
         if !kind_ok {
@@ -488,6 +585,11 @@ impl StudySet {
                     Some(IndicatorConfig::External { .. })
                 )
             }
+            StudyRef::Ma(i) => matches!(self.indicators.get(*i), Some(IndicatorConfig::Ma { .. })),
+            StudyRef::Session(i) => matches!(
+                self.indicators.get(*i),
+                Some(IndicatorConfig::SessionLevels { .. })
+            ),
             StudyRef::Footprint => self.footprint.mode != FootprintMode::Off,
             StudyRef::Profile => self.profile.mode != ProfileMode::Off,
             StudyRef::Levels(_) => true,
@@ -501,6 +603,8 @@ impl StudySet {
                 StudyRef::Vwap(i)
                 | StudyRef::Delta(i)
                 | StudyRef::Volume(i)
+                | StudyRef::Ma(i)
+                | StudyRef::Session(i)
                 | StudyRef::External(i) => legend_lists(&self.indicators[*i]),
                 StudyRef::Footprint | StudyRef::Profile | StudyRef::Levels(_) => true,
             }
@@ -512,6 +616,8 @@ impl StudySet {
             StudyRef::Vwap(i)
             | StudyRef::Delta(i)
             | StudyRef::Volume(i)
+            | StudyRef::Ma(i)
+            | StudyRef::Session(i)
             | StudyRef::External(i) => self.indicators.get(*i).is_some_and(|c| c.display().hidden),
             StudyRef::Footprint => self.footprint.hidden,
             StudyRef::Profile => self.profile.hidden,
@@ -525,6 +631,8 @@ impl StudySet {
             StudyRef::Vwap(i)
             | StudyRef::Delta(i)
             | StudyRef::Volume(i)
+            | StudyRef::Ma(i)
+            | StudyRef::Session(i)
             | StudyRef::External(i) => {
                 let mut c = self.indicators.get(*i)?.clone();
                 c.display_mut().hidden = false;
@@ -563,6 +671,13 @@ impl StudySet {
                         IndicatorConfig::CumDelta { spec: b, .. },
                     ) => a == b,
                     (IndicatorConfig::Volume { .. }, IndicatorConfig::Volume { .. }) => true,
+                    (IndicatorConfig::Ma { spec: a, .. }, IndicatorConfig::Ma { spec: b, .. }) => {
+                        a == b
+                    }
+                    (
+                        IndicatorConfig::SessionLevels { .. },
+                        IndicatorConfig::SessionLevels { .. },
+                    ) => true,
                     (
                         IndicatorConfig::External { spec: a, .. },
                         IndicatorConfig::External { spec: b, .. },
@@ -573,9 +688,9 @@ impl StudySet {
                     Some(o) => o.display_mut().hidden = false,
                     None => {
                         let mut c = c.clone();
-                        // A VWAP takes the next free color here (never two the same).
-                        if let IndicatorConfig::Vwap { color, .. } = &mut c
-                            && self.indicators.iter().any(|o| matches!(o, IndicatorConfig::Vwap { color: k, .. } if k == color))
+                        // A line takes the next free color here (never two the same).
+                        if let IndicatorConfig::Vwap { color, .. } | IndicatorConfig::Ma { color, .. } = &mut c
+                            && self.indicators.iter().any(|o| matches!(o, IndicatorConfig::Vwap { color: k, .. } | IndicatorConfig::Ma { color: k, .. } if k == color))
                         {
                             *color = next_color(self);
                         }
@@ -611,6 +726,11 @@ pub fn short_name(
         StudyRef::Vwap(_) => "VWAP".into(),
         StudyRef::Delta(_) => "Cumulative delta".into(),
         StudyRef::Volume(_) => "Volume".into(),
+        StudyRef::Ma(i) => match set.indicators.get(*i) {
+            Some(IndicatorConfig::Ma { spec, .. }) => spec.name(),
+            _ => "the moving average".into(),
+        },
+        StudyRef::Session(_) => "Session levels".into(),
         StudyRef::External(i) => set
             .indicators
             .get(*i)
@@ -900,6 +1020,8 @@ pub struct Opt {
 pub enum CustomTo {
     ProfileGrouping,
     FootprintGrouping,
+    /// Moving average `index`'s length (1–500 bars).
+    MaLength(usize),
 }
 
 /// A footprint's imbalance ratio's most (%), and its least volume's most: − / + stop there.
@@ -912,6 +1034,14 @@ pub const MAX_GROUPING: u32 = 10_000;
 impl CustomTo {
     /// The command for typed `text`, if it is a whole number of ticks in range.
     pub fn cmd(self, text: &str) -> Option<MenuCmd> {
+        if let CustomTo::MaLength(i) = self {
+            let n = text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|n| (1..=MaSpec::MAX_LEN).contains(n))?;
+            return Some(MenuCmd::Set(StudyAction::SetMaLength(i, n)));
+        }
         let g = text
             .trim()
             .parse::<u32>()
@@ -920,6 +1050,7 @@ impl CustomTo {
         Some(MenuCmd::Set(match self {
             CustomTo::ProfileGrouping => StudyAction::SetProfileGrouping(Some(g)),
             CustomTo::FootprintGrouping => StudyAction::SetFootprintGrouping(Some(g)),
+            CustomTo::MaLength(_) => return None,
         }))
     }
 }
@@ -951,6 +1082,9 @@ fn drop_kind(r: &StudyRef, group: &str) -> Option<(bool, Option<CustomTo>)> {
         | (StudyRef::Levels(_), "Kinds") => (true, None),
         (StudyRef::Profile, "Grouping") => (false, Some(CustomTo::ProfileGrouping)),
         (StudyRef::Footprint, "Grouping") => (false, Some(CustomTo::FootprintGrouping)),
+        (StudyRef::Ma(i), "Length") => (false, Some(CustomTo::MaLength(*i))),
+        (StudyRef::Ma(_), "Average" | "Source") | (StudyRef::Session(_), "Range") => (false, None),
+        (StudyRef::Session(_), "Show") => (true, None),
         _ => return None,
     })
 }
@@ -1090,6 +1224,32 @@ pub fn volume_label(v: &VolumeSpec) -> String {
     s
 }
 
+/// A moving average's row: "EMA 20", "SMA 50 HL2".
+pub fn ma_label(spec: &MaSpec) -> String {
+    spec.name()
+}
+
+/// Session levels' row: the groups shown and the opening range's length.
+pub fn session_label(spec: &SessionLevelsSpec) -> String {
+    let mut s = "Session levels".to_owned();
+    if spec.range {
+        s.push_str(&format!(" · OR {}m", spec.range_minutes()));
+    }
+    s
+}
+
+/// The reference of indicator `i` (its kind's).
+pub fn study_ref(i: usize, c: &IndicatorConfig) -> StudyRef {
+    match c {
+        IndicatorConfig::Vwap { .. } => StudyRef::Vwap(i),
+        IndicatorConfig::CumDelta { .. } => StudyRef::Delta(i),
+        IndicatorConfig::Volume { .. } => StudyRef::Volume(i),
+        IndicatorConfig::External { .. } => StudyRef::External(i),
+        IndicatorConfig::Ma { .. } => StudyRef::Ma(i),
+        IndicatorConfig::SessionLevels { .. } => StudyRef::Session(i),
+    }
+}
+
 /// The Add catalog: `(label, command)`.
 fn catalog(input: &MenuInput) -> Vec<(String, MenuCmd)> {
     let set = |a| MenuCmd::Set(a);
@@ -1112,6 +1272,35 @@ fn catalog(input: &MenuInput) -> Vec<(String, MenuCmd)> {
         set(StudyAction::AddVwap(Reset::Monthly)),
     ));
     v.push(("VWAP · from a bar…".into(), MenuCmd::BeginAnchor(None)));
+    // Moving averages: the common ones (any kind and length in the editor); several per chart.
+    for (kind, length) in [
+        (MaKind::Ema, 9),
+        (MaKind::Ema, 20),
+        (MaKind::Sma, 50),
+        (MaKind::Sma, 200),
+        (MaKind::Wma, 20),
+    ] {
+        let spec = MaSpec {
+            kind,
+            length,
+            source: MaSource::Close,
+        };
+        v.push((
+            format!("Moving average · {}", spec.name()),
+            set(StudyAction::AddMa(spec)),
+        ));
+    }
+    if !input
+        .set
+        .indicators
+        .iter()
+        .any(|c| matches!(c, IndicatorConfig::SessionLevels { display, .. } if !display.hidden))
+    {
+        v.push((
+            "Session levels · prior day, overnight, opens, opening range".into(),
+            set(StudyAction::AddSessionLevels),
+        ));
+    }
     if !input
         .set
         .indicators
@@ -1358,6 +1547,143 @@ fn controls_of(input: &MenuInput, r: &StudyRef, out: &mut Vec<Item>) {
                 Swatch::None,
                 set(StudyAction::ToggleLabel(i)),
             );
+        }
+        StudyRef::Ma(i) => {
+            let Some(
+                c @ IndicatorConfig::Ma {
+                    spec,
+                    color,
+                    display,
+                    ..
+                },
+            ) = input.set.indicators.get(*i)
+            else {
+                return;
+            };
+            let (i, m) = (*i, *spec);
+            let with = |f: &dyn Fn(&mut MaSpec)| {
+                let mut n = m;
+                f(&mut n);
+                set(StudyAction::SetMa(i, n))
+            };
+            for k in MaKind::ALL {
+                c!(
+                    "Average",
+                    k.label().into(),
+                    m.kind == k,
+                    Swatch::None,
+                    with(&|n| n.kind = k),
+                );
+            }
+            for len in MaSpec::PRESETS {
+                c!(
+                    "Length",
+                    format!("{len}"),
+                    m.period() == usize::from(len),
+                    Swatch::None,
+                    with(&|n| n.length = len),
+                );
+            }
+            // A typed one ("Custom…"): listed, in force.
+            if !MaSpec::PRESETS.iter().any(|&p| usize::from(p) == m.period()) {
+                c!(
+                    "Length",
+                    format!("{}", m.period()),
+                    true,
+                    Swatch::None,
+                    with(&|_| {}),
+                );
+            }
+            for src in MaSource::ALL {
+                c!(
+                    "Source",
+                    src.label().into(),
+                    m.source == src,
+                    Swatch::None,
+                    with(&|n| n.source = src),
+                );
+            }
+            // A custom line color (the style editor's) selects none of the theme colors.
+            let custom = matches!(vwap_swatch(c), Swatch::Custom(_));
+            for k in 0..4u8 {
+                c!(
+                    "Color",
+                    format!("{}", k + 1),
+                    *color == k && !custom,
+                    Swatch::Study(k),
+                    set(StudyAction::SetColor(i, k)),
+                );
+            }
+            for (w, name) in [(1u8, "Thin"), (2, "Normal"), (3, "Thick"), (4, "Heavy")] {
+                c!(
+                    "Width",
+                    name.into(),
+                    display.width == w,
+                    Swatch::None,
+                    set(StudyAction::SetWidth(i, w)),
+                );
+            }
+            c!(
+                "Label",
+                "Show in legend".into(),
+                display.label,
+                Swatch::None,
+                set(StudyAction::ToggleLabel(i)),
+            );
+        }
+        StudyRef::Session(i) => {
+            let Some(IndicatorConfig::SessionLevels { spec, display, .. }) =
+                input.set.indicators.get(*i)
+            else {
+                return;
+            };
+            let (i, v) = (*i, *spec);
+            let with = |f: &dyn Fn(&mut SessionLevelsSpec)| {
+                let mut n = v;
+                f(&mut n);
+                set(StudyAction::SetSessionLevels(i, n))
+            };
+            for g in LevelGroup::ALL {
+                // Overnight only where the product has RTH (an overnight session before it).
+                if g == LevelGroup::Overnight && !input.has_rth {
+                    continue;
+                }
+                c!(
+                    "Show",
+                    g.label().into(),
+                    v.shows(g),
+                    Swatch::None,
+                    with(&|n| n.set(g, !v.shows(g))),
+                );
+            }
+            if v.range {
+                for m in SessionLevelsSpec::RANGES {
+                    c!(
+                        "Range",
+                        format!("{m} min"),
+                        v.range_minutes() == m,
+                        Swatch::None,
+                        with(&|n| n.range_min = m),
+                    );
+                }
+            }
+            c!(
+                "Label",
+                "Show in legend".into(),
+                display.label,
+                Swatch::None,
+                set(StudyAction::ToggleLabel(i)),
+            );
+            // Where every study label on the chart goes (its tags follow it).
+            for p in crate::levels_layer::LabelPlace::ALL {
+                c!(
+                    "Level labels",
+                    p.label().into(),
+                    input.set.levels.label_place == p,
+                    Swatch::None,
+                    set(StudyAction::SetLabelPlace(p)),
+                );
+            }
         }
         StudyRef::External(i) => {
             let Some(IndicatorConfig::External { display, .. }) = input.set.indicators.get(*i)
@@ -1816,6 +2142,18 @@ impl StudyMenu {
                 IndicatorConfig::Volume { spec, display, .. } => studies.push((
                     StudyRef::Volume(i),
                     volume_label(spec),
+                    Swatch::None,
+                    display.hidden,
+                )),
+                IndicatorConfig::Ma { spec, display, .. } => studies.push((
+                    StudyRef::Ma(i),
+                    ma_label(spec),
+                    vwap_swatch(c),
+                    display.hidden,
+                )),
+                IndicatorConfig::SessionLevels { spec, display, .. } => studies.push((
+                    StudyRef::Session(i),
+                    session_label(spec),
                     Swatch::None,
                     display.hidden,
                 )),
