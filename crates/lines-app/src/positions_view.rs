@@ -217,7 +217,7 @@ impl PositionsView {
         let product = lines_feed::catalog::get(r.contract.product);
         crate::pane_menu::MenuObject::ListedOrder {
             id: r.id.0,
-            title: model::order_title(r, product.as_ref()),
+            title: format!("{} · {}", model::order_title(r, product.as_ref()), r.name),
             off: self.cancel_reason(r),
         }
     }
@@ -265,10 +265,7 @@ impl PositionsView {
         let orders = model::order_rows(&st, &self.accounts, self.filter.as_ref());
         // Cancel all's question is about the orders it counted: a list that changed under it
         // asks again rather than cancel one that came in since.
-        if self.cancel_confirm
-            && (orders.len() != self.orders.len()
-                || orders.iter().zip(&self.orders).any(|(a, b)| a.id != b.id))
-        {
+        if self.cancel_confirm && !model::same_orders(&self.orders, &orders) {
             self.cancel_confirm = false;
         }
         self.orders = orders;
@@ -448,7 +445,10 @@ impl PositionsView {
         }
         if open.is_empty() {
             if off.is_empty() {
-                self.note = Some("No working orders to cancel".to_owned());
+                self.note = Some(match rows {
+                    [r] => format!("{}: no longer open", Self::order_label(r)),
+                    _ => "No working orders to cancel".to_owned(),
+                });
             }
             return;
         }
@@ -1414,7 +1414,11 @@ impl PositionsView {
         }
         // Not measured yet (the first frame): every column, until the width is known.
         let cols = if self.width > 0.0 {
-            model::order_cols_at(self.width, crate::zoom::get())
+            model::order_cols_at(
+                self.width,
+                crate::zoom::get(),
+                model::many_accounts(&self.orders),
+            )
         } else {
             OrderCol::ALL.to_vec()
         };
@@ -1506,7 +1510,10 @@ impl Render for PositionsView {
                             let z = crate::zoom::get();
                             if before <= 0.0
                                 || model::shown_at(before, z) != model::shown_at(w, z)
-                                || model::order_cols_at(before, z) != model::order_cols_at(w, z)
+                                || model::order_cols_at(before, z, true)
+                                    != model::order_cols_at(w, z, true)
+                                || model::order_cols_at(before, z, false)
+                                    != model::order_cols_at(w, z, false)
                             {
                                 // Other columns fit: drawn again with them.
                                 v.seen_revision = u64::MAX;

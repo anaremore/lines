@@ -1640,6 +1640,10 @@ impl WindowView {
                 };
                 if let Some((p, PaneState::Detached)) = first(self) {
                     p.update(cx, |v, cx| v.set_list(list, cx));
+                    notice(
+                        format!("{}: shown in the positions pane's own window", list.label()),
+                        cx,
+                    );
                     return;
                 }
                 self.open_panel(PaneKind::Positions, window, cx);

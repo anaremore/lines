@@ -738,8 +738,7 @@ pub fn order_title(r: &OrderRow, product: Option<&Product>) -> String {
 /// Why this list can't cancel the order (`None`: it can): an unresolved one has no known
 /// state to cancel.
 pub fn cancel_off(r: &OrderRow) -> Option<&'static str> {
-    (r.status == OrderStatus::Unresolved)
-        .then_some("unresolved: no answer from the broker yet; check the order there")
+    (r.status == OrderStatus::Unresolved).then_some("no answer from the broker yet; check it there")
 }
 
 /// A row's Cancel: the DOM's and the chart's own cancel for that order.
@@ -754,6 +753,19 @@ pub fn cancel(r: &OrderRow) -> Command {
 /// touched).
 pub fn cancel_all(rows: &[OrderRow]) -> Vec<Command> {
     rows.iter().map(cancel).collect()
+}
+
+/// Whether the rows list more than one account (the Orders columns keep Account then).
+pub fn many_accounts(rows: &[OrderRow]) -> bool {
+    rows.windows(2)
+        .any(|w| w[0].account != w[1].account || w[0].badge != w[1].badge)
+}
+
+/// Whether Cancel all's question still stands: it is about the orders it counted, so a list
+/// that changed under it (one came in, ended or moved) drops it rather than cancel one sent
+/// since.
+pub fn same_orders(asked: &[OrderRow], now: &[OrderRow]) -> bool {
+    asked.len() == now.len() && asked.iter().zip(now).all(|(a, b)| a.id == b.id)
 }
 
 /// `3 orders`, `1 order`.
@@ -808,12 +820,12 @@ impl OrderCol {
     pub fn width(self) -> f32 {
         match self {
             OrderCol::Symbol => 132.0,
-            OrderCol::Account => 140.0,
+            OrderCol::Account => 112.0,
             OrderCol::Side => 64.0,
-            OrderCol::Type => 150.0,
+            OrderCol::Type => 128.0,
             OrderCol::Qty => 64.0,
             OrderCol::Price => 160.0,
-            OrderCol::Status => 88.0,
+            OrderCol::Status => 84.0,
             OrderCol::Cancel => 64.0,
         }
     }
@@ -837,20 +849,29 @@ impl OrderCol {
     }
 }
 
-/// Which Orders columns go first when the pane is narrow: Account (its kind goes into the
-/// Symbol cell when the listed kinds differ), then Side (its shape goes into the Qty cell,
-/// `▲ 2`), then Type. Symbol, Qty, Price, Status and Cancel never go.
-const ORDER_DROP: [OrderCol; 3] = [OrderCol::Account, OrderCol::Side, OrderCol::Type];
-
-/// The Orders columns a pane `width` px wide shows at UI zoom `zoom` (as [`shown_at`]).
-pub fn order_cols_at(width: f32, zoom: f32) -> Vec<OrderCol> {
-    order_cols((width - 16.0) / zoom.max(0.01))
+/// Which Orders columns go first when the pane is narrow. With one account listed, Account
+/// (the filter and the header name it); with several, Side first (its shape goes into the Qty
+/// cell, `▲ 2`), so each row keeps its account. Then the other of the two, then Type (when
+/// Account is gone and the listed kinds differ, the kind goes into the Symbol cell). Symbol,
+/// Qty, Price, Status and Cancel never go.
+fn order_drop(many_accounts: bool) -> [OrderCol; 3] {
+    if many_accounts {
+        [OrderCol::Side, OrderCol::Account, OrderCol::Type]
+    } else {
+        [OrderCol::Account, OrderCol::Side, OrderCol::Type]
+    }
 }
 
-pub fn order_cols(width: f32) -> Vec<OrderCol> {
+/// The Orders columns a pane `width` px wide shows at UI zoom `zoom` (as [`shown_at`]), with
+/// orders of one account listed or of several.
+pub fn order_cols_at(width: f32, zoom: f32, many_accounts: bool) -> Vec<OrderCol> {
+    order_cols((width - 16.0) / zoom.max(0.01), many_accounts)
+}
+
+pub fn order_cols(width: f32, many_accounts: bool) -> Vec<OrderCol> {
     let mut cols = OrderCol::ALL.to_vec();
     let total = |cols: &[OrderCol]| cols.iter().map(|c| c.width()).sum::<f32>();
-    for d in ORDER_DROP {
+    for d in order_drop(many_accounts) {
         if total(&cols) <= width {
             break;
         }
@@ -1355,17 +1376,24 @@ mod tests {
         assert_eq!(tab_label(List::Positions, 0), "Positions 0");
     }
 
-    /// A narrow pane drops Account, then Type, then Side; Symbol, Qty, Price, Status and
-    /// Cancel stay. Fitted at the UI zoom.
+    /// A narrow pane drops Account then Side (one account), or Side then Account (several),
+    /// then Type; Symbol, Qty, Price, Status and Cancel stay. Fitted at the UI zoom.
     #[test]
     fn narrow_panes_drop_order_columns_least_needed_first() {
         let full: f32 = OrderCol::ALL.iter().map(|c| c.width()).sum();
-        assert_eq!(order_cols(full), OrderCol::ALL.to_vec());
-        let one = order_cols(full - 1.0);
+        for many in [false, true] {
+            assert_eq!(order_cols(full, many), OrderCol::ALL.to_vec());
+        }
+        let one = order_cols(full - 1.0, false);
         assert!(!one.contains(&OrderCol::Account) && one.contains(&OrderCol::Side));
-        // A 760 px pane keeps the type: a stop never reads as a target.
-        let narrow = order_cols_at(760.0, 1.0);
+        let several = order_cols(full - 1.0, true);
+        assert!(several.contains(&OrderCol::Account) && !several.contains(&OrderCol::Side));
+        // A 760 px pane keeps the type (a stop never reads as a target), and with several
+        // accounts listed, each row's account.
+        let narrow = order_cols_at(760.0, 1.0, false);
         assert!(narrow.contains(&OrderCol::Type) && narrow.contains(&OrderCol::Side));
+        let narrow = order_cols_at(760.0, 1.0, true);
+        assert!(narrow.contains(&OrderCol::Type) && narrow.contains(&OrderCol::Account));
         let least = vec![
             OrderCol::Symbol,
             OrderCol::Qty,
@@ -1373,13 +1401,33 @@ mod tests {
             OrderCol::Status,
             OrderCol::Cancel,
         ];
-        assert_eq!(order_cols(100.0), least);
-        assert_eq!(order_cols_at(1000.0, 1.5), order_cols(656.0));
-        let drawn: f32 = order_cols_at(1000.0, 1.5)
+        assert_eq!(order_cols(100.0, false), least);
+        assert_eq!(order_cols(100.0, true), least);
+        assert_eq!(order_cols_at(1000.0, 1.5, true), order_cols(656.0, true));
+        let drawn: f32 = order_cols_at(1000.0, 1.5, false)
             .iter()
             .map(|c| c.width() * 1.5)
             .sum();
         assert!(drawn <= 1000.0 - 16.0 + 0.01, "{drawn}");
+    }
+
+    /// Cancel all's question holds only while the same orders are listed; several accounts
+    /// (or kinds) listed keep the Account column.
+    #[test]
+    fn cancel_alls_question_is_about_the_orders_it_counted() {
+        let w = |id| an_order_row(id, OrderKind::Market, OrderState::Working);
+        let asked = [w(1), w(2)];
+        assert!(same_orders(&asked, &[w(1), w(2)]));
+        assert!(!same_orders(&asked, &[w(1), w(2), w(3)]), "one came in");
+        assert!(!same_orders(&asked, &[w(1)]), "one ended");
+        assert!(
+            !same_orders(&asked, &[w(1), w(3)]),
+            "one ended, one came in"
+        );
+        assert!(!many_accounts(&asked));
+        let mut other = w(3);
+        other.account = AccountId::new("sim12");
+        assert!(many_accounts(&[w(1), other]));
     }
 
     /// Order rows that move under a still pointer hold a press until it moves.
