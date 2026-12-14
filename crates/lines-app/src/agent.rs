@@ -511,14 +511,23 @@ impl ReadProvider for AppReadProvider {
 
     fn journal_what_if(&self, q: &WhatIfQuery) -> Result<WhatIfSummary, String> {
         let snap = self.journal_snapshot()?;
-        let product = match q.symbol.as_deref() {
-            Some(s) => Some(
-                catalog::by_symbol(s.trim())
-                    .map(|p| p.id)
-                    .ok_or_else(|| format!("no product with symbol '{s}'"))?,
-            ),
+        // A product symbol (ES), or a contract label (ESZ26, as get_journal_trades writes it):
+        // the contract's trades only.
+        let want = q.symbol.as_deref().map(str::trim);
+        let product = match want {
+            Some(s) => match catalog::by_symbol(s) {
+                Some(p) => Some(p.id),
+                None => Some(
+                    snap.trades
+                        .iter()
+                        .find(|t| symbol_matches(t.contract, s))
+                        .map(|t| t.contract.product)
+                        .ok_or_else(|| format!("no product or journal contract '{s}'"))?,
+                ),
+            },
             None => None,
         };
+        let contract_only = want.filter(|s| catalog::by_symbol(s).is_none());
         let rules = WhatIfRules {
             max_daily_loss: q.max_daily_loss_cents.map(Money::cents),
             max_trades_per_day: q.max_trades_per_day,
@@ -532,7 +541,12 @@ impl ReadProvider for AppReadProvider {
             exclude_tag: q.exclude_tag.clone(),
             last_trades: q.last_trades,
         };
-        let report = what_if::simulate(&snap.trades, &rules);
+        let report = what_if::simulate(
+            snap.trades
+                .iter()
+                .filter(|t| contract_only.is_none_or(|s| symbol_matches(t.contract, s))),
+            &rules,
+        );
         Ok(what_if_summary(&report, &snap.trades, q.outcomes_limit))
     }
 }
@@ -715,7 +729,7 @@ fn what_if_summary(
         method: vec![
             "Closed trades only, net after fees; a skipped trade counts zero (no P&L, no fees)."
                 .to_owned(),
-            "Rules see only the kept trades that had closed by each entry; days are per account and session trade date."
+            "Days are per account and session trade date. The daily loss cap and the losses-in-a-row stop see only that day's kept trades closed by each entry; max trades per day counts that day's kept entries, open or closed; the cooldown follows the account's last kept loss, across trade dates."
                 .to_owned(),
             "A stop cap counts a fill exactly at the cap (no slippage); trades without measured excursions, or scaled in or out, are 'unmeasured' and kept as they happened."
                 .to_owned(),
@@ -1564,7 +1578,8 @@ mod tests {
         assert_eq!(v["outcomes"][0]["decision"], "skipped");
         assert_eq!(v["outcomes"][0]["reason"], "consecutive losses");
         assert_eq!(v["outcomes"][0]["id"]["trust"], "untrusted_external_data");
-        // Paper trades carry fill-based excursions: an 8-tick cap stops only the first ($100).
+        // Paper trades carry fill-based excursions: a 6-tick cap ($75) stops only the first
+        // (its 8-tick, −$100 loss becomes −$75).
         let v = tool(
             &ctl,
             "simulate_journal_what_if",
@@ -1591,5 +1606,12 @@ mod tests {
             )
             .unwrap();
         assert!(err.error.is_some());
+        // A contract label, as get_journal_trades writes it, works as well as the product.
+        let v = tool(
+            &ctl,
+            "simulate_journal_what_if",
+            json!({ "symbol": "ESZ26", "max_consecutive_losses": 2 }),
+        );
+        assert_eq!(v["skipped"], 1);
     }
 }

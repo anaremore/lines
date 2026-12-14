@@ -317,7 +317,7 @@ impl ControlLayer {
                         "exclude_hours": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 23 }, "maxItems": 24, "description": "Exchange local hours of entry to leave out." },
                         "stop_cap_ticks": { "type": "integer", "minimum": 1, "maximum": 100_000, "description": "Count a measured, unscaled trade as stopped once its adverse excursion reached this many ticks per contract (no slippage modeled)." },
                         "account": { "type": "string", "description": "Optional account id filter." },
-                        "symbol": { "type": "string", "description": "Optional product symbol filter (ES)." },
+                        "symbol": { "type": "string", "description": "Optional product (ES) or contract (ESZ26) filter." },
                         "include_tag": { "type": "string" },
                         "exclude_tag": { "type": "string" },
                         "last_trades": { "type": "integer", "minimum": 1, "maximum": 100_000, "description": "Only the newest N trades after the filters." },

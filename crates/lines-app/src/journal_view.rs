@@ -31,11 +31,12 @@
 //!   dates, the accounts shown) replayed under quick rules the trader picks (max 3 trades a
 //!   day, stop after 2 losses in a row, a $500 daily loss cap, 5 minutes off after a loss;
 //!   `lines_trading::journal::what_if`, exact money). A second strip line reads
-//!   `What-if Δ +$450.00 · 4 of 20 trades skipped · baseline +$1,200.00 → +$1,650.00 · rules: …`
-//!   (most needed first); skipped rows are dimmed with their time and P&L struck through (a
-//!   shape, not color alone). With the P&L display off it says only how many were skipped.
-//!   The chip goes (never cut) when the header is too narrow for it. Not saved with the pane:
-//!   it is a question, not a setting.
+//!   `What-if net +$1,650.00 · Δ +$450.00 vs actual +$1,200.00 · 4 of 20 trades skipped ·
+//!   what-if rules: …` (wrapping whole items when narrow); skipped rows are dimmed with a
+//!   dashed left edge (a shape, not color alone, never over a number's sign). With the P&L
+//!   display off it says only how many were skipped. The chip is never dropped: a narrow
+//!   header drops its saved note first. Not saved with the pane: it is a question, not a
+//!   setting.
 //! - **Broker fills**: a net P&L whose fees are the product fee table's estimate (the broker
 //!   reported none) reads `est.`; MAE/MFE that Lines' own market data didn't cover read
 //!   "no data", never a guess. An account no current list has shows only the end of its id.
@@ -661,8 +662,9 @@ pub fn what_if_rules(on: [bool; 4]) -> WhatIfRules {
     r
 }
 
-/// The what-if line, most needed first (a narrow strip hides items from the end): the
-/// difference (loudest), how many were skipped, `baseline … → …`, then the rules. Money only
+/// The what-if line: the what-if net (loudest, as the real net is on the line above), the
+/// difference from the actual net, how many were skipped, then the rules (the line wraps
+/// whole items, so none is hidden). Money only
 /// when `mode` shows currency; else only the counts.
 pub fn what_if_items(on: [bool; 4], r: &what_if::WhatIfReport, mode: PnlDisplay) -> Vec<StatItem> {
     let money = mode.money();
@@ -672,7 +674,7 @@ pub fn what_if_items(on: [bool; 4], r: &what_if::WhatIfReport, mode: PnlDisplay)
         .filter(|(_, on)| *on)
         .map(|(p, _)| p.short(money))
         .collect();
-    let rules = item(format!("rules: {}", rules.join(", ")));
+    let rules = item(format!("what-if rules: {}", rules.join(", ")));
     let total = r.kept + r.skipped;
     if total == 0 {
         return vec![item("What-if: no trades to replay".to_owned()), rules];
@@ -686,20 +688,20 @@ pub fn what_if_items(on: [bool; 4], r: &what_if::WhatIfReport, mode: PnlDisplay)
     }
     vec![
         StatItem {
-            text: format!("What-if Δ {}", money_text(r.net_delta)),
-            tone: r.net_delta.0.signum() as i8,
+            text: format!("What-if net {}", money_text(r.what_if.net)),
+            tone: r.what_if.net.0.signum() as i8,
             strong: true,
         },
-        item(skipped),
         StatItem {
             text: format!(
-                "baseline {} → {}",
-                money_text(r.baseline.net),
-                money_text(r.what_if.net)
+                "Δ {} vs actual {}",
+                money_text(r.net_delta),
+                money_text(r.baseline.net)
             ),
-            tone: r.what_if.net.0.signum() as i8,
+            tone: r.net_delta.0.signum() as i8,
             strong: false,
         },
+        item(skipped),
         rules,
     ]
 }
@@ -1778,7 +1780,7 @@ impl JournalView {
             }
             let picked = self.is_selected(&self.rows[i].id);
             let offer = picked || self.hover.as_deref() == Some(self.rows[i].id.as_str());
-            // Skipped by the what-if: dim text and the P&L struck through (a shape too).
+            // Skipped by the what-if: dim text and a dashed left edge (a shape too).
             let skipped = self.skipped.get(i).copied().unwrap_or(false);
             let r = &self.rows[i];
             for (c, col) in JournalCol::ALL.iter().enumerate() {
@@ -1812,26 +1814,31 @@ impl JournalView {
                             cx,
                         );
                     }
-                    // Struck through: the time (always shown) and the P&L.
-                    if skipped
-                        && matches!(col, JournalCol::Pnl | JournalCol::Time)
-                        && !text.is_empty()
-                    {
-                        let tw = self.glyphs.width(text, color, bold, window);
-                        let x0 = if col.left_aligned() {
-                            x + pad()
-                        } else {
-                            (x + cw - pad() - tw).max(x)
-                        };
-                        let x1 = (x0 + tw).min(x + cw);
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(x0), px(y + row_h() / 2.0)),
-                                size(px(x1 - x0), px(hair.max(1.0))),
-                            ),
-                            t.text_dim,
-                        ));
-                    }
+                });
+            }
+            // "skipped" in words in the Tags cell (where it shows), after the row's tags.
+            if skipped
+                && !offer
+                && let Some((x, cw)) = self.cols.cell(JournalCol::Tags.index(), ox)
+            {
+                let tags = &self.rows[i].cells[JournalCol::Tags.index()];
+                let tw = if tags.is_empty() {
+                    0.0
+                } else {
+                    self.glyphs.width(tags, t.text_dim, false, window) + 8.0
+                };
+                let cell = Bounds::new(point(px(x), px(y)), size(px(cw), px(row_h())));
+                window.with_content_mask(Some(gpui::ContentMask { bounds: cell }), |window| {
+                    self.glyphs.paint(
+                        "skipped",
+                        x + pad() + tw,
+                        y,
+                        row_h(),
+                        t.text_dim,
+                        false,
+                        window,
+                        cx,
+                    );
                 });
             }
             // "+ tag" in the Tags cell of the row under the pointer or selected (only there:
@@ -1856,6 +1863,20 @@ impl JournalView {
                         cx,
                     );
                 });
+            }
+            if skipped && !picked {
+                // Skipped by the what-if: a dashed left edge (a shape beside the row, never over
+                // a number or its sign), with the text dimmed.
+                let dash = crate::zoom::f(3.0);
+                let mut yy = y + dash / 2.0;
+                while yy < y + row_h() - dash / 2.0 {
+                    window.paint_quad(fill(
+                        // Inside the pane's focus edge, which covers its first 2 px.
+                        Bounds::new(point(px(ox + 2.0), px(yy)), size(px(3.0), px(dash))),
+                        t.text_dim,
+                    ));
+                    yy += dash * 2.0;
+                }
             }
             if picked {
                 // Selection: an accent outline (no fill, so text contrast is untouched).
@@ -2102,18 +2123,19 @@ impl JournalView {
             )
     }
 
-    /// Whether the header has room for the what-if chip whole (it is the header's last and
-    /// least needed control: narrower, it goes, never cut; the pane menu and the palette still
-    /// reach what-if, and its strip line shows while it is on). From the last painted width
-    /// and an estimate of the controls before it (the filter chip's words vary).
-    fn what_if_chip_fits(&self) -> bool {
+    /// Whether the header has room for its saved/not saved note after the what-if chip. The
+    /// note is the least needed: narrower, it goes whole before the chip is ever cut (the chip
+    /// is the only control in the pane that shows and turns off what-if). From the last
+    /// painted width and an estimate of the controls before it (the filter chip's words vary).
+    fn saved_note_fits(&self) -> bool {
         let w = f(self.bounds.size.width);
         let label = self.filter_label().chars().count() as f32;
-        w <= 0.0 || w >= crate::zoom::f(500.0 + 7.0 * label)
+        w <= 0.0 || w >= crate::zoom::f(560.0 + 7.0 * label)
     }
 
-    /// What-if on or off, in words; a click turns it on (the presets last chosen) or off. The
-    /// pane menu's What-if list picks the rules.
+    /// What-if, on or off: on is the accent outline, the selected fill and semibold words (not
+    /// color alone; the strip's what-if line shows too). A click turns it on (the presets last
+    /// chosen) or off; the pane menu's What-if list picks the rules.
     fn what_if_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         div()
@@ -2123,6 +2145,7 @@ impl JournalView {
             .rounded_sm()
             .border_1()
             .border_color(if self.what_if { t.accent } else { t.axis_line })
+            .when(self.what_if, |d| d.bg(t.element_selected))
             .cursor_pointer()
             .text_color(if self.what_if {
                 t.text_main
@@ -2130,11 +2153,7 @@ impl JournalView {
                 t.text_dim
             })
             .when(self.what_if, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-            .child(if self.what_if {
-                "What-if on"
-            } else {
-                "What-if…"
-            })
+            .child("What-if")
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -2203,9 +2222,11 @@ impl JournalView {
                             }))
                             .child(self.group_tabs(cx))
                             .child(self.filter_chip(cx))
-                            .when(self.what_if_chip_fits(), |d| d.child(self.what_if_chip(cx))),
+                            .child(self.what_if_chip(cx)),
                     )
-                    .child(div().text_color(t.text_dim).child(right)),
+                    .when(self.saved_note_fits(), |d| {
+                        d.child(div().text_color(t.text_dim).child(right))
+                    }),
             )
     }
 
@@ -2218,13 +2239,14 @@ impl JournalView {
         };
         // Whole items on one line: those that don't fit wrap onto a second line, which the
         // fixed height hides. Never part of a number.
-        let line = |items: &[StatItem]| {
+        // The what-if line instead wraps whole items onto more lines: its rules are what explain
+        // the skipped rows, so none is ever hidden.
+        let line = |items: &[StatItem], wrap: bool| {
             div()
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .h(crate::zoom::ui(16.0))
-                .overflow_hidden()
+                .when(!wrap, |d| d.h(crate::zoom::ui(16.0)).overflow_hidden())
                 .children(items.iter().enumerate().map(|(i, it)| {
                     let color = match it.tone {
                         1 => t.up,
@@ -2243,8 +2265,8 @@ impl JournalView {
                         })
                 }))
         };
-        let what_if = (!self.what_if_items.is_empty()).then(|| line(&self.what_if_items));
-        let line = line(items);
+        let what_if = (!self.what_if_items.is_empty()).then(|| line(&self.what_if_items, true));
+        let line = line(items, false);
         div()
             .id("journal-stats")
             .px_2()
@@ -2776,32 +2798,37 @@ mod tests {
         assert_eq!(r.skipped, 0);
         assert_eq!(
             line(&what_if_items(on, &r, PnlDisplay::Both)),
-            "What-if Δ $0.00  ·  none skipped  ·  baseline +$210.02 → +$210.02  ·  rules: max 3 trades a day, daily loss cap $500"
+            "What-if net +$210.02  ·  Δ $0.00 vs actual +$210.02  ·  none skipped  ·  what-if rules: max 3 trades a day, daily loss cap $500"
         );
-        // A rule that skips (stop after one loss): the winner is left out, exactly.
-        let mut rules = what_if_rules(on);
-        rules.max_consecutive_losses = Some(1);
-        let r = what_if::simulate(&trades, &rules);
-        let items = what_if_items([true, false, false, false], &r, PnlDisplay::Currency);
+        // A rule that skips (a loss, then the winner within 5 minutes of it): the winner is
+        // left out, exactly.
+        let mut close = trades.clone();
+        close[1].entry_time = UtcMillis(close[0].exit_time.0 + 60_000);
+        let on = [false, false, false, true];
+        let r = what_if::simulate(&close, &what_if_rules(on));
+        let items = what_if_items(on, &r, PnlDisplay::Currency);
         assert_eq!(
             line(&items),
-            "What-if Δ −$310.02  ·  1 of 2 trades skipped  ·  baseline +$210.02 → −$100.00  ·  rules: stop after 2 losses"
+            "What-if net −$100.00  ·  Δ −$310.02 vs actual +$210.02  ·  1 of 2 trades skipped  ·  what-if rules: 5 min off after a loss"
         );
-        // The difference is the loudest item, toned and signed, and first.
+        // The what-if net is the loudest item, first, toned and signed; the difference too.
         assert!(items[0].strong && items[0].tone == -1);
+        assert!(!items[1].strong && items[1].tone == -1);
         // P&L display off (and ticks: the what-if is money only): counts, no amounts at all.
         for mode in [PnlDisplay::Off, PnlDisplay::Ticks] {
-            let text = line(&what_if_items([false, false, true, false], &r, mode));
+            let text = line(&what_if_items(on, &r, mode));
             assert_eq!(
                 text,
-                "What-if: 1 of 2 trades skipped  ·  rules: daily loss cap"
+                "What-if: 1 of 2 trades skipped  ·  what-if rules: 5 min off after a loss"
             );
+            let cap = line(&what_if_items([false, false, true, false], &r, mode));
+            assert!(cap.ends_with("what-if rules: daily loss cap"), "{cap}");
             assert!(!text.contains('$'));
         }
-        let empty = what_if::simulate([], &rules);
+        let empty = what_if::simulate([], &what_if_rules(on));
         assert_eq!(
             line(&what_if_items([true; 4], &empty, PnlDisplay::Both)),
-            "What-if: no trades to replay  ·  rules: stop after 2 losses, max 3 trades a day, daily loss cap $500, 5 min off after a loss"
+            "What-if: no trades to replay  ·  what-if rules: stop after 2 losses, max 3 trades a day, daily loss cap $500, 5 min off after a loss"
         );
     }
 

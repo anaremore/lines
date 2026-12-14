@@ -6530,8 +6530,6 @@ fn palette_rank(
     )
 }
 
-/// Run a journal filter command on a journal pane (main window or popped out); `false` when
-/// the row picked is no longer listed.
 /// The journal's what-if: on/off, or one rule.
 pub(crate) fn journal_what_if(
     v: &mut crate::journal_view::JournalView,
@@ -6544,6 +6542,8 @@ pub(crate) fn journal_what_if(
     }
 }
 
+/// Run a journal filter command on a journal pane (main window or popped out); `false` when
+/// the row picked is no longer listed.
 pub(crate) fn journal_filter(
     v: &mut crate::journal_view::JournalView,
     f: crate::commands::JournalFilterCmd,
