@@ -493,6 +493,9 @@ pub struct ChartView {
     study_menu: Option<StudyMenu>,
     /// The studies menu's scroll (its fade shows while more is below).
     study_menu_scroll: gpui::ScrollHandle,
+    /// The group tag's order list: ↑/↓ scroll the selected row into view (Del never cancels
+    /// an order the trader can't see).
+    pub(crate) group_scroll: gpui::ScrollHandle,
     /// Screenshots (`--studies-menu drop:STUDY:GROUP`): the group whose list opens once the
     /// menu lists it (a level source's kinds arrive after the menu opens).
     menu_drop_wanted: Option<String>,
@@ -1006,6 +1009,7 @@ impl ChartView {
         let mut view = ChartView {
             study_menu: None,
             study_menu_scroll: gpui::ScrollHandle::new(),
+            group_scroll: gpui::ScrollHandle::new(),
             menu_drop_wanted: None,
             editor_open: std::cell::Cell::new(false),
             study_style: None,
@@ -2208,6 +2212,8 @@ impl ChartView {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A strip press whose release never came (focus lost mid-press) acts on nothing later.
+        self.strip_press = None;
         // A press anywhere else: no legend button is pressed.
         self.legend_press = None;
         // A popover open in another window: this press only closes it (never an order).
@@ -2466,6 +2472,9 @@ impl ChartView {
             match k.key.as_str() {
                 "up" | "down" => {
                     if menu.select_step(k.key == "down") {
+                        if let Some(i) = menu.selected {
+                            self.group_scroll.scroll_to_item(i);
+                        }
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -3168,9 +3177,11 @@ impl ChartView {
             let el = if dim { el.border_dashed() } else { el };
             let el = match fill {
                 Some(c) if !dim => el.bg(c).text_color(t.bg),
-                Some(_) => el.text_color(line),
-                None if dim => el.text_color(t.text_dim),
-                None => el.text_color(t.text_main),
+                // An armed pick on a dimmed strip: its label in the side's color.
+                Some(_) if pick == Some(o) => el.text_color(line),
+                // Dimmed: dim text (AA in every theme), the side's color on the dashed edge.
+                _ if dim => el.text_color(t.text_dim),
+                _ => el.text_color(t.text_main),
             };
             // Acts on release over the button it was pressed on (a press that drags off does
             // nothing): a chart pan begun on the strip by mistake can be aborted.
@@ -4388,6 +4399,8 @@ impl ChartView {
         // The legend row under the pointer: its buttons are built for it alone.
         if ev.pressed_button.is_none() {
             self.legend_press = None;
+            // Nor does a strip press without its button held.
+            self.strip_press = None;
         }
         // (Not while a drag is under way: no buttons appear under a drag's release.)
         if !self.legend_hover_pinned && (ev.pressed_button.is_none() || self.legend_press.is_some())
@@ -7565,10 +7578,13 @@ impl ChartView {
                 let reach = |on: bool| {
                     if on { tm.handle_gap + tm.handle_h } else { 0.0 }
                 };
-                let mut clear = self.legend_band.get().1;
-                if self.trade.local_flash().is_some() {
-                    clear = clear.max((4.0 * tm.scale).round() + tm.tag_h + tm.tag_gap);
-                }
+                // The flash's room always (never only while it shows: the tag must not jump
+                // under the pointer when a refusal appears).
+                let clear = self
+                    .legend_band
+                    .get()
+                    .1
+                    .max((4.0 * tm.scale).round() + tm.tag_h + tm.tag_gap);
                 let lo = clear + reach(want[0]) + tm.tag_h * 0.5;
                 let hi = ph - reach(want[1]) - tm.tag_h * 0.5;
                 let tag_y = if lo <= hi { y.clamp(lo, hi) } else { y };
@@ -9214,8 +9230,10 @@ impl ChartView {
                     Ok(s) => {
                         self.ct.strip_pick = None;
                         self.ct.staged_drag = None;
-                        // A temporary measure left from before would hold Enter and Esc.
+                        // A temporary measure left from before would hold Enter and Esc, and a
+                        // note still selected would hold Enter: the staged order is the newer.
                         self.drawings.drop_measure();
+                        self.drawings.selected = None;
                         self.ct.staged = Some(s);
                     }
                     Err(why) => self.trade.flash(why),
@@ -9661,6 +9679,12 @@ impl ChartView {
         let chip = div()
             .id("chart-stop-all")
             .flex_shrink_0()
+            // A hit target never under 20 px (design.md), at any zoom.
+            .min_w(crate::zoom::hit(20.0))
+            .min_h(crate::zoom::hit(20.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .px_2()
             .rounded_sm()
             .border_2()

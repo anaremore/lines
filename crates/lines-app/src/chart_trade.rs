@@ -68,7 +68,11 @@ impl gpui::Global for Switches {}
 /// Keep [`Switches`] as `now`: set only when it changed, so the charts observing it
 /// (`ChartView::new`) wake only for a real arm or disarm.
 pub fn publish_switches(now: &[crate::workspace::DomSwitch], cx: &mut gpui::App) {
-    if cx.try_global::<Switches>().is_none_or(|s| s.0 != now) {
+    // The same switches in another order (each window lists its own DOMs last) are no change.
+    let same = |old: &[crate::workspace::DomSwitch]| {
+        old.len() == now.len() && now.iter().all(|d| old.contains(d))
+    };
+    if cx.try_global::<Switches>().is_none_or(|s| !same(&s.0)) {
         cx.set_global(Switches(now.to_vec()));
     }
 }

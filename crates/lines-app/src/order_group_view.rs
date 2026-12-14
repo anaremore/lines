@@ -195,9 +195,12 @@ pub fn layer(
                 .gap_2()
                 .h(px(row_h()))
                 .flex_shrink_0()
-                // The row ↑/↓ selected (Del cancels it): tinted, with the accent edge.
+                // The row ↑/↓ selected (Del cancels it): tinted, with the accent edge. Every row
+                // has the edge's room, so selecting one never moves its × or words.
+                .border_l_2()
+                .border_color(gpui::transparent_black())
                 .when(selected == Some(i), |d| {
-                    d.bg(t.ghost_hover).border_l_2().border_color(t.accent)
+                    d.bg(t.ghost_hover).border_color(t.accent)
                 })
                 .child(press)
                 .child(
@@ -285,6 +288,7 @@ pub fn layer(
         .child(
             div()
                 .id("group-orders")
+                .track_scroll(&v.group_scroll)
                 .flex()
                 .flex_col()
                 .h(px(list_h))

@@ -1345,6 +1345,7 @@ pub fn render(
                                         .top_0()
                                         .left_0()
                                         .right_0()
+                                        .occlude()
                                         .bg(t.panel)
                                         .children(b),
                                 )),
