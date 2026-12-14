@@ -18,7 +18,7 @@ pub const MAX_TEXT_BYTES: usize = 2048;
 pub const MAX_JOURNAL_TRADES: usize = 200;
 /// Per-trade outcomes a what-if report lists at most (the totals always cover every trade).
 pub const MAX_WHAT_IF_OUTCOMES: usize = 200;
-/// Tags per trade and bytes per tag or note, as returned.
+/// Tags per trade and bytes per tag, as returned (a note is bounded by [`MAX_TEXT_BYTES`]).
 pub const MAX_JOURNAL_TAGS: usize = 20;
 pub const MAX_TAG_BYTES: usize = 64;
 

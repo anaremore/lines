@@ -585,7 +585,8 @@ pub(crate) fn exact_money(m: Money) -> String {
     let sign = if m.0 < 0 { "-" } else { "" };
     let a = m.0.unsigned_abs();
     let (whole, frac) = (a / per as u128, a % per as u128);
-    let mut f = format!("{frac:010}");
+    let digits = per.ilog10() as usize;
+    let mut f = format!("{frac:0digits$}");
     while f.len() > 2 && f.ends_with('0') {
         f.pop();
     }

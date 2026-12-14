@@ -92,6 +92,17 @@ pub enum SkipReason {
 }
 
 impl SkipReason {
+    /// A row's note in the journal pane.
+    pub fn pane_label(self) -> &'static str {
+        match self {
+            SkipReason::ExcludedHour => "skipped: excluded hour",
+            SkipReason::MaxTradesPerDay => "skipped: max trades a day",
+            SkipReason::DailyLossLimit => "skipped: daily loss cap",
+            SkipReason::ConsecutiveLosses => "skipped: losses in a row",
+            SkipReason::Cooldown => "skipped: cooldown after a loss",
+        }
+    }
+
     /// In words, for the pane and agents.
     pub fn label(self) -> &'static str {
         match self {
@@ -218,12 +229,20 @@ fn unscaled_tick_value(t: &Trade) -> Option<Money> {
     if t.entry_qty != t.max_qty || t.exit_qty != t.max_qty || t.max_qty <= 0 {
         return None;
     }
-    let entries = t.fills.iter().filter(|f| f.side == t.side);
-    let exits = t.fills.iter().filter(|f| f.side != t.side);
-    let last_entry = entries.map(|f| f.at).max()?;
-    let mut exit_times = exits.map(|f| f.at);
-    let first_exit = exit_times.next()?;
-    if exit_times.any(|at| at != first_exit) || first_exit < last_entry {
+    // One entry and one exit: every entry fill at one time (an add later is a scale-in, whose
+    // MAE at the largest size says nothing exact about a stop on the first size), every exit
+    // fill at one later time.
+    let one_time = |mut times: Box<dyn Iterator<Item = UtcMillis> + '_>| {
+        let first = times.next()?;
+        times.all(|at| at == first).then_some(first)
+    };
+    let entry = one_time(Box::new(
+        t.fills.iter().filter(|f| f.side == t.side).map(|f| f.at),
+    ))?;
+    let exit = one_time(Box::new(
+        t.fills.iter().filter(|f| f.side != t.side).map(|f| f.at),
+    ))?;
+    if exit < entry {
         return None;
     }
     let product = lines_feed::catalog::get(t.contract.product)?;
@@ -623,7 +642,20 @@ mod tests {
             at: at(50),
             ..scaled.fills[2].clone()
         });
-        let trades = [reached, recovered, shallow, unmeasured, scaled];
+        // Scaled in: one contract, then (after a 10-tick dip) one more, out together. Its
+        // MAE at the largest size is no measure of a stop on the first contract.
+        let mut added = tr("f", 60, 70, 10_000, -12_500);
+        added.max_qty = 2;
+        added.entry_qty = 2;
+        added.exit_qty = 2;
+        added.fills.insert(
+            1,
+            TradeFill {
+                at: at(65),
+                ..added.fills[0].clone()
+            },
+        );
+        let trades = [reached, recovered, shallow, unmeasured, scaled, added];
         let rules = WhatIfRules {
             stop_cap_ticks: Some(8),
             ..Default::default()
@@ -638,6 +670,7 @@ mod tests {
                 Some(CapCheck::NotReached),
                 Some(CapCheck::Unmeasured),
                 Some(CapCheck::Unmeasured),
+                Some(CapCheck::Unmeasured),
             ]
         );
         assert_eq!(r.outcomes[0].what_if_net, Money::cents(-10_000 - 250));
@@ -645,7 +678,7 @@ mod tests {
         // Unmeasured trades keep their real result.
         assert_eq!(r.outcomes[3].what_if_net, r.outcomes[3].actual_net);
         assert_eq!(r.outcomes[4].what_if_net, r.outcomes[4].actual_net);
-        assert_eq!((r.capped, r.unmeasured), (2, 2));
+        assert_eq!((r.capped, r.unmeasured), (2, 3));
         assert_eq!(
             r.net_delta,
             Money::cents((-10_000 - -20_000) + (-10_000 - 30_000))

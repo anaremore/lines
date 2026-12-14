@@ -930,14 +930,22 @@ pub fn what_if_query(args: &Map<String, Value>) -> Result<WhatIfQuery, String> {
 }
 
 /// `"500"`, `"500.5"`, `"$1,250.00"` → whole cents; `None` for anything else, zero, a
-/// negative or more than 2 decimals.
+/// negative, more than 2 decimals, or a comma that isn't a thousands separator (`"5,00"`
+/// is refused, never read as 500).
 fn parse_cents(raw: &str) -> Option<i64> {
-    let s: String = raw
-        .trim()
-        .trim_start_matches('$')
-        .chars()
-        .filter(|&c| c != ',')
-        .collect();
+    let raw = raw.trim().trim_start_matches('$');
+    let int_part = raw.split('.').next().unwrap_or("");
+    if int_part.contains(',') {
+        let groups: Vec<&str> = int_part.split(',').collect();
+        let ok = (1..=3).contains(&groups[0].len()) && groups[1..].iter().all(|g| g.len() == 3);
+        if !ok {
+            return None;
+        }
+    }
+    if raw.split('.').nth(1).is_some_and(|f| f.contains(',')) {
+        return None;
+    }
+    let s: String = raw.chars().filter(|&c| c != ',').collect();
     let (whole, frac) = s.split_once('.').unwrap_or((&s, ""));
     if whole.is_empty()
         || frac.len() > 2
@@ -1424,6 +1432,7 @@ mod tests {
         })))
         .unwrap();
         assert_eq!(q.max_daily_loss_cents, Some(50_000));
+        assert_eq!(parse_cents("12,345,678.9"), Some(1_234_567_890));
         assert_eq!(q.exclude_hours, [12, 15]);
         assert_eq!(q.stop_cap_ticks, Some(8));
         assert_eq!(q.last_trades, Some(100));
@@ -1432,6 +1441,9 @@ mod tests {
         assert_eq!(q.outcomes_limit, DEFAULT_WHAT_IF_OUTCOMES);
         for bad in [
             json!({ "max_daily_loss": "500.001" }),
+            json!({ "max_daily_loss": "5,00" }),
+            json!({ "max_daily_loss": "1,25,000" }),
+            json!({ "max_daily_loss": "500.0,0" }),
             json!({ "max_daily_loss": "-500" }),
             json!({ "max_daily_loss": "0" }),
             json!({ "max_daily_loss": 12.5 }),

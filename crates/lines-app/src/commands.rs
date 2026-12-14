@@ -978,7 +978,7 @@ pub fn label(c: Command) -> String {
         }
         .into(),
         Command::JournalWhatIf(None) => "Journal: what-if on/off".into(),
-        Command::JournalWhatIf(Some(p)) => format!("Journal: what-if: {}", p.label()).into(),
+        Command::JournalWhatIf(Some(p)) => format!("Journal: what-if: {}", p.label()),
         Command::JournalFilter(f) => match f {
             JournalFilterCmd::All => "Journal: show all accounts",
             JournalFilterCmd::Next => "Journal: show the next account or group",
