@@ -31,10 +31,11 @@
 //!   dates, the accounts shown) replayed under quick rules the trader picks (max 3 trades a
 //!   day, stop after 2 losses in a row, a $500 daily loss cap, 5 minutes off after a loss;
 //!   `lines_trading::journal::what_if`, exact money). A second strip line reads
-//!   `What-if net +$1,650.00 · Δ +$450.00 · 4 of 20 trades skipped · rules: …` (never louder
-//!   than the real net above it; wrapping whole items when narrow); skipped rows are dimmed
-//!   with a dashed `border_disabled` left edge, "· skipped" in their Side cell (a column no
-//!   width drops) and the reason in Tags: never color alone, never over a number's sign. With
+//!   `What-if net +$1,650.00   Δ +$450.00   4 of 20 trades skipped   preset rules: …` (never
+//!   louder than the real net above it; wrapping between items and between rules when
+//!   narrow, never inside one); skipped rows are dimmed with a dashed `border_disabled` left
+//!   edge, "· skipped" after their Side ("· skip" when the long words would cost a column)
+//!   and the reason in Tags, selected or not: never color alone, never over a number's sign. With
 //!   the P&L display off it says only how many were skipped. The chip leads the stats strip,
 //!   so the header is unchanged. Not saved with the pane: it is a question, not a setting.
 //! - **Broker fills**: a net P&L whose fees are the product fee table's estimate (the broker
@@ -88,6 +89,19 @@ const PAD_100: f32 = 6.0;
 fn pad() -> f32 {
     crate::zoom::f(PAD_100)
 }
+
+/// A stats item's color: gain, loss or plain.
+fn tone_color(t: &Theme, tone: i8) -> gpui::Hsla {
+    match tone {
+        1 => t.up,
+        -1 => t.down,
+        _ => t.text_main,
+    }
+}
+
+/// After a what-if-skipped row's side: in full when the table has room, else short.
+const SKIP_MARK_LONG: &str = " · skipped";
+const SKIP_MARK_SHORT: &str = " · skip";
 
 /// One trade as the table shows it (formatted once per journal change).
 #[derive(Clone, Debug, PartialEq)]
@@ -636,7 +650,7 @@ impl WhatIfPreset {
     fn short(self, money: bool) -> &'static str {
         match self {
             WhatIfPreset::MaxTrades => "max 3 trades a day",
-            WhatIfPreset::StopAfterLosses => "stop after 2 losses",
+            WhatIfPreset::StopAfterLosses => "stop after 2 losses in a row",
             WhatIfPreset::DailyLossCap if money => "daily loss cap $500",
             WhatIfPreset::DailyLossCap => "daily loss cap on",
             WhatIfPreset::Cooldown => "5 min off after a loss",
@@ -699,7 +713,8 @@ pub fn what_if_items(on: [bool; 4], r: &what_if::WhatIfReport, mode: PnlDisplay)
         .filter(|(_, on)| *on)
         .map(|(p, _)| p.short(money))
         .collect();
-    let rules = item(format!("rules: {}", rules.join(", ")));
+    // "preset": the pane's what-if presets, never the account's own limits.
+    let rules = item(format!("preset rules: {}", rules.join(", ")));
     let total = r.kept + r.skipped;
     if total == 0 {
         return vec![item("What-if: no trades to replay".to_owned()), rules];
@@ -1474,14 +1489,6 @@ impl JournalView {
                 .iter()
                 .map(|r| out.get(r.id.as_str()).copied())
                 .collect();
-            // In words in the Side column, which no width leaves out: the row's own state,
-            // never only its dimmed text or its edge.
-            let side = JournalCol::Side.index();
-            for (r, why) in self.rows.iter_mut().zip(&self.skipped) {
-                if why.is_some() {
-                    r.cells[side].push_str(" · skipped");
-                }
-            }
             self.what_if_items = what_if_items(self.presets, &report, mode);
         }
         self.groups = group_rows(
@@ -1736,6 +1743,37 @@ impl JournalView {
         (((f(self.bounds.size.height) - header_row_h()) / row_h()).floor() as usize).max(1)
     }
 
+    /// Size the trade table's columns to the visible rows (`end` exclusive) in `w` px, with
+    /// skipped rows' Side cells followed by `mark`; which columns show. No allocation.
+    fn fit_columns(&mut self, mark: &str, end: usize, w: f32, window: &mut Window) -> [bool; 13] {
+        let t = self.theme;
+        self.cols
+            .measure_headers(&mut self.glyphs, &t, pad(), window);
+        let mark_w = if mark.is_empty() {
+            0.0
+        } else {
+            self.glyphs.width(mark, t.text_dim, false, window)
+        };
+        let side = JournalCol::Side.index();
+        for i in self.scroll..end {
+            let skipped = self.skipped.get(i).is_some_and(Option::is_some);
+            for (c, col) in JournalCol::ALL.iter().enumerate() {
+                if *col == JournalCol::Tags {
+                    continue; // fills; never widens the table
+                }
+                let mut tw = self
+                    .glyphs
+                    .width(&self.rows[i].cells[c], t.text_main, false, window);
+                if c == side && skipped {
+                    tw += mark_w;
+                }
+                self.cols.need(c, tw, pad());
+            }
+        }
+        self.cols.layout_journal(w);
+        std::array::from_fn(|c| self.cols.cell(c, 0.0).is_some())
+    }
+
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         self.common.paints += 1;
         self.bounds = bounds;
@@ -1756,23 +1794,25 @@ impl JournalView {
             return;
         }
         self.cols.name_zone(lines_feed::now_utc());
-        self.cols
-            .measure_headers(&mut self.glyphs, &t, pad(), window);
         let rows = self.visible_rows();
         let end = (self.scroll + rows).min(self.rows.len());
-        for i in self.scroll..end {
-            for (c, col) in JournalCol::ALL.iter().enumerate() {
-                if *col == JournalCol::Tags {
-                    continue; // fills; never widens the table
-                }
-                let tw = self
-                    .glyphs
-                    .width(&self.rows[i].cells[c], t.text_main, false, window);
-                self.cols.need(c, tw, pad());
+        // A narrow pane gives up the least needed columns first (never half a number).
+        // Skipped rows say so in words in their Side cell, on every row, selected or not:
+        // " · skipped" when that costs no column the table shows without it, else the shorter
+        // " · skip" (always, so the state is never left to the dim text alone).
+        let any_skipped = self
+            .skipped
+            .get(self.scroll..end)
+            .is_some_and(|s| s.iter().any(Option::is_some));
+        let mut side_mark = "";
+        let bare = self.fit_columns("", end, w, window);
+        if any_skipped {
+            side_mark = SKIP_MARK_LONG;
+            if self.fit_columns(SKIP_MARK_LONG, end, w, window) != bare {
+                side_mark = SKIP_MARK_SHORT;
+                self.fit_columns(SKIP_MARK_SHORT, end, w, window);
             }
         }
-        // A narrow pane gives up the least needed columns first (never half a number).
-        self.cols.layout_journal(w);
         let left: [bool; 13] = JournalCol::ALL.map(JournalCol::left_aligned);
         self.cols
             .paint_header(&mut self.glyphs, &t, bounds, pad(), &left, window, cx);
@@ -1825,6 +1865,19 @@ impl JournalView {
                     if col.left_aligned() {
                         self.glyphs
                             .paint(text, x + pad(), y, row_h(), color, bold, window, cx);
+                        if skipped && *col == JournalCol::Side {
+                            let tw = self.glyphs.width(text, color, bold, window);
+                            self.glyphs.paint(
+                                side_mark,
+                                x + pad() + tw,
+                                y,
+                                row_h(),
+                                color,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
                     } else {
                         self.glyphs.paint_right(
                             text,
@@ -1839,17 +1892,20 @@ impl JournalView {
                     }
                 });
             }
-            // Why, in the Tags cell (where it shows), after the row's tags.
+            // Why, in the Tags cell (where it shows), after the row's tags and, on the row
+            // under the pointer or selected, after its "+ tag" (kept there too).
             if let Some(why) = why
-                && !offer
                 && let Some((x, cw)) = self.cols.cell(JournalCol::Tags.index(), ox)
             {
                 let tags = &self.rows[i].cells[JournalCol::Tags.index()];
-                let tw = if tags.is_empty() {
+                let mut tw = if tags.is_empty() {
                     0.0
                 } else {
                     self.glyphs.width(tags, t.text_dim, false, window) + 8.0
                 };
+                if offer {
+                    tw += self.glyphs.width("+ tag", t.accent, false, window) + 12.0;
+                }
                 let cell = Bounds::new(point(px(x), px(y)), size(px(cw), px(row_h())));
                 window.with_content_mask(Some(gpui::ContentMask { bounds: cell }), |window| {
                     self.glyphs.paint(
@@ -2251,39 +2307,62 @@ impl JournalView {
         };
         // Whole items on one line: those that don't fit wrap onto a second line, which the
         // fixed height hides. Never part of a number.
-        // The what-if line instead wraps whole items onto more lines: its rules are what explain
-        // the skipped rows, so none is ever hidden. Its separator ends an item (a wrapped line
-        // never starts with one).
-        let line = |items: &[StatItem], wrap: bool| {
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .when(!wrap, |d| d.h(crate::zoom::ui(16.0)).overflow_hidden())
-                .children(items.iter().enumerate().map(|(i, it)| {
-                    let color = match it.tone {
-                        1 => t.up,
-                        -1 => t.down,
-                        _ => t.text_main,
+        let line = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .h(crate::zoom::ui(16.0))
+            .overflow_hidden()
+            .children(items.iter().enumerate().map(|(i, it)| {
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_color(tone_color(&t, it.tone))
+                    .when(it.strong, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                    .child(match i {
+                        0 => it.text.clone(),
+                        _ => format!("  ·  {}", it.text),
+                    })
+            }));
+        // The what-if line instead wraps onto more lines, hiding nothing (its rules explain
+        // the skipped rows). It breaks only between items, spaced apart with no separator
+        // glyph (none is left dangling at a line's end), and between rules after a comma: a
+        // rule and its amount ("daily loss cap $500") never part.
+        let what_if = (!self.what_if_items.is_empty()).then(|| {
+            let last = self.what_if_items.len() - 1;
+            let units = self.what_if_items.iter().enumerate().flat_map(|(i, it)| {
+                let parts: Vec<String> = if i == last {
+                    let mut p: Vec<String> = it.text.split(", ").map(str::to_owned).collect();
+                    let n = p.len();
+                    for s in &mut p[..n - 1] {
+                        s.push(',');
+                    }
+                    p
+                } else {
+                    vec![it.text.clone()]
+                };
+                let color = tone_color(&t, it.tone);
+                let strong = it.strong;
+                let n = parts.len();
+                parts.into_iter().enumerate().map(move |(j, s)| {
+                    // Items well apart, a rule after a comma a space apart: trailing space, so
+                    // a wrapped line starts flush.
+                    let after = match (i == last, j + 1 == n) {
+                        (false, _) => 14.0,
+                        (true, false) => 4.0,
+                        (true, true) => 0.0,
                     };
-                    // The what-if line's last item (its rules, words only) may wrap at a
-                    // space on a very narrow pane rather than be cut; numbers never wrap.
-                    let words = wrap && i + 1 == items.len();
                     div()
-                        .when(!words, |d| d.flex_shrink_0().whitespace_nowrap())
-                        .when(words, |d| d.min_w_0())
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .mr(crate::zoom::ui(after))
                         .text_color(color)
-                        .when(it.strong, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(match (wrap, i) {
-                            (false, 0) => it.text.clone(),
-                            (false, _) => format!("  ·  {}", it.text),
-                            (true, i) if i + 1 < items.len() => format!("{}  ·  ", it.text),
-                            (true, _) => it.text.clone(),
-                        })
-                }))
-        };
-        let what_if = (!self.what_if_items.is_empty()).then(|| line(&self.what_if_items, true));
-        let line = line(items, false);
+                        .when(strong, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(s)
+                })
+            });
+            div().flex().flex_row().flex_wrap().children(units)
+        });
         div()
             .id("journal-stats")
             .px_2()
@@ -2829,7 +2908,7 @@ mod tests {
         assert_eq!(r.skipped, 0);
         assert_eq!(
             line(&what_if_items(on, &r, PnlDisplay::Both)),
-            "What-if net +$210.02  ·  Δ $0.00  ·  none skipped  ·  rules: max 3 trades a day, daily loss cap $500"
+            "What-if net +$210.02  ·  Δ $0.00  ·  none skipped  ·  preset rules: max 3 trades a day, daily loss cap $500"
         );
         // A rule that skips (a loss, then the winner within 5 minutes of it): the winner is
         // left out, exactly.
@@ -2840,7 +2919,7 @@ mod tests {
         let items = what_if_items(on, &r, PnlDisplay::Currency);
         assert_eq!(
             line(&items),
-            "What-if net −$100.00  ·  Δ −$310.02  ·  1 of 2 trades skipped  ·  rules: 5 min off after a loss"
+            "What-if net −$100.00  ·  Δ −$310.02  ·  1 of 2 trades skipped  ·  preset rules: 5 min off after a loss"
         );
         // Toned and signed, never louder than the real net (no item is strong).
         assert!(items.iter().all(|i| !i.strong));
@@ -2850,7 +2929,7 @@ mod tests {
             let text = line(&what_if_items(on, &r, mode));
             assert_eq!(
                 text,
-                "What-if: 1 of 2 trades skipped  ·  rules: 5 min off after a loss"
+                "What-if: 1 of 2 trades skipped  ·  preset rules: 5 min off after a loss"
             );
             let cap = line(&what_if_items([false, false, true, false], &r, mode));
             assert!(cap.ends_with("rules: daily loss cap on"), "{cap}");
@@ -2859,7 +2938,7 @@ mod tests {
         let empty = what_if::simulate([], &what_if_rules(on));
         assert_eq!(
             line(&what_if_items([true; 4], &empty, PnlDisplay::Both)),
-            "What-if: no trades to replay  ·  rules: stop after 2 losses, max 3 trades a day, daily loss cap $500, 5 min off after a loss"
+            "What-if: no trades to replay  ·  preset rules: stop after 2 losses in a row, max 3 trades a day, daily loss cap $500, 5 min off after a loss"
         );
     }
 

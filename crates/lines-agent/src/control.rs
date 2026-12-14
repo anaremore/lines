@@ -910,6 +910,9 @@ pub fn what_if_query(args: &Map<String, Value>) -> Result<WhatIfQuery, String> {
                     .ok_or_else(|| "'exclude_hours' holds hours from 0 to 23".to_owned())
             })
             .collect::<Result<Vec<u8>, String>>()?,
+        Some(Value::Array(_)) => {
+            return Err("'exclude_hours' lists at most 24 hours".to_owned());
+        }
         Some(_) => return Err("'exclude_hours' must be a list of hours from 0 to 23".to_owned()),
     };
     Ok(WhatIfQuery {
