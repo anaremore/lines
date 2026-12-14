@@ -268,13 +268,15 @@ fn dom_and_tape_paint_paths_do_not_allocate() {
                 s.clear();
                 fmt.write(r.price, &mut s).unwrap();
             }
-            visible.clear();
-            for p in tape.iter_newest().take(n_rows) {
-                visible.push(*p);
-            }
-            for p in &visible {
+            // The tape's rows as T&S builds them: sweeps combined, a least size, scrolled back.
+            let rule = lines_core::tape::RowRule {
+                sweeps: frame % 2 == 0,
+                min_qty: Qty(frame % 4),
+            };
+            tape.rows_into((frame % 11) as usize, rule, n_rows, &mut visible);
+            for r in &visible {
                 s.clear();
-                write_tape_time(p.time, &zone, &mut s).unwrap();
+                write_tape_time(r.print.time, &zone, &mut s).unwrap();
             }
             std::hint::black_box((&st, &s, &visible));
         }

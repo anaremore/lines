@@ -71,6 +71,12 @@ pub fn type_size(typed: &str, c: char) -> Option<String> {
     })
 }
 
+/// Whether a key typed while a size is being typed belongs to the size even when refused (a
+/// fifth digit, a leading zero, a point): it must never reach the limit price.
+pub fn size_keeps(c: char) -> bool {
+    c.is_ascii_digit() || c == '.' || c == ','
+}
+
 /// A typed size, if it is one: 1 to [`MAX_SIZE`].
 pub fn typed_size(typed: &str) -> Option<i64> {
     crate::dom_trade::parse_qty(typed).filter(|q| *q <= MAX_SIZE)
@@ -706,8 +712,8 @@ fn side_letter(side: Side) -> char {
     }
 }
 
-/// An order on its row as its look says: `S 2 @ 1.60`; partly filled, what is left of how
-/// many: `B 3/5 @ 1.60`.
+/// An order on its row as its look says: `S 2 @ 1.60`; partly filled, filled of its size as the
+/// DOM writes it (`dom_trade::mark_text`), after what's left: `B 3 2/5 @ 1.60`.
 pub fn write_order_look(
     out: &mut impl std::fmt::Write,
     product: &Product,
@@ -720,7 +726,7 @@ pub fn write_order_look(
     out.write_char(side_letter(side))?;
     write!(out, " {open}")?;
     if look == OrderLook::Partial && qty > open {
-        write!(out, "/{qty}")?;
+        write!(out, " {}/{qty}", qty - open)?;
     }
     if let Some(p) = p {
         out.write_str(" @ ")?;
@@ -1200,7 +1206,7 @@ mod tests {
             Some(Price(160)),
         )
         .unwrap();
-        assert_eq!(s, "B 3/5 @ 1.60");
+        assert_eq!(s, "B 3 2/5 @ 1.60");
         s.clear();
         write_order_look(&mut s, &p, Side::Sell, 2, 2, OrderLook::Pending, None).unwrap();
         assert_eq!(s, "S 2");

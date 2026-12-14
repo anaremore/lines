@@ -760,6 +760,11 @@ fn sizes_step_past_ten_and_type_whole() {
     assert_eq!(typed_size("25"), Some(25));
     assert_eq!(typed_size(""), None);
     assert_eq!(typed_size("0"), None);
+    // A refused digit or point is still the size's: never typed into the price.
+    for c in ['5', '0', '.', ','] {
+        assert!(size_keeps(c));
+    }
+    assert!(!size_keeps('x') && !size_keeps(' '));
 }
 
 /// Pending, working and partly filled never read alike (`docs/design.md` §3); an order of no

@@ -165,6 +165,8 @@ impl Pane for TapeView {
         self.feed = feed;
         self.prints.clear();
         self.go_live();
+        // A least size is in the last product's units: it doesn't carry over.
+        self.rule.min_qty = Qty(0);
         self.seen_revision = u64::MAX;
         cx.notify();
     }
@@ -684,8 +686,14 @@ impl TapeView {
             self.banner_bottom = oy;
         }
         if self.prints.is_empty() {
+            // Filtered to nothing is not "no trades": it says which.
+            let empty = if self.rule.min_qty.0 > 0 {
+                "no prints at this size"
+            } else {
+                "no trades yet"
+            };
             self.glyphs.paint(
-                "no trades yet",
+                empty,
                 ox + pad(),
                 oy + 4.0,
                 row_h(),

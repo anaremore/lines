@@ -44,7 +44,7 @@
 //!   Flatten and Cancel all act on the press, refused once with a word after a change. The
 //!   press that brings the window forward never sends (`chain_ticket::just_activated`).
 //! - **Orders** read by their state (`docs/design.md` §3): pending outlined, working filled,
-//!   partly filled filled with what's left of how many (`B 3/5 @ 1.60`); the side is a letter.
+//!   partly filled filled, with filled of its size as on the DOM (`B 3 2/5 @ 1.60`); the side is a letter.
 //! - **The ticket's size**: the presets, or the "…" field (digits, Enter keeps, Esc drops);
 //!   Shift+Up/Down step on past 10 (`chain_ticket::step_size`). **The account** is a field in
 //!   the header whose list picks one. **The wheel** over the plain chain moves by strike (not
@@ -128,11 +128,6 @@ fn pad() -> f32 {
 fn strip_h() -> f32 {
     f(crate::zoom::hit(MIN_HIT)) + crate::zoom::f(STRIP_H - MIN_HIT)
 }
-/// [`MARK_W`] at the zoom.
-#[inline]
-fn mark_w() -> f32 {
-    crate::zoom::f(MARK_W)
-}
 /// A width in 100 % units, as the width rules below are given (`trade_bar` does the same).
 #[inline]
 fn at_100(w: f32) -> f32 {
@@ -160,10 +155,12 @@ const ARMED_MAX_H: f32 = 200.0;
 const MAX_EXPIRIES: usize = 8;
 /// The widest thing the Pos column's text shows.
 const POS_SAMPLE: &str = "+10 @ 13.10 · S 10 +9";
-/// A narrow row's mark beside the quotes: `+10`, `S10`.
-const MARK_W: f32 = 22.0;
+/// The widest thing a narrow row's mark shows: a position and its order, `+10 S10`.
+const MARK_SAMPLE: &str = "+10 S10";
 /// Below this the header leaves out its title, so the account and One-click stay.
 const NARROW_HEADER: f32 = 560.0;
+/// Below this the header shows no expiry chips (its controls would cut them).
+const CHIPS_MIN: f32 = 880.0;
 /// Below this the exits sit in the footer: the header can't hold them with its other words.
 const EXITS_IN_HEADER: f32 = 940.0;
 /// Their slot in the header: both buttons, for any listed symbol.
@@ -1105,7 +1102,7 @@ impl ChainView {
             sent_at: None,
             watching: Vec::new(),
             shot,
-            // Its painted rows don't zoom yet (docs/known-gaps.md): neither does its text.
+            // Its text follows the UI zoom, as its rows and controls do.
             glyphs: Glyphs::new(TEXT_PX),
             bounds: Bounds::default(),
             layout: Layout::default(),
@@ -2670,8 +2667,8 @@ impl ChainView {
         {
             return true;
         }
-        // A size being typed takes digits, Backspace, Enter (keeps it) and Esc (drops it); any
-        // other key leaves it as it was and does its own thing.
+        // A size being typed takes digits (a refused one does nothing), Backspace, Enter (keeps
+        // it) and Esc (drops it); any other key drops it and does its own thing.
         if let Some(typed) = self.qty_typed.clone() {
             match k.key.as_str() {
                 "escape" => {
@@ -2695,6 +2692,10 @@ impl ChainView {
                     let c = k.key_char.as_deref().and_then(|c| c.chars().next());
                     if let Some(next) = c.and_then(|c| ticket::type_size(&typed, c)) {
                         self.qty_typed = Some(next);
+                        return true;
+                    }
+                    // A digit or point the size refuses is still the size's: never the price's.
+                    if c.is_some_and(ticket::size_keeps) {
                         return true;
                     }
                     self.qty_typed = None;
@@ -3000,8 +3001,12 @@ impl ChainView {
         match k.key.as_str() {
             // With One-click on the size shows on its switch; otherwise it shows on the ticket.
             "up" | "down" if m.shift && self.one_click => {
-                let q = ticket::step_size(self.size(cx), k.key == "up");
-                self.set_size(q, cx);
+                // A held key never runs the size past the presets: with One-click on the next
+                // click sends it.
+                let size = self.size(cx);
+                if !(ev.is_held && k.key == "up" && size >= 10) {
+                    self.set_size(ticket::step_size(size, k.key == "up"), cx);
+                }
             }
             "up" => self.move_strike(-1),
             "down" => self.move_strike(1),
@@ -3144,6 +3149,8 @@ impl ChainView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.pressed_row = None;
+        // A control's press released outside the window never armed it for later.
+        self.pressed = None;
         // A popover open in another window: this press only closes it (never an order).
         if crate::popover::press_closes_popover(cx) {
             cx.stop_propagation();
@@ -3431,6 +3438,8 @@ impl ChainView {
         // lands. It takes the room of the columns that only inform, but a pane too narrow for
         // it and the quotes leaves it out (the strike is marked, the selected row lists them).
         let action_w = self.glyphs.width("Cancel", t.text_main, false, window) + pad();
+        // A narrow row's mark: a position and its order, short, with their gap.
+        let mark_w = self.glyphs.width(MARK_SAMPLE, t.text_main, false, window) + 12.0;
         let pos_full =
             self.glyphs.width(POS_SAMPLE, t.text_main, false, window) + action_w + 2.0 * pad();
         // P&L to close keeps only the traded side.
@@ -3443,8 +3452,8 @@ impl ChainView {
         let quotes_w = strike_w + sides * (cols[5] + cols[6]);
         let pos_w = if w >= quotes_w + sides * pos_full {
             pos_full
-        } else if w >= quotes_w + sides * mark_w() {
-            mark_w()
+        } else if w >= quotes_w + sides * mark_w {
+            mark_w
         } else {
             0.0
         };
@@ -3753,15 +3762,15 @@ impl ChainView {
                             window,
                             cx,
                         );
-                        // No room for the order's words: its filled mark (the strip has them).
-                        if m.orders > 0 {
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(cell_x + 3.0 + tw), px(y + row_h() / 2.0 - 2.0)),
-                                    size(px(4.0), px(4.0)),
-                                ),
-                                t.text_dim,
-                            ));
+                        // Its order beside it, short (`S2`) in its look: never only a dot.
+                        if let Some(o) = m.order {
+                            pos.clear();
+                            let _ = ticket::write_compact(&mut pos, 0, Some((o.side, o.open)));
+                            let ow = self.glyphs.width(pos.as_str(), t.bg, false, window);
+                            let ox = cell_x + 2.0 + tw + 4.0;
+                            let ink = paint_order_chip(ox - 2.0, y, ow + 4.0, o.look, &t, window);
+                            self.glyphs
+                                .paint(pos.as_str(), ox, y, row_h(), ink, false, window, cx);
                         }
                     } else {
                         let order = m.order.map(|o| (o.side, o.open));
@@ -3785,7 +3794,7 @@ impl ChainView {
                 let mut order_x = cell_x + pad();
                 if m.position != 0 {
                     let _ = ticket::write_position(&mut pos, &self.product, m.position, m.avg);
-                    order_x += self.glyphs.width(pos.as_str(), t.text_main, false, window) + 6.0;
+                    order_x += self.glyphs.width(pos.as_str(), t.text_main, false, window) + 11.0;
                     self.glyphs.paint(
                         pos.as_str(),
                         cell_x + pad(),
@@ -3800,8 +3809,23 @@ impl ChainView {
                 // A working order is filled (`docs/design.md` §3), never a position's plain text.
                 if let Some(o) = m.order {
                     pos.clear();
-                    let _ = if m.position != 0 {
+                    // Partly filled says so even short (`S 3 2/5`): never a working order's look.
+                    let _ = if m.position != 0 && o.look != ticket::OrderLook::Partial {
                         ticket::write_order_short(&mut pos, o.side, o.open, more)
+                    } else if m.position != 0 {
+                        ticket::write_order_look(
+                            &mut pos,
+                            &self.product,
+                            o.side,
+                            o.open,
+                            o.qty,
+                            o.look,
+                            None,
+                        )
+                        .and_then(|_| match more {
+                            0 => Ok(()),
+                            n => std::fmt::Write::write_fmt(&mut pos, format_args!(" +{n}")),
+                        })
                     } else {
                         ticket::write_order_look(
                             &mut pos,
@@ -4747,8 +4771,12 @@ impl ChainView {
                                 .h(crate::zoom::ui(18.0))
                                 .overflow_hidden()
                                 .min_w_0()
-                                // Narrow: not even a whole one fits beside the switch.
-                                .when(!narrow, |d| d.children(chips)),
+                                // Narrow: not even a whole one fits beside the switch. Below
+                                // CHIPS_MIN the header's controls leave no room for a whole chip:
+                                // the expiry is named in the title, and Left/Right change it.
+                                .when(!narrow && at_100(self.header_width()) >= CHIPS_MIN, |d| {
+                                    d.children(chips)
+                                }),
                         ),
                 ),
             )
@@ -4786,19 +4814,18 @@ impl ChainView {
                             .flex_shrink_0()
                             .items_center()
                             .gap_1()
-                            .px_1()
                             .cursor_pointer()
-                            .border_1()
-                            .rounded_sm()
-                            .bg(t.panel)
-                            .border_color(if open { t.accent } else { t.axis_line })
-                            .hover(move |d| d.border_color(t.accent))
                             .text_color(t.text_main)
                             .child(trade_bar::account_badge(badge, &t))
-                            .child(if narrow {
-                                "▾".to_owned()
-                            } else {
-                                format!("{name} ▾")
+                            // Narrow: the badge alone, as before (the feed's word keeps its room).
+                            .when(!narrow, |d| {
+                                d.px_1()
+                                    .border_1()
+                                    .rounded_sm()
+                                    .bg(t.panel)
+                                    .border_color(if open { t.accent } else { t.axis_line })
+                                    .hover(move |d| d.border_color(t.accent))
+                                    .child(format!("{name} ▾"))
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -6052,7 +6079,8 @@ fn hold_rows(
 /// Cancel can clip: Cancel for all of them stays).
 pub fn strip_orders_fit(width: f32, narrow: bool, has_position: bool, orders: usize) -> usize {
     const ORDER_W: f32 = 150.0;
-    let mut room = width - 2.0 * pad();
+    // In 100 % units, as `width` is.
+    let mut room = width - 2.0 * PAD;
     if !narrow {
         room -= 150.0; // the contract's name
     }
