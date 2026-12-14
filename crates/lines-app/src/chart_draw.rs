@@ -372,7 +372,7 @@ impl ChartDrawings {
 
     /// Whether Enter or Esc has a drawing gesture to act on, so it goes there before a staged
     /// order (`chart_trade::staged_takes_key`): Esc backs out of a tool, a placement, a measure
-    /// or a drag; Enter pins a measure. A selection alone doesn't hold Esc: it stays on screen
+    /// or a drag; Enter pins a measure or edits the selected note. A selection alone doesn't hold Esc: it stays on screen
     /// after the gesture, and the staged order is the more recent thing to back out of.
     pub fn wants(&self, key: &str) -> bool {
         self.typing()
@@ -385,7 +385,9 @@ impl ChartDrawings {
                         || self.measure.is_some()
                         || self.drag.is_some()
                 }
-                "enter" => self.measure.is_some(),
+                // A measure to pin, or a selected note to edit: never a staged order sent by
+                // an Enter meant for the note.
+                "enter" => self.measure.is_some() || self.can_edit_note(),
                 _ => false,
             }
     }
@@ -419,7 +421,6 @@ impl ChartDrawings {
             self.tool = None;
             self.pending = None;
             self.note = None;
-            self.note_editing = None;
             self.note_editing = None;
             self.stroke = None;
             self.measure = None;
@@ -777,7 +778,6 @@ impl ChartDrawings {
             self.tool = None;
             self.pending = None;
             self.note = None;
-            self.note_editing = None;
             self.note_editing = None;
         } else if self.confirm_clear {
             self.confirm_clear = false;

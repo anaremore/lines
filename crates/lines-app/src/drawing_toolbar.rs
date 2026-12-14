@@ -164,9 +164,11 @@ pub fn dock_from(
         (Dock::Left, Some(h)) => {
             // Back to the column (from the row it flipped to) with a pixel to spare.
             let spare = if was == Some(Dock::Top) { 1.0 } else { 0.0 };
+            // The row from the column, or back at all, with a pixel to spare too.
+            let row_spare = if was == Some(Dock::Top) { 0.0 } else { 1.0 };
             if h >= len + spare {
                 Some(Dock::Left)
-            } else if width >= len {
+            } else if width >= len + row_spare {
                 Some(Dock::Top)
             } else {
                 None

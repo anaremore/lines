@@ -23,8 +23,14 @@ use crate::pnl::PnlDisplay;
 /// Shown when a handle is dragged with no linked DOM enabled (a chart shows no switch).
 pub const ENABLE_TO_ADD: &str = "Enable trading on the linked DOM to add a stop or target";
 
+/// How far a position tag sits from its line (line y − the tag's centre, px): a position-line
+/// drag pressed on the tag adds it to the pointer's y, so it reads as pressed on the line.
+pub fn pos_grab_dy(tag: &lines_core::geometry::order_tags::TagBox) -> f32 {
+    tag.line_y - (tag.top + tag.h * 0.5)
+}
+
 /// A market strip button pressed again within a double click: never a second order.
-pub const SECOND_PRESS_IGNORED: &str = "Pressed twice: one order sent";
+pub const SECOND_PRESS_IGNORED: &str = "Second press ignored";
 
 /// A chart's resize upward with no linked DOM enabled.
 pub const ENABLE_TO_GROW: &str = "Enable trading on the linked DOM to add to an order";
@@ -59,7 +65,8 @@ pub struct Switches(pub Vec<crate::workspace::DomSwitch>);
 
 impl gpui::Global for Switches {}
 
-/// Keep [`Switches`] as `now` (set only when it changed, so nothing observes a no-op).
+/// Keep [`Switches`] as `now`: set only when it changed, so the charts observing it
+/// (`ChartView::new`) wake only for a real arm or disarm.
 pub fn publish_switches(now: &[crate::workspace::DomSwitch], cx: &mut gpui::App) {
     if cx.try_global::<Switches>().is_none_or(|s| s.0 != now) {
         cx.set_global(Switches(now.to_vec()));
@@ -474,6 +481,10 @@ pub struct ChartTradeState {
     pub pos_tag: Option<TagBox>,
     /// The position line is being dragged (phase 2): `adding` follows the pointer's side.
     pub pos_drag: bool,
+    /// How far the position tag sat from its line when pressed (line y − tag centre, px): a
+    /// tag stepped off its line (under the legend, `ChartView::paint`) drags as if pressed on
+    /// the line, so the exit's kind still follows the drag's direction from the average.
+    pub pos_grab_dy: f32,
     /// Where an add drag (handle or position line) was pressed, plot-local y, and the farthest
     /// the pointer has moved from it (px): under [`DRAG_PX`] it was a click.
     pub press_y: f32,
@@ -1462,6 +1473,7 @@ impl Default for ChartTradeState {
             add_from: None,
             pos_tag: None,
             pos_drag: false,
+            pos_grab_dy: 0.0,
             press_y: 0.0,
             moved: 0.0,
             strip_pick: None,
@@ -2207,6 +2219,42 @@ mod tests {
         m.refresh(|_| false);
         assert_eq!(m.cancel_all(), None, "nothing to cancel");
         assert_eq!(m.cancel_all(), None);
+    }
+
+    /// A position tag stepped off its line (under the legend) drags as if pressed on its line:
+    /// a short drag up from a long's tag is toward profit (a target), wherever the tag sits.
+    #[test]
+    fn a_displaced_position_tag_drags_from_its_line() {
+        use lines_core::geometry::order_tags::{TagBox, position_drag_exit};
+        let vp = lines_core::Viewport {
+            width: 400.0,
+            height: 400.0,
+            price_lo: 600_000.0,
+            price_hi: 604_000.0,
+            ..lines_core::Viewport::default()
+        };
+        // The average at y 20; the tag drawn 93 px below it.
+        let avg = 603_800.0;
+        let line_y = vp.price_to_y(avg) as f32;
+        let tag = TagBox {
+            line_y,
+            top: line_y + 93.0 - 10.0,
+            h: 20.0,
+            ..TagBox::default()
+        };
+        let dy = pos_grab_dy(&tag);
+        assert!((dy + 93.0).abs() < 0.01);
+        // Pressed at the tag's centre, dragged 10 px up.
+        let pointer = f64::from(tag.top + tag.h * 0.5 - 10.0);
+        let to = lines_core::geometry::snap_price(&vp, pointer + f64::from(dy), 25).unwrap();
+        assert_eq!(
+            position_drag_exit(1, avg, to),
+            Some(true),
+            "a target, not a stop"
+        );
+        // Without the offset, the same drag would have been a stop.
+        let raw = lines_core::geometry::snap_price(&vp, pointer, 25).unwrap();
+        assert_eq!(position_drag_exit(1, avg, raw), Some(false));
     }
 
     /// ↑/↓ select a row with an open order (finished ones are skipped, nothing moves), and Del

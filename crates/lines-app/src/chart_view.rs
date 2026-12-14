@@ -282,7 +282,9 @@ const STOP_ALL_LABEL: &str = "Stop all";
 /// A press on the order strip waiting for its release (`ChartView::strip_press`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum StripPress {
-    Order(crate::chart_trade::StripOrder),
+    /// A button, and whether the press may act (`chart_trade::strip_press_acts`, from the
+    /// press's own click count: a double click's second press never sends a second order).
+    Order(crate::chart_trade::StripOrder, bool),
     /// − (false) or + (true).
     Step(bool),
 }
@@ -958,6 +960,17 @@ impl ChartView {
         // Poll the lock-free revision counter at ~120 Hz; redraw only on change. Reads the
         // view's current store, which changes when the picker switches symbols.
         pane::watch_store(cx);
+        // A DOM armed or disarmed (any window): the order strip and the position's handles
+        // redraw live or dimmed at once, a quiet chart (a paused replay, a closed market) too.
+        cx.observe_global::<crate::chart_trade::Switches>(|v: &mut Self, cx| {
+            let live = cx
+                .try_global::<crate::chart_trade::Switches>()
+                .is_some_and(|s| crate::workspace::chart_trades(v, &s.0));
+            if live != v.live {
+                cx.notify();
+            }
+        })
+        .detach();
         let mut studies = crate::studies::Studies::new(fixture.indicators.clone());
         studies.attach(feed_info(&store));
         let separate_fixture = fixture.separate_studies;
@@ -3030,8 +3043,11 @@ impl ChartView {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |v, _, _, cx| {
-                        cx.stop_propagation();
-                        if v.strip_press.take() == Some(StripPress::Step(up)) {
+                        // Only its own press's release: another gesture's (a tag drag, a pan)
+                        // goes on to the chart.
+                        if v.strip_press == Some(StripPress::Step(up)) {
+                            cx.stop_propagation();
+                            v.strip_press = None;
                             crate::trade_bar::step_size(v, up, cx);
                         }
                     }),
@@ -3174,21 +3190,29 @@ impl ChartView {
                         // Recorded for what's pressed next; its verdict can't refuse more than
                         // this.
                         let _ = crate::popover::second_press(ev.click_count, ev.position);
-                        v.strip_press = Some(StripPress::Order(o));
+                        let acts = crate::chart_trade::strip_press_acts(o, ev.click_count);
+                        v.strip_press = Some(StripPress::Order(o, acts));
                     }),
                 )
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(move |v, ev: &MouseUpEvent, _, cx| {
-                        cx.stop_propagation();
-                        if v.strip_press.take() != Some(StripPress::Order(o)) {
+                    cx.listener(move |v, _: &MouseUpEvent, _, cx| {
+                        // Only its own press's release: another gesture's (a tag drag, a pan)
+                        // goes on to the chart.
+                        let Some(StripPress::Order(p, acts)) = v.strip_press else {
+                            return;
+                        };
+                        if p != o {
                             return;
                         }
-                        if crate::chart_trade::strip_press_acts(o, ev.click_count) {
+                        cx.stop_propagation();
+                        v.strip_press = None;
+                        if acts {
                             v.strip_pressed(o, cx);
-                        } else {
-                            // A fast second press on a market button: one order per click,
-                            // and the trader sees the second one went nowhere.
+                        } else if v.trade.local_flash().is_none() {
+                            // A fast second press on a market button: one order per click, and
+                            // the trader sees the second went nowhere (never over a refusal
+                            // the first press just showed).
                             v.trade.flash(crate::chart_trade::SECOND_PRESS_IGNORED);
                             cx.notify();
                         }
@@ -4440,7 +4464,13 @@ impl ChartView {
             } else {
                 let (_, y) = self.local(ev.position);
                 let tick = self.instrument.price.tick;
-                if let Some(to) = lines_core::geometry::snap_price(&self.vp, y, tick) {
+                // The position line's drag, as if pressed on the line (its tag may sit off it).
+                let at = if self.ct.pos_drag {
+                    y + f64::from(self.ct.pos_grab_dy)
+                } else {
+                    y
+                };
+                if let Some(to) = lines_core::geometry::snap_price(&self.vp, at, tick) {
                     if let Some(d) = &mut self.ct.drag {
                         d.to = Price(to.0 + self.ct.grab);
                     }
@@ -4767,17 +4797,18 @@ impl ChartView {
             // The position line's tag (phase 2): drag it toward profit for a target, toward
             // loss for a stop; released, the same reduce-only exit as the handles.
             if self.ct.position.is_some()
-                && self
-                    .ct
-                    .pos_tag
-                    .is_some_and(|t| t.contains(x as f32, y as f32))
+                && let Some(t) = self.ct.pos_tag.filter(|t| t.contains(x as f32, y as f32))
             {
                 self.ct.pos_drag = true;
                 self.ct.adding = None;
                 self.ct.press_y = y as f32;
                 self.ct.moved = 0.0;
-                self.ct.add_from =
-                    lines_core::geometry::snap_price(&self.vp, y, self.instrument.price.tick);
+                self.ct.pos_grab_dy = crate::chart_trade::pos_grab_dy(&t);
+                self.ct.add_from = lines_core::geometry::snap_price(
+                    &self.vp,
+                    y + f64::from(self.ct.pos_grab_dy),
+                    self.instrument.price.tick,
+                );
                 cx.notify();
                 return true;
             }

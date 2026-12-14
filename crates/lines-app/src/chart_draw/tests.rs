@@ -1264,6 +1264,9 @@ fn a_selected_note_edits_its_text() {
     // The note just placed is selected (a tool still armed only takes clicks on the plot).
     assert_eq!(r.d.selected, Some(note.id));
     assert!(r.d.can_edit_note());
+    // A selected note holds Enter ahead of a staged order (`wants`): an Enter meant for the
+    // note never sends an order.
+    assert!(r.d.wants("enter"));
     // Enter: typing again, the old text there.
     assert_eq!(r.d.key("enter", None), Key::Handled);
     assert!(r.d.typing());
