@@ -333,6 +333,7 @@ pub fn compute(cal: &SessionCalendar, bars: &[Bar], spec: &SessionLevelsSpec) ->
     }
     if spec.overnight
         && let Some(r) = rth.filter(|r| cur.open < r.open)
+        && cur.open <= now
     {
         match high_low(window(bars, cur.open, r.open)) {
             Some((h, l)) => {

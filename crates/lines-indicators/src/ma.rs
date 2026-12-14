@@ -88,7 +88,7 @@ pub struct MaSpec {
     /// Which average (`"ma"`: the config's own `"kind"` is the study's).
     #[serde(rename = "ma")]
     pub kind: MaKind,
-    /// Bars averaged, `1..=MAX_LEN` (kept in range on reading: [`MaSpec::len`]).
+    /// Bars averaged, `1..=MAX_LEN` (kept in range on reading: [`MaSpec::period`]).
     pub length: u16,
     #[serde(skip_serializing_if = "MaSource::is_close")]
     pub source: MaSource,

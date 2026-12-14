@@ -1053,6 +1053,13 @@ impl Studies {
                 }
                 let last =
                     lines_indicators::render::build_ma_columns(spec, bars, vp, &mut s.columns);
+                // The value at the newest bar, as a VWAP's (panned back, its off-scale
+                // marker and end tag still know where the line is now).
+                let newest = bars.bars.last().map(|b| b.time);
+                let last = match last {
+                    Some((t, v)) if Some(t) == newest => Some((t, v)),
+                    _ => newest.zip(lines_indicators::ma::newest(spec, bars.bars)),
+                };
                 s.newest_time = last.map(|(t, _)| t);
                 s.newest_vwap = last.map(|(_, v)| v);
                 s.short = bars.len() < spec.period();
@@ -2453,8 +2460,11 @@ impl Studies {
                 // range still forming). Nothing when the product has no session hours (said
                 // next).
                 use lines_indicators::LevelGroup as G;
+                // Not before the first bar: nothing is missing yet.
+                let base_empty = s.levels_key.is_none_or(|k| k.1 == 0);
                 let missing = |g: G| {
-                    s.levels_key.is_some()
+                    !base_empty
+                        && lines_feed::catalog::sessions(product.id).is_some()
                         && spec.shows(g)
                         && (g != G::Overnight || s.has_rth)
                         && !s.levels.iter().any(|l| l.kind.group() == g)
@@ -3613,7 +3623,7 @@ mod tests {
         // bar holding its start.
         let n_levels = st.list[0].levels.iter().count();
         let hourly: Vec<lines_core::Bar> = base.iter().step_by(60).copied().collect();
-        let mut vp_h = vp.clone();
+        let mut vp_h = vp;
         vp_h.right_index = (hourly.len() - 1) as f64;
         st.prepare(
             BarsView::fixed(&hourly, 3_600_000),
@@ -3635,7 +3645,7 @@ mod tests {
         assert!((rth.x0 - want).abs() < 1e-3, "{} vs {want}", rth.x0);
         // Two day bars: Wednesday's and Thursday's (from 17:00 CT the day before).
         let daily = [base[0], base[24 * 60]];
-        let mut vp_d = vp.clone();
+        let mut vp_d = vp;
         vp_d.right_index = 1.0;
         st.prepare(
             BarsView::fixed(&daily, 86_400_000),
