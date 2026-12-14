@@ -795,7 +795,8 @@ struct Cli {
     #[arg(long, requires = "screenshot", value_parser = zoom::parse_step)]
     ui_zoom_to: Option<u16>,
     /// Screenshot: open a workspace prompt: `palette` (`palette:QUERY` typed into it), `open`
-    /// (Open workspace) or `save` (Save workspace as).
+    /// (Open workspace), `save` (Save workspace as), `guardrails`, `calendar` or `replay`
+    /// (`replay:QUERY`; Open recording… on synthetic rows).
     #[arg(long, requires = "screenshot")]
     prompt: Option<String>,
     /// Screenshot: every pop-up panel as if dragged to X,Y (window logical px of its top-left;

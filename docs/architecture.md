@@ -118,6 +118,7 @@ cargo run -p lines-app --features screenshot -- --replay recordings/x.lfr \
 # step `move PRICE` sends that move (the newest working entry, with its held exits).
 # --order-size N starts every symbol at that order size; --max-order-qty N sets the paper accounts' largest allowed order (a larger size shows "max N"), over Settings › Accounts › Largest order for that run.
 # --replay-bar shows the replay bar paused at --at (an interactive replay always has it); --replay-playing shows it as playing.
+# --replay-window: a replay opened from another Lines window (Open recording…, `replay_bar::open_in_window`): saves no workspace, finishes no data folder move, and its replay bar has ✕ (close); with a screenshot it shows that ✕.
 # --order-strip shows the order strip on the first chart; --strip-pick buy|sell shows it with that limit's price pick armed.
 # --drawing-tools [left|top] shows the drawing toolbar on the first chart (and sets the dock); --draw-tool NAME starts it in drawing mode with that tool
 # (trend, hline, vline, rect, note, measure, ...); --select-drawing ID (with --drawings) selects that drawing.
@@ -211,7 +212,7 @@ cargo run -p lines-app --features screenshot -- --replay recordings/x.lfr \
 # DOM/T&S evidence from synthetic data: record the mock (it has depth), then shoot the replay:
 #   lines --source mock --headless 6 --record recordings/dom-mock.lfr
 #   lines --replay recordings/dom-mock.lfr --screenshot out.png --size 1600x900 --dom-grouping 2 --large-print 6
-# --prompt palette[:QUERY]|open|save|guardrails|calendar opens a workspace prompt (guardrails: the palette's list; calendar: opens or focuses the economic calendar pane); --panel-at X,Y draws every pop-up panel as if dragged there (kept inside the window).
+# --prompt palette[:QUERY]|open|save|guardrails|calendar|replay[:QUERY] opens a workspace prompt (guardrails: the palette's list; calendar: opens or focuses the economic calendar pane; replay (or recordings): Open recording… on synthetic rows, never the data folder's); --panel-at X,Y draws every pop-up panel as if dragged there (kept inside the window).
 # --picker "nq" renders the symbol picker open on that query (screenshots never read or write user settings).
 # Backtest a strategy (decision 0025), headless: --backtest NAME --replay FILE|DIR [--replay-levels DIR]
 #   --backtest-config settings.json [--report out.json]. The public build has only the example `level-touch`.
