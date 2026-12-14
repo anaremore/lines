@@ -545,7 +545,8 @@ impl GroupPage {
                     .borrow()
                     .get(self.focus.get().min(n - 1))
                     .cloned();
-                if let Some(a) = a {
+                // A held key never presses Delete group twice (its second press deletes).
+                if let Some(a) = a.filter(|a| !(ev.is_held && *a == Action::Delete)) {
                     self.press(a, cx);
                 }
             }

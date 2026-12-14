@@ -497,10 +497,13 @@ pub fn unavailable_body<V: Pane>(
                 MouseButton::Left,
                 cx.listener(|_: &mut V, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    crate::settings_view::open_section(
-                        crate::settings_schema::Section::Connections,
-                        cx,
-                    );
+                    // After this update: opening (or raising) Settings updates its window.
+                    cx.defer(|cx| {
+                        crate::settings_view::open_section(
+                            crate::settings_schema::Section::Connections,
+                            cx,
+                        )
+                    });
                 }),
             )
     });

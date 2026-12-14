@@ -500,6 +500,7 @@ impl DownloadWindow {
         // Delete on a selected stored day: its two-press Delete.
         if k.key == "delete"
             && let Some(i) = self.model.selected
+            && self.model.store_actions(i).contains(&StoreAction::Delete)
         {
             self.store_press(i, StoreAction::Delete, ev.is_held, cx);
             return;

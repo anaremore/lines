@@ -273,7 +273,7 @@ impl State {
                 started: true,
             } => format!("Not set up: needs {needs} to connect"),
             State::NextStart => "On when Lines restarts".to_owned(),
-            State::KeyInvalid => "Not set up: the saved key isn't valid".to_owned(),
+            State::KeyInvalid => "Not set up: the key isn't valid".to_owned(),
             State::Idle => "Idle: connects when a pane shows its symbols".to_owned(),
             State::Connecting => "Connecting…".to_owned(),
             State::Connected { feeds: 1 } => "Connected: 1 symbol".to_owned(),
@@ -658,11 +658,17 @@ pub fn check_secret(field: &Field, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// After `source`'s secret `field` was saved or removed: anything that cached its answer looks
-/// again (Databento's key status, which the card, the availability check and the next start
-/// read). Reads the keychain: call it off the UI thread.
-pub fn secret_changed(source: &str, key: &str) {
-    if source == crate::DATABENTO && key == "api-key" {
+/// After `source`'s secret `field` was saved: while Databento is in this run with a key, its
+/// cached key status is looked up again (a replaced key of the wrong shape then says so
+/// wherever the run checks it). Never when it isn't in the run (it starts at the next start,
+/// and a pane saved on it keeps saying it isn't set up until then) and never on a remove (its
+/// feeds keep the key they connected with; the card says "not set up"). Reads the keychain:
+/// call it off the UI thread.
+pub fn secret_saved(source: &str, key: &str) {
+    if source == crate::DATABENTO
+        && key == "api-key"
+        && lines_databento::key::status_if_known() == Some(Ok(()))
+    {
         let _ = lines_databento::key::refresh();
     }
 }

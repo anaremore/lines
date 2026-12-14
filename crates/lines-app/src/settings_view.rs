@@ -141,6 +141,8 @@ pub(crate) fn observe_os_appearance<V: 'static>(
 /// saved entry back and says why on the row.
 struct Awaiting {
     index: usize,
+    /// The account it changed (the page's target then).
+    account: Option<String>,
     id: lines_trading::CommandId,
     /// The entries this change wrote: (key, before, after). A refusal puts `before` back
     /// unless a later change has rewritten the entry since (its own answer decides then).
@@ -1529,6 +1531,7 @@ impl SettingsWindow {
         if let Some(id) = commit(&before, &after, &self.target, cx) {
             self.awaiting.push(Awaiting {
                 index: i,
+                account: self.target.account.clone(),
                 id,
                 prop: prop_wrote,
                 guard: guard_wrote,
@@ -1703,6 +1706,8 @@ impl SettingsWindow {
             let value = list.value(k);
             let choice = fonts::UiFont::from_saved(Some(&value));
             let saved = fonts::UiFont::from_saved(settings(cx).ui_font.as_deref());
+            // Whatever is being tried goes first: picking the saved font again shows it.
+            self.revert_font(cx);
             if choice != fonts::UiFont::BuiltIn && choice != saved {
                 if let Some(p) = fonts::apply(&choice) {
                     crate::workspace::notice(p, cx);
@@ -1711,7 +1716,6 @@ impl SettingsWindow {
                 cx.refresh_windows();
                 return;
             }
-            self.font_trial = None;
         }
         if let Some(i) = schema::index_of(list.key()) {
             self.set(i, Value::Text(list.value(k)), false, cx);
@@ -1994,10 +1998,12 @@ impl SettingsWindow {
                         cx.notify();
                         return;
                     }
-                    "enter" => {
+                    // A held Enter (the one that picked the font from the list) never keeps it.
+                    "enter" if !ev.is_held => {
                         self.keep_font(cx);
                         return;
                     }
+                    "enter" => return,
                     _ => {}
                 }
             }
@@ -3627,22 +3633,17 @@ impl SettingsWindow {
             };
             // What is in force now, when the core holds a looser value back; a Data row's
             // flag, restart, progress or failure line.
-            // Not while a change of this row waits for the core's answer, or once its note
-            // says what was done ("Tightened $1,500 → $1,000: applies now"): the core's
-            // value in force lags the change by a frame or more, and "In force $1,500 now"
-            // above that note would contradict it.
-            let status = (!status_superseded(
-                self.awaiting.iter().any(|a| a.index == i),
-                self.note
-                    .as_ref()
-                    .is_some_and(|n| n.0 == i && matches!(n.2, Tone::Done)),
-            ))
-            .then(|| schema::status(st, prefs, &self.target, &self.facts))
-            .flatten()
-            .map(|line| {
-                let color = tone_color(&line);
-                small(line, color)
-            });
+            // Not while a change of this row on this account waits for the core's answer:
+            // the core's value in force lags it, and "In force $1,500 now" above "Tightened
+            // $1,500 → $1,000: applies now" would contradict it. Once answered, the core's
+            // own value decides again (a looser one held back still shows).
+            let status = (!status_superseded(&self.awaiting, i, &self.target.account))
+                .then(|| schema::status(st, prefs, &self.target, &self.facts))
+                .flatten()
+                .map(|line| {
+                    let color = tone_color(&line);
+                    small(line, color)
+                });
             // The data folder: the folder in use, then what waits; other editors: the status
             // first, then their summary.
             if st.key == schema::DATA_FOLDER_KEY {
@@ -3951,7 +3952,6 @@ impl SettingsWindow {
                 if self.conn.press_remove(&name, key) {
                     self.conn.reload(Some(Box::new(move || {
                         let r = crate::connections::remove_secret(&name, key);
-                        crate::connections::secret_changed(&name, key);
                         if name == crate::econ_refresh::NAME {
                             crate::econ_refresh::refresh_now();
                         }
@@ -3990,7 +3990,7 @@ impl SettingsWindow {
         match c {
             Commit::Secret(name, key, value) => self.conn.reload(Some(Box::new(move || {
                 let r = crate::connections::set_secret(&name, key, &value);
-                crate::connections::secret_changed(&name, key);
+                crate::connections::secret_saved(&name, key);
                 if name == crate::econ_refresh::NAME {
                     crate::econ_refresh::refresh_now();
                 }
@@ -4849,8 +4849,6 @@ impl Render for SettingsWindow {
     }
 }
 
-/// An Info value short enough to sit on its line's right ("Not locked out"); a longer one
-/// (a path, the accounts list) goes under the label.
 /// A scrolling page's thumb (top, height), from the last layout; `None` when it all fits.
 /// As the Download days list draws its own (`download_view`).
 fn scroll_thumb(scroll: &gpui::ScrollHandle) -> Option<(gpui::Pixels, gpui::Pixels)> {
@@ -4864,10 +4862,12 @@ fn scroll_thumb(scroll: &gpui::ScrollHandle) -> Option<(gpui::Pixels, gpui::Pixe
     Some((top, thumb))
 }
 
-/// Whether a row's "In force … now" status gives way: its change is in flight (`awaiting`),
-/// or its note already says what the change did (`noted`).
-fn status_superseded(awaiting: bool, noted: bool) -> bool {
-    awaiting || noted
+/// Whether row `i`'s "In force … now" status gives way: a change of it on `account` is in
+/// flight (the core hasn't answered it yet).
+fn status_superseded(awaiting: &[Awaiting], i: usize, account: &Option<String>) -> bool {
+    awaiting
+        .iter()
+        .any(|a| a.index == i && a.account == *account)
 }
 
 /// How long a UI font picked from the list is tried before it goes back by itself.
@@ -4879,6 +4879,8 @@ fn font_trial_text(font: &str, elapsed: std::time::Duration) -> String {
     format!("Keep {font}? Reverts in {left} s (Esc reverts)")
 }
 
+/// An Info value short enough to sit on its line's right ("Not locked out"); a longer one
+/// (a path, the accounts list) goes under the label.
 fn inline_text(s: &str) -> bool {
     !s.contains('\n') && s.chars().count() <= 40
 }
@@ -5153,16 +5155,30 @@ mod tests {
         );
     }
 
-    /// At its smallest the window leaves a row's label column its full width, and the widest
-    /// line's controls (the news window: two numbers and their words) fit their own line
-    /// below it with the ● and ↺ slots (they wrap there; the label never collapses).
-    /// A guardrail change in flight, or one its note describes, never shows the core's older
-    /// value as "In force … now" above "Tightened …: applies now".
+    /// A guardrail change in flight never shows the core's older value as "In force … now"
+    /// above "Tightened …: applies now"; another account's, or an answered one, still does.
     #[test]
     fn a_pending_change_hides_the_stale_in_force_line() {
-        assert!(status_superseded(true, false));
-        assert!(status_superseded(false, true));
-        assert!(!status_superseded(false, false));
+        let a = |index, account: &str| Awaiting {
+            index,
+            account: Some(account.to_owned()),
+            id: lines_trading::CommandId(1),
+            prop: Vec::new(),
+            guard: Vec::new(),
+            undo_at: None,
+        };
+        let waiting = [a(3, "paper")];
+        let paper = Some("paper".to_owned());
+        assert!(status_superseded(&waiting, 3, &paper));
+        assert!(!status_superseded(&waiting, 4, &paper), "another row");
+        assert!(
+            !status_superseded(&waiting, 3, &Some("eval".to_owned())),
+            "another account's core value still shows"
+        );
+        assert!(
+            !status_superseded(&[], 3, &paper),
+            "answered: the core decides"
+        );
     }
 
     /// A UI font picked from the list asks to be kept, counting down whole seconds.
@@ -5183,6 +5199,9 @@ mod tests {
         );
     }
 
+    /// At its smallest the window leaves a row's label column its full width, and the widest
+    /// line's controls (the news window: two numbers and their words) fit their own line
+    /// below it with the ● and ↺ slots (they wrap there; the label never collapses).
     #[test]
     fn the_smallest_window_keeps_the_label_column() {
         // The nav and its border, the main column's padding (px_3), the line's edge slot, its

@@ -88,8 +88,10 @@ pub struct EconView {
         crate::drop_list::DropList,
         gpui::ScrollHandle,
     )>,
-    /// The account the rows were built for (the trigger names it).
+    /// The account the rows were built for (the trigger names it), and whether it is the one
+    /// chosen (else the focused pane's: a chosen account no longer listed falls back).
     shown: Option<String>,
+    shown_chosen: bool,
 }
 
 impl EventEmitter<FeedChanged> for EconView {}
@@ -177,6 +179,7 @@ impl EconView {
             account: None,
             picker: None,
             shown: None,
+            shown_chosen: false,
         }
     }
 
@@ -294,11 +297,10 @@ impl EconView {
         let schedule = crate::econ_ui::schedule();
         let trading = Trading::try_global(cx);
         let listed = |a: &AccountId| trading.is_some_and(|t| t.account(a).is_some());
+        let chosen = self.account.clone().filter(listed);
         // The account chosen in Account ▾ while it is listed, else the focused pane's.
-        let account = self
-            .account
+        let account = chosen
             .clone()
-            .filter(listed)
             .or_else(|| crate::econ_ui::focused_account().filter(listed))
             .or_else(|| trading.and_then(Trading::default_account));
         let rule = match (account.as_ref(), trading) {
@@ -354,6 +356,7 @@ impl EconView {
             None => words,
         };
         self.shown = name;
+        self.shown_chosen = chosen.is_some();
         self.scroll = self.scroll.min(self.rows.len().saturating_sub(1));
         self.built = Some(key);
     }
@@ -662,7 +665,7 @@ impl EconView {
     /// "(focused)" while it follows the focused pane.
     fn account_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let text = trigger_text(self.account.is_some(), self.shown.as_deref());
+        let text = trigger_text(self.shown_chosen, self.shown.as_deref());
         let trigger = crate::drop_view::trigger(
             ("econ-account", 0),
             text.clone(),
