@@ -38,6 +38,9 @@ struct Asked {
     id: CommandId,
     label: String,
     at: Instant,
+    /// A cancel's order: refused because it already ended (an entry's cancel took its held
+    /// exits with it), it isn't said.
+    order: Option<OrderId>,
 }
 
 /// A Flatten's market order, watched until it closes or ends without closing.
@@ -214,10 +217,9 @@ impl PositionsView {
     }
 
     fn order_object(&self, r: &OrderRow) -> crate::pane_menu::MenuObject {
-        let product = lines_feed::catalog::get(r.contract.product);
         crate::pane_menu::MenuObject::ListedOrder {
             id: r.id.0,
-            title: format!("{} · {}", model::order_title(r, product.as_ref()), r.name),
+            title: Self::order_label(r),
             off: self.cancel_reason(r),
         }
     }
@@ -274,7 +276,13 @@ impl PositionsView {
         let mut watch = Vec::new();
         self.asked.retain(|a| match st.result(a.id) {
             Some(Err(e)) => {
-                notes.push(format!("{}: {}", a.label, e.message));
+                let ended = a
+                    .order
+                    .and_then(|id| st.order(id))
+                    .is_some_and(|o| o.state.is_terminal());
+                if !ended {
+                    notes.push(format!("{}: {}", a.label, e.message));
+                }
                 false
             }
             Some(Ok(ids)) => {
@@ -396,6 +404,7 @@ impl PositionsView {
                 id,
                 label: Self::label(r),
                 at: Instant::now(),
+                order: None,
             });
         }
     }
@@ -438,9 +447,13 @@ impl PositionsView {
             .partition(|r| self.cancel_reason(r).is_none());
         if let Some(r) = off.first() {
             let why = self.cancel_reason(r).unwrap_or_default();
+            let same = off
+                .iter()
+                .all(|o| self.cancel_reason(o).as_ref() == Some(&why));
             self.note = Some(match off.len() {
                 1 => format!("{}: {why}", Self::order_label(r)),
-                n => format!("{n} orders not canceled: {why}"),
+                n if same => format!("{n} orders not canceled: {why}"),
+                n => format!("{n} orders not canceled: each row's Cancel off says why"),
             });
         }
         if open.is_empty() {
@@ -458,6 +471,7 @@ impl PositionsView {
                 id,
                 label: Self::order_label(r),
                 at: Instant::now(),
+                order: Some(r.id),
             });
         }
     }

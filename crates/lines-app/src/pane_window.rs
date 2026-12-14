@@ -741,6 +741,11 @@ mod tests {
         ] {
             assert_eq!(command(c), Some(c));
         }
+        // A popped-out positions pane's Show › runs here.
+        for l in crate::wsdoc::PositionsList::ALL {
+            let c = Command::PositionsShow(l);
+            assert_eq!(command(c), Some(c));
+        }
         // Starting stays in main windows (the strategy panel).
         assert_eq!(command(Command::Strategy(StrategyCmd::Start)), None);
     }
