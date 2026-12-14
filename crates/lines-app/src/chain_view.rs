@@ -38,6 +38,20 @@
 //!   strikes stay in the same places, and keys move only among them; Home or another expiry let
 //!   go.
 //!
+//! - **Presses that act on orders** (Send, Arm, Discard, a row's or the strip's Close and
+//!   Cancel) act on a release over the same control; a press after the window moved, or a
+//!   double-click's second press aimed at what changed, does nothing (`popover::second_press`).
+//!   Flatten and Cancel all act on the press, refused once with a word after a change. The
+//!   press that brings the window forward never sends (`chain_ticket::just_activated`).
+//! - **Orders** read by their state (`docs/design.md` §3): pending outlined, working filled,
+//!   partly filled filled with what's left of how many (`B 3/5 @ 1.60`); the side is a letter.
+//! - **The ticket's size**: the presets, or the "…" field (digits, Enter keeps, Esc drops);
+//!   Shift+Up/Down step on past 10 (`chain_ticket::step_size`). **The account** is a field in
+//!   the header whose list picks one. **The wheel** over the plain chain moves by strike (not
+//!   while One-click holds the rows).
+//! - **UI zoom**: everything scales; rows never go under 20 px, and the width rules
+//!   (`NARROW_HEADER`, `EXITS_IN_HEADER`, `CHART_MIN_W`) are read in 100 % units.
+//!
 //! - **The option chart** (decision 0029; the Chart chip or the palette, saved with the pane): a
 //!   mode of this pane, so the ticket, One-click, positions and exits are this pane's and there is
 //!   one trading path. The underlying's chart sits beside the chain, and a strike's row sits at
@@ -76,7 +90,54 @@ use crate::trade_bar::{self, PaneTrade, TradeDoc};
 use crate::trading::Trading;
 use crate::wsdoc::PaneDoc;
 
-const ROW_H: f32 = 18.0;
+/// A row's height at 100 % (`crate::zoom`): its Close and Cancel are hit targets, so it never
+/// goes under [`MIN_HIT`].
+const ROW_H: f32 = 20.0;
+/// [`ROW_H`] at the UI zoom, never under its 100 % size (80 % makes text smaller, not targets).
+#[inline]
+fn row_h() -> f32 {
+    crate::zoom::f(ROW_H).max(ROW_H)
+}
+/// The CALLS / PUTS row and the column titles, at the zoom.
+#[inline]
+fn head_h() -> f32 {
+    2.0 * row_h()
+}
+/// [`MARKER_H`] at the zoom (a hit target).
+#[inline]
+fn marker_h() -> f32 {
+    f(crate::zoom::hit(MARKER_H))
+}
+/// [`LINE_GRAB`] at the zoom, never under it.
+#[inline]
+fn line_grab() -> f32 {
+    crate::zoom::f(LINE_GRAB).max(LINE_GRAB)
+}
+/// [`TAG_H`] at the zoom (a hit target).
+#[inline]
+fn tag_h() -> f32 {
+    f(crate::zoom::hit(TAG_H))
+}
+/// [`PAD`] at the zoom.
+#[inline]
+fn pad() -> f32 {
+    crate::zoom::f(PAD)
+}
+/// [`STRIP_H`] at the zoom.
+#[inline]
+fn strip_h() -> f32 {
+    f(crate::zoom::hit(MIN_HIT)) + crate::zoom::f(STRIP_H - MIN_HIT)
+}
+/// [`MARK_W`] at the zoom.
+#[inline]
+fn mark_w() -> f32 {
+    crate::zoom::f(MARK_W)
+}
+/// A width in 100 % units, as the width rules below are given (`trade_bar` does the same).
+#[inline]
+fn at_100(w: f32) -> f32 {
+    w / crate::zoom::get()
+}
 /// Below this the option chart shows only the chain (the rows need the chart to read by).
 const CHART_MIN_W: f32 = 760.0;
 /// Strikes the chart's auto-fit keeps in view beside the chain, so there are rows to choose from
@@ -86,13 +147,11 @@ const CHART_STRIKES: f64 = 10.0;
 const CHART_CHAIN_SHARE: f32 = 0.45;
 const TEXT_PX: f32 = 12.0;
 const PAD: f32 = 8.0;
-/// The CALLS / PUTS row and the column titles.
-const HEAD_H: f32 = 2.0 * ROW_H;
 /// The strips at the top and foot of the option chart's rows, for what the account has past them.
 /// Always kept clear of rows, so a marker appearing never covers one or takes its press.
 const MARKER_H: f32 = MIN_HIT;
-/// How far from a line a press takes hold of it.
-const LINE_GRAB: f32 = 4.0;
+/// How far from a line a press takes hold of it (each side): wide enough to find by eye.
+const LINE_GRAB: f32 = 6.0;
 /// A line's tag.
 const TAG_H: f32 = MIN_HIT;
 /// The armed rows' most height before they scroll.
@@ -426,6 +485,36 @@ pub struct ChainView {
     shot_restored: bool,
     /// The top of what's under the rows (strip, ticket, footer), this frame, beside a chart.
     foot_top: f32,
+    /// When the window last became active (`observe_window_activation`): a press this soon
+    /// after is the one that brought it forward, never an aimed One-click.
+    activated_at: Option<std::time::Instant>,
+    /// The window watched for activation, and the watch.
+    activation: Option<(gpui::WindowId, gpui::Subscription)>,
+    /// The order control pressed and not yet released (its element id): it acts on a release
+    /// inside it.
+    pressed: Option<gpui::SharedString>,
+    /// A press on a row's Close or Cancel, acted on at its release on the same control.
+    pressed_row: Option<RowAct>,
+    /// The account list (the header's account field) is open.
+    account_list: bool,
+    /// The ticket's Qty is being typed (digits; Enter keeps it, Esc drops it).
+    qty_typed: Option<String>,
+    /// What wheel steps left over, for the table's scroll.
+    wheel: crate::popover::WheelCarry,
+    /// The rows' Close and Cancel as painted last frame: the pointer's hand over them.
+    action_boxes: [Option<Bounds<Pixels>>; MAX_ACTION_BOXES],
+    /// The line whose grab band the pointer is on: drawn heavier, so what a press takes is seen.
+    hover_line: Option<usize>,
+}
+
+/// Row Close and Cancel controls given the pointing hand (more rows still act on a press).
+const MAX_ACTION_BOXES: usize = 48;
+
+/// A row's Close or Cancel, as pressed.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum RowAct {
+    Close(OptionKey),
+    Cancel(OptionKey, OrderId),
 }
 
 /// Rows kept per frame (a pane taller than this shows this many).
@@ -529,9 +618,22 @@ struct Mark {
     right: Right,
     position: i64,
     avg: Option<f64>,
-    order: Option<(OrderId, Side, i64, Option<Price>)>,
+    order: Option<MarkOrder>,
     /// Working orders on it.
     orders: u32,
+}
+
+/// The first open order on a series, as its row shows it.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct MarkOrder {
+    id: OrderId,
+    side: Side,
+    /// Still to fill.
+    open: i64,
+    /// Its size.
+    qty: i64,
+    price: Option<Price>,
+    look: ticket::OrderLook,
 }
 
 impl Frame {
@@ -573,7 +675,18 @@ impl Frame {
             let Some(k) = o.contract.option_key().filter(|k| k.expiry == expiry) else {
                 continue;
             };
-            let first = (o.id, o.side, o.qty.0 - o.filled.0, o.kind.prices().next());
+            // An order of no known outcome isn't drawn as working (`order_look`).
+            let Some(look) = ticket::order_look(&o.state, o.filled.0) else {
+                continue;
+            };
+            let first = MarkOrder {
+                id: o.id,
+                side: o.side,
+                open: o.qty.0 - o.filled.0,
+                qty: o.qty.0,
+                price: o.kind.prices().next(),
+                look,
+            };
             match self
                 .marks
                 .iter_mut()
@@ -718,8 +831,8 @@ impl Frame {
         self.candidates.clear();
         for (i, r) in chain.rows.iter().enumerate() {
             let y = scale.y(r.strike);
-            let row_top = y - ROW_H / 2.0;
-            if row_top < top || row_top + ROW_H > scale.bottom().min(bottom) {
+            let row_top = y - row_h() / 2.0;
+            if row_top < top || row_top + row_h() > scale.bottom().min(bottom) {
                 continue;
             }
             if self.candidates.len() == self.candidates.capacity() {
@@ -733,7 +846,7 @@ impl Frame {
                 distance: money.map_or(0.0, |m| (y - m).abs()),
             });
         }
-        pick_rows(&mut self.candidates, ROW_H, &mut self.picked);
+        pick_rows(&mut self.candidates, row_h(), &mut self.picked);
         self.ys.clear();
         self.held.clear();
         for c in &self.picked {
@@ -759,7 +872,7 @@ impl Frame {
             let (held, working) = (m.position != 0, m.orders);
             match row.and_then(|n| self.ys.get(n)) {
                 // Its row is on screen, and so is its side.
-                Some(top) if top + ROW_H <= foot_top && self.hidden_side != Some(m.right) => {}
+                Some(top) if top + row_h() <= foot_top && self.hidden_side != Some(m.right) => {}
                 // Its row is behind the foot, or its side isn't shown.
                 Some(_) => {
                     off.between.held += u32::from(held);
@@ -769,7 +882,7 @@ impl Frame {
                     &mut off,
                     m.strike,
                     scale.y(m.strike),
-                    ROW_H,
+                    row_h(),
                     self.area,
                     held,
                     working,
@@ -795,7 +908,7 @@ impl Frame {
     fn locked_at(&self, y: f32) -> Option<Price> {
         self.ys
             .iter()
-            .position(|t| y >= *t && y < *t + ROW_H)
+            .position(|t| y >= *t && y < *t + row_h())
             .and_then(|n| self.rows.get(n))
             .map(|r| r.strike)
     }
@@ -831,6 +944,16 @@ struct Layout {
     rows: usize,
     /// The price row's visual index.
     line_at: Option<usize>,
+}
+
+impl Layout {
+    /// One side's bid and ask cells.
+    fn calls_or_puts(&self, right: Right) -> Quotes {
+        match right {
+            Right::Call => self.calls,
+            Right::Put => self.puts,
+        }
+    }
 }
 
 /// Where one side's bid and ask cells are.
@@ -968,13 +1091,22 @@ impl ChainView {
             one_click: false,
             asked: Vec::new(),
             aimed: false,
+            activated_at: None,
+            activation: None,
+            pressed: None,
+            pressed_row: None,
+            account_list: false,
+            qty_typed: None,
+            wheel: crate::popover::WheelCarry::default(),
+            action_boxes: [None; MAX_ACTION_BOXES],
+            hover_line: None,
             now: None,
             quotes_stale: false,
             sent_at: None,
             watching: Vec::new(),
             shot,
             // Its painted rows don't zoom yet (docs/known-gaps.md): neither does its text.
-            glyphs: Glyphs::fixed(TEXT_PX),
+            glyphs: Glyphs::new(TEXT_PX),
             bounds: Bounds::default(),
             layout: Layout::default(),
             chart: None,
@@ -1075,7 +1207,7 @@ impl ChainView {
 
     /// The chart beside the chain is on and has room.
     fn chart_shown(&self) -> bool {
-        self.chart.is_some() && self.pane_w >= CHART_MIN_W
+        self.chart.is_some() && at_100(self.pane_w) >= CHART_MIN_W
     }
 
     /// P&L to close on or off (decision 0029). The chain narrows or widens, so every row and
@@ -1348,7 +1480,8 @@ impl ChainView {
     /// One-click ends if the window has moved or changed size: the pointer can be over another
     /// cell. The size counts because on Linux a top-edge resize or vertical maximize doesn't report
     /// a new origin. A move needn't bring a paint, so a press looks too, before it can send.
-    fn check_window_moved(&mut self, window: &Window) {
+    /// Whether it had moved: a press then acts on nothing (what it was aimed at has moved).
+    fn check_window_moved(&mut self, window: &Window) -> bool {
         let b = window.bounds();
         let at = (
             f(b.origin.x),
@@ -1356,10 +1489,93 @@ impl ChainView {
             f(b.size.width),
             f(b.size.height),
         );
-        if crate::chain_lock::table_moved(self.frame.window_at, at) {
+        let moved = crate::chain_lock::table_moved(self.frame.window_at, at);
+        if moved {
             self.rows_moved();
         }
         self.frame.window_at = Some(at);
+        moved
+    }
+
+    /// Whether a press on one of the pane's order controls must do nothing: a popover open
+    /// anywhere (the press only closes it), the window moved since it was last looked at (One-click
+    /// ends; the control may not be where the pointer was aimed), or a double-click's second press
+    /// aimed at what changed (`popover::second_press`). An exit (Flatten, Cancel all) is refused
+    /// at most once and says so, so the next press acts (`docs/design.md` §3).
+    fn press_refused(
+        &mut self,
+        ev: &MouseDownEvent,
+        exit: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if crate::popover::press_closes_popover(cx) {
+            cx.notify();
+            return true;
+        }
+        let moved = self.check_window_moved(window);
+        let second = if exit {
+            crate::popover::second_press_exit(ev.click_count, ev.position)
+        } else {
+            crate::popover::second_press(ev.click_count, ev.position)
+        };
+        if moved || second {
+            if exit {
+                self.note = Some("Press again: that press followed a change here".to_owned());
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// `el` acts on a release inside it (Send, Arm, Close, Cancel): the press arms it, past
+    /// [`Self::press_refused`]; a release elsewhere, or after the window moved, does nothing.
+    fn on_release(
+        el: gpui::Stateful<gpui::Div>,
+        id: gpui::SharedString,
+        cx: &mut Context<Self>,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (down, out) = (id.clone(), id.clone());
+        el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.pressed = None;
+                if this.press_refused(ev, false, window, cx) {
+                    return;
+                }
+                this.focus.focus(window, cx);
+                // A double-click's second press is never a second order.
+                if ev.click_count <= 1 {
+                    this.pressed = Some(down.clone());
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseUpEvent, window, cx| {
+                if this.pressed.as_ref() != Some(&id) {
+                    return;
+                }
+                this.pressed = None;
+                cx.stop_propagation();
+                if !this.check_window_moved(window) {
+                    act(this, window, cx);
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseUpEvent, _, _| {
+                if this.pressed.as_ref() == Some(&out) {
+                    this.pressed = None;
+                }
+            }),
+        )
     }
 
     /// The One-click switch.
@@ -1373,10 +1589,44 @@ impl ChainView {
         cx.notify();
     }
 
-    /// The next account: a ticket on the last one doesn't carry over.
+    /// The next account (the palette's): a ticket on the last one doesn't carry over.
     pub fn next_account(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = Trading::try_global(cx) {
             let next = t.next_account(self.trade.account.as_ref());
+            self.set_account(next, cx);
+        }
+    }
+
+    /// Open or close the account list (the header's account field).
+    fn toggle_account_list(&mut self, cx: &mut Context<Self>) {
+        if self.account_list {
+            return self.close_account_list(cx);
+        }
+        self.account_list = true;
+        crate::popover::opened(
+            cx,
+            crate::popover::Kind::Account,
+            |v: &mut Self, cx| v.close_account_list(cx),
+            |v: &Self| v.account_list,
+        );
+        cx.notify();
+    }
+
+    /// Close the account list, if open (a row picked, Esc, a press outside, another popover).
+    fn close_account_list(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.account_list) {
+            crate::popover::closed(cx, crate::popover::Kind::Account);
+            cx.notify();
+        }
+    }
+
+    /// Trade on `next`: a ticket on the last account doesn't carry over, and One-click ends.
+    fn set_account(&mut self, next: Option<AccountId>, cx: &mut Context<Self>) {
+        self.close_account_list(cx);
+        if next == self.trade.account {
+            return;
+        }
+        if let Some(t) = Trading::try_global(cx) {
             self.trade.account = next;
             self.leave_ticket();
             self.one_click = false;
@@ -1395,6 +1645,7 @@ impl ChainView {
 
     /// Close the ticket; an order on its way still gets its answer shown (in the footer).
     fn leave_ticket(&mut self) {
+        self.qty_typed = None;
         if let Some(id) = self.ticket.take().and_then(|t| t.sent) {
             self.remember(id);
         }
@@ -1742,7 +1993,7 @@ impl ChainView {
                 .flex_shrink_0()
                 .cursor_pointer()
                 .px_1()
-                .h(px(MIN_HIT))
+                .h(crate::zoom::hit(MIN_HIT))
                 .flex()
                 .items_center()
                 .border_1()
@@ -1753,11 +2004,11 @@ impl ChainView {
                 .child(label.clone())
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        // A popover open elsewhere: this press only closes it.
-                        if crate::popover::press_closes_popover(cx) {
-                            cx.notify();
+                        // One press, unless it followed a change here (then it says so, and
+                        // the next acts).
+                        if this.press_refused(ev, true, window, cx) {
                             return;
                         }
                         this.focus.focus(window, cx);
@@ -2419,6 +2670,37 @@ impl ChainView {
         {
             return true;
         }
+        // A size being typed takes digits, Backspace, Enter (keeps it) and Esc (drops it); any
+        // other key leaves it as it was and does its own thing.
+        if let Some(typed) = self.qty_typed.clone() {
+            match k.key.as_str() {
+                "escape" => {
+                    self.qty_typed = None;
+                    return true;
+                }
+                "enter" if !ev.is_held => {
+                    self.qty_typed = None;
+                    if let Some(q) = ticket::typed_size(&typed) {
+                        self.set_size(q, cx);
+                    }
+                    return true;
+                }
+                "backspace" => {
+                    let mut t = typed;
+                    t.pop();
+                    self.qty_typed = Some(t);
+                    return true;
+                }
+                _ => {
+                    let c = k.key_char.as_deref().and_then(|c| c.chars().next());
+                    if let Some(next) = c.and_then(|c| ticket::type_size(&typed, c)) {
+                        self.qty_typed = Some(next);
+                        return true;
+                    }
+                    self.qty_typed = None;
+                }
+            }
+        }
         match k.key.as_str() {
             "escape" => self.leave_ticket(),
             "enter" if self.ticket.as_ref().is_some_and(|t| t.sent.is_some()) => {}
@@ -2428,7 +2710,7 @@ impl ChainView {
             "up" | "down" if shift => {
                 let closing = self.ticket.as_ref().is_some_and(|t| t.close);
                 if !closing {
-                    let q = crate::dom_trade::step_qty(self.size(cx), k.key == "up");
+                    let q = ticket::step_size(self.size(cx), k.key == "up");
                     self.set_size(q, cx);
                 }
             }
@@ -2657,6 +2939,12 @@ impl ChainView {
         }
         let k = &ev.keystroke;
         let m = k.modifiers;
+        // An open account list takes Esc (it closes, and nothing else does).
+        if self.account_list && k.key == "escape" {
+            self.close_account_list(cx);
+            cx.stop_propagation();
+            return;
+        }
         // Esc aborts a line's drag, as an order's on the DOM. Plain keys do nothing during one;
         // Flatten and Cancel All go on past it, as they always do.
         if self.line_drag.is_some() {
@@ -2712,7 +3000,7 @@ impl ChainView {
         match k.key.as_str() {
             // With One-click on the size shows on its switch; otherwise it shows on the ticket.
             "up" | "down" if m.shift && self.one_click => {
-                let q = crate::dom_trade::step_qty(self.size(cx), k.key == "up");
+                let q = ticket::step_size(self.size(cx), k.key == "up");
                 self.set_size(q, cx);
             }
             "up" => self.move_strike(-1),
@@ -2782,7 +3070,80 @@ impl ChainView {
     }
 
     /// A click in the table: select the row's strike, and the side by which half was hit.
+    /// The strike of the row painted at window `y`, as painted: a series arriving since can't
+    /// shift a press onto another strike.
+    fn strike_at(&self, y: f32) -> Option<Price> {
+        if self.frame.locked {
+            return self.frame.locked_at(y);
+        }
+        let y = y - f(self.bounds.origin.y);
+        if y < head_h() {
+            return None;
+        }
+        let i = ((y - head_h()) / row_h()).floor() as usize;
+        (i < self.layout.rows)
+            .then(|| row_at(i, self.layout.first_row, self.layout.line_at))
+            .flatten()
+            .and_then(|ri| ri.checked_sub(self.frame.first_row))
+            .and_then(|n| self.frame.rows.get(n))
+            .map(|r| r.strike)
+    }
+
+    /// The side of the table at window `x` (`None`: the strike column).
+    fn right_at(&self, x: f32) -> Option<Right> {
+        if x < self.layout.strike_x.0 {
+            Some(Right::Call)
+        } else if x > self.layout.strike_x.1 {
+            Some(Right::Put)
+        } else {
+            None
+        }
+    }
+
+    /// The row's Close or Cancel under the pointer, as last painted.
+    fn row_act_at(&self, p: gpui::Point<Pixels>) -> Option<RowAct> {
+        let (x, y) = (f(p.x), f(p.y));
+        if y - f(self.bounds.origin.y) < head_h() || y >= self.foot_top_or_end() {
+            return None;
+        }
+        let strike = self.strike_at(y)?;
+        let right = self
+            .right_at(x)
+            .filter(|r| Some(*r) != self.frame.hidden_side)?;
+        let side = match right {
+            Right::Call => 0,
+            Right::Put => 1,
+        };
+        let a = self.layout.actions?[side];
+        if x < a.0 || x >= a.1 || self.layout.calls_or_puts(right).at(x).is_some() {
+            return None;
+        }
+        let key = OptionKey {
+            expiry: self.frame.expiry?,
+            strike,
+            right,
+        };
+        let m = self.frame.mark(strike, right)?;
+        if m.position != 0 {
+            Some(RowAct::Close(key))
+        } else {
+            m.order.map(|o| RowAct::Cancel(key, o.id))
+        }
+    }
+
+    /// Where the rows end: the foot's top beside a chart (it covers the column's foot), else
+    /// the table's bottom.
+    fn foot_top_or_end(&self) -> f32 {
+        let end = f(self.bounds.origin.y + self.bounds.size.height);
+        if self.chart_shown() && self.foot_top > 0.0 {
+            self.foot_top.min(end)
+        } else {
+            end
+        }
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pressed_row = None;
         // A popover open in another window: this press only closes it (never an order).
         if crate::popover::press_closes_popover(cx) {
             cx.stop_propagation();
@@ -2790,26 +3151,40 @@ impl ChainView {
             return;
         }
         // The click that only brings the pane forward aims at nothing: One-click waits for the
-        // next. As of the last frame: the workspace has already focused the pane by now.
-        let focused = self.aimed;
+        // next. As of the last frame (the workspace has already focused the pane by now), and
+        // never a press just after the window came forward: its activation can repaint before
+        // the press arrives, and that frame would read as aimed.
+        let focused =
+            self.aimed && !ticket::just_activated(self.activated_at, std::time::Instant::now());
         self.focus.focus(window, cx);
         // A click that closes the picker does only that: never a press on what's under it.
         if self.picker.close() {
             cx.notify();
             return;
         }
+        if self.account_list {
+            self.close_account_list(cx);
+            return;
+        }
         // Nothing is drawn there: an unavailable pane acts on nothing.
         if pane::unavailable_title(&self.feed).is_some() {
             return;
         }
-        let armed = self.one_click;
-        self.check_window_moved(window);
-        if armed && !self.one_click {
+        // A double-click's second press aimed at what has changed acts on nothing.
+        let second = crate::popover::second_press(ev.click_count, ev.position);
+        // The window moved: nothing is where this press was aimed. One-click ends, and the press
+        // acts on nothing (a row's Close or Cancel included).
+        if self.check_window_moved(window) {
             cx.notify();
+            return;
         }
         let x = f(ev.position.x);
         let y = f(ev.position.y - self.bounds.origin.y);
-        if y < HEAD_H {
+        if y < head_h() {
+            return;
+        }
+        // Under the foot beside a chart: the foot's, never a row's.
+        if f(ev.position.y) >= self.foot_top_or_end() {
             return;
         }
         if self.frame.locked
@@ -2825,37 +3200,19 @@ impl ChainView {
                 .line_ys
                 .iter()
                 .take(self.lines.len())
-                .position(|y| (y - py).abs() <= LINE_GRAB);
+                .position(|y| (y - py).abs() <= line_grab());
             if let Some(n) = near {
                 self.grab_line(n, py, window, cx);
                 return;
             }
         }
-        // The row as painted: a series arriving since can't shift the press onto another strike.
-        let strike = if self.frame.locked {
-            self.frame.locked_at(f(ev.position.y))
-        } else {
-            let i = ((y - HEAD_H) / ROW_H).floor() as usize;
-            (i < self.layout.rows)
-                .then(|| row_at(i, self.layout.first_row, self.layout.line_at))
-                .flatten()
-                .and_then(|ri| ri.checked_sub(self.frame.first_row))
-                .and_then(|n| self.frame.rows.get(n))
-                .map(|r| r.strike)
-        };
-        let Some(strike) = strike else {
+        let Some(strike) = self.strike_at(f(ev.position.y)) else {
             return;
         };
         let Some(expiry) = self.frame.expiry else {
             return;
         };
-        let right = if x < self.layout.strike_x.0 {
-            Some(Right::Call)
-        } else if x > self.layout.strike_x.1 {
-            Some(Right::Put)
-        } else {
-            None
-        };
+        let right = self.right_at(x);
         // The margin where a hidden side would be is nothing to press.
         if right.is_some() && right == self.frame.hidden_side {
             return;
@@ -2870,31 +3227,54 @@ impl ChainView {
                 strike,
                 right,
             };
-            let (quotes, side) = match right {
-                Right::Call => (self.layout.calls, 0),
-                Right::Put => (self.layout.puts, 1),
-            };
-            if let Some(cell) = quotes.at(x) {
+            if let Some(cell) = self.layout.calls_or_puts(right).at(x) {
                 self.cell = cell;
-                if ticket::click_sends(self.one_click, focused, ev.click_count) {
+                if !second && ticket::click_sends(self.one_click, focused, ev.click_count) {
                     self.send_click(key, cell, cx);
                 } else if !self.one_click && ev.click_count <= 1 {
                     self.open_ticket(key, cell, cx);
                 } else if !focused {
                     self.note = Some("Pane focused: click again to send".to_owned());
                 }
-            } else if let Some(a) = self.layout.actions.map(|a| a[side])
-                && ev.click_count <= 1
-                && x >= a.0
-                && x < a.1
-                && let Some(m) = self.frame.mark(strike, right).copied()
-            {
-                if m.position != 0 {
-                    self.press_close(key, cx);
-                } else if let Some((id, ..)) = m.order {
-                    self.press_cancel(id, cx);
-                }
+            } else if ev.click_count <= 1 && !second {
+                // Close and Cancel act on their release over the same control.
+                self.pressed_row = self.row_act_at(ev.position);
             }
+        }
+        cx.notify();
+    }
+
+    /// The wheel over the plain chain moves through the strikes, a row a notch. Never while
+    /// One-click holds the rows (a scroll must not put another strike under an aimed pointer),
+    /// and not beside the chart, where the chart's own scale places the rows (its wheel zooms
+    /// both).
+    fn on_wheel(&mut self, ev: &gpui::ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.one_click || self.frame.locked || self.picker.is_open() {
+            return;
+        }
+        let n = match ev.delta {
+            gpui::ScrollDelta::Lines(l) => self.wheel.lines(l.y),
+            gpui::ScrollDelta::Pixels(p) => self.wheel.pixels(f(p.y), row_h()),
+        };
+        if n != 0 {
+            self.move_strike(n as i64);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// A release over the row's Close or Cancel that was pressed: it acts now.
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(act) = self.pressed_row.take() else {
+            return;
+        };
+        if self.check_window_moved(window) || self.row_act_at(ev.position) != Some(act) {
+            cx.notify();
+            return;
+        }
+        match act {
+            RowAct::Close(key) => self.press_close(key, cx),
+            RowAct::Cancel(_, id) => self.press_cancel(id, cx),
         }
         cx.notify();
     }
@@ -2914,6 +3294,9 @@ impl ChainView {
         self.common.paints += 1;
         self.bounds = bounds;
         self.frame.markers = [None, None];
+        self.action_boxes = [None; MAX_ACTION_BOXES];
+        let mut boxes = 0;
+        let pointer = window.mouse_position();
         let t = self.theme;
         self.now = Trading::try_global(cx).and_then(|tr| tr.now(&self.store));
         window.paint_quad(fill(bounds, t.bg));
@@ -2923,7 +3306,7 @@ impl ChainView {
             return; // not laid out yet (a first frame can be empty and far off)
         }
         let hair = 1.0 / window.scale_factor();
-        let fit = (((h - HEAD_H) / ROW_H).floor().max(1.0)) as usize;
+        let fit = (((h - head_h()) / row_h()).floor().max(1.0)) as usize;
         self.page = fit.saturating_sub(1).max(1);
         // On the chart's scale, when the chart beside it has one.
         let scale = if self.chart_shown() {
@@ -2995,9 +3378,10 @@ impl ChainView {
                         if let Some(chart) = &self.chart {
                             chart.update(cx, |c, _| c.hold_scale(hold));
                         }
-                        let band = top + HEAD_H + MARKER_H;
-                        let table_bottom = f(bounds.origin.y + bounds.size.height);
-                        let bottom = s.bottom().min(table_bottom) - MARKER_H;
+                        let band = top + head_h() + marker_h();
+                        // Above the foot (the strip, the ticket, the armed rows): it covers the
+                        // column's foot, so no row or the lower marker sits behind it.
+                        let bottom = s.bottom().min(self.foot_top_or_end()) - marker_h();
                         self.frame.area = (band, bottom);
                         self.frame.refresh_locked(
                             chain,
@@ -3024,9 +3408,9 @@ impl ChainView {
             };
             self.glyphs.paint(
                 msg,
-                ox + PAD,
+                ox + pad(),
                 top + 6.0,
-                ROW_H,
+                row_h(),
                 t.text_dim,
                 false,
                 window,
@@ -3040,15 +3424,15 @@ impl ChainView {
         for (i, c) in Col::CALLS.iter().enumerate() {
             let a = self.glyphs.width(c.title(), t.text_dim, false, window);
             let b = self.glyphs.width(c.sample(), t.text_main, false, window);
-            cols[i] = a.max(b) + 2.0 * PAD;
+            cols[i] = a.max(b) + 2.0 * pad();
         }
-        let strike_w = self.glyphs.width("8888.88", t.text_main, true, window) + 2.0 * PAD;
+        let strike_w = self.glyphs.width("8888.88", t.text_main, true, window) + 2.0 * pad();
         // The Pos column: fixed, so the columns never shift under the pointer when an order
         // lands. It takes the room of the columns that only inform, but a pane too narrow for
         // it and the quotes leaves it out (the strike is marked, the selected row lists them).
-        let action_w = self.glyphs.width("Cancel", t.text_main, false, window) + PAD;
+        let action_w = self.glyphs.width("Cancel", t.text_main, false, window) + pad();
         let pos_full =
-            self.glyphs.width(POS_SAMPLE, t.text_main, false, window) + action_w + 2.0 * PAD;
+            self.glyphs.width(POS_SAMPLE, t.text_main, false, window) + action_w + 2.0 * pad();
         // P&L to close keeps only the traded side.
         let hidden = self
             .pnl_shown()
@@ -3059,8 +3443,8 @@ impl ChainView {
         let quotes_w = strike_w + sides * (cols[5] + cols[6]);
         let pos_w = if w >= quotes_w + sides * pos_full {
             pos_full
-        } else if w >= quotes_w + sides * MARK_W {
-            MARK_W
+        } else if w >= quotes_w + sides * mark_w() {
+            mark_w()
         } else {
             0.0
         };
@@ -3110,20 +3494,20 @@ impl ChainView {
         let puts_start = strike_x + strike_w;
         // Header rows: CALLS / PUTS, then the titles.
         window.paint_quad(fill(
-            Bounds::new(point(px(ox), px(top)), size(px(w), px(HEAD_H))),
+            Bounds::new(point(px(ox), px(top)), size(px(w), px(head_h()))),
             t.panel,
         ));
         // A narrow header has no room for the expiry: it stays in view here.
-        if w < NARROW_HEADER
+        if at_100(w) < NARROW_HEADER
             && let Some(e) = self.frame.expiry
         {
             let mut date = FixedStr::<24>::new();
             let _ = write_chip_date(&mut date, e);
             self.glyphs.paint(
                 date.as_str(),
-                ox + PAD,
+                ox + pad(),
                 top,
-                ROW_H,
+                row_h(),
                 t.text_main,
                 false,
                 window,
@@ -3133,9 +3517,9 @@ impl ChainView {
         if show_calls {
             self.glyphs.paint_right(
                 "CALLS",
-                calls_end - PAD,
+                calls_end - pad(),
                 top,
-                ROW_H,
+                row_h(),
                 t.text_main,
                 true,
                 window,
@@ -3145,16 +3529,16 @@ impl ChainView {
         if show_puts {
             self.glyphs.paint(
                 "PUTS",
-                puts_start + PAD,
+                puts_start + pad(),
                 top,
-                ROW_H,
+                row_h(),
                 t.text_main,
                 true,
                 window,
                 cx,
             );
         }
-        let title_y = top + ROW_H;
+        let title_y = top + row_h();
         for i in 0..7 {
             if !shown[i] {
                 continue;
@@ -3166,9 +3550,9 @@ impl ChainView {
                 }
                 self.glyphs.paint_right(
                     c.title(),
-                    cx0 + cols[i] - PAD,
+                    cx0 + cols[i] - pad(),
                     title_y,
-                    ROW_H,
+                    row_h(),
                     t.text_dim,
                     false,
                     window,
@@ -3180,9 +3564,9 @@ impl ChainView {
             if show_calls {
                 self.glyphs.paint(
                     "Pos / Orders",
-                    x0 + PAD,
+                    x0 + pad(),
                     title_y,
-                    ROW_H,
+                    row_h(),
                     t.text_dim,
                     false,
                     window,
@@ -3192,9 +3576,9 @@ impl ChainView {
             if show_puts {
                 self.glyphs.paint(
                     "Pos / Orders",
-                    put_pos_x + PAD,
+                    put_pos_x + pad(),
                     title_y,
-                    ROW_H,
+                    row_h(),
                     t.text_dim,
                     false,
                     window,
@@ -3204,9 +3588,9 @@ impl ChainView {
         }
         self.glyphs.paint_right(
             "Strike",
-            strike_x + strike_w - PAD,
+            strike_x + strike_w - pad(),
             title_y,
-            ROW_H,
+            row_h(),
             t.text_dim,
             false,
             window,
@@ -3214,7 +3598,7 @@ impl ChainView {
         );
         window.paint_quad(fill(
             Bounds::new(
-                point(px(ox), px(top + HEAD_H - hair)),
+                point(px(ox), px(top + head_h() - hair)),
                 size(px(w), px(hair)),
             ),
             t.axis_line,
@@ -3249,7 +3633,7 @@ impl ChainView {
             ask: (at[6], at[6] + cols[6]),
         };
         let action_at = |cell_x: f32| {
-            let end = cell_x + pos_w - PAD / 2.0;
+            let end = cell_x + pos_w - pad() / 2.0;
             (end - action_w, end)
         };
         self.layout = Layout {
@@ -3264,6 +3648,7 @@ impl ChainView {
             line_at,
         };
         let mut s = FixedStr::<24>::new();
+        let foot_end = self.foot_top_or_end();
         // A line runs across the chain and never covers a cell.
         if let Some(s) = &scale {
             self.paint_chain_lines(s, bounds, (x0, x), window);
@@ -3273,7 +3658,7 @@ impl ChainView {
             let row = &row;
             let y = match self.frame.ys.get(n).filter(|_| self.frame.locked) {
                 Some(row_top) => *row_top,
-                None => top + HEAD_H + visual_row(n, line_at) as f32 * ROW_H,
+                None => top + head_h() + visual_row(n, line_at) as f32 * row_h(),
             };
             // In the money: calls below the underlying's price, puts above it.
             let (call_itm, put_itm) = match last {
@@ -3282,7 +3667,7 @@ impl ChainView {
             };
             if call_itm && show_calls {
                 window.paint_quad(fill(
-                    Bounds::new(point(px(x0), px(y)), size(px(calls_end - x0), px(ROW_H))),
+                    Bounds::new(point(px(x0), px(y)), size(px(calls_end - x0), px(row_h()))),
                     t.grid,
                 ));
             }
@@ -3290,7 +3675,7 @@ impl ChainView {
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(puts_start), px(y)),
-                        size(px(x - puts_start), px(ROW_H)),
+                        size(px(x - puts_start), px(row_h())),
                     ),
                     t.grid,
                 ));
@@ -3313,9 +3698,9 @@ impl ChainView {
                         .is_some_and(|q| stale_at.is_some_and(|(n, limit)| n.0 - q.time.0 > limit));
                     self.glyphs.paint_right(
                         s.as_str(),
-                        side_x + cols[i] - PAD,
+                        side_x + cols[i] - pad(),
                         y,
-                        ROW_H,
+                        row_h(),
                         if stale { t.text_dim } else { t.text_main },
                         false,
                         window,
@@ -3327,9 +3712,9 @@ impl ChainView {
             let _ = self.product.price.write(row.strike, &mut s);
             self.glyphs.paint_right(
                 s.as_str(),
-                strike_x + strike_w - PAD,
+                strike_x + strike_w - pad(),
                 y,
-                ROW_H,
+                row_h(),
                 t.text_main,
                 true,
                 window,
@@ -3339,7 +3724,7 @@ impl ChainView {
             // with no room for even that a dot beside the strike.
             for (right, cell_x, dot_x) in [
                 (Right::Call, x0, strike_x + 1.0),
-                (Right::Put, put_pos_x, strike_x + strike_w - PAD + 1.0),
+                (Right::Put, put_pos_x, strike_x + strike_w - pad() + 1.0),
             ] {
                 if hidden == Some(right) {
                     continue;
@@ -3349,7 +3734,7 @@ impl ChainView {
                 };
                 if pos_w <= 0.0 {
                     self.glyphs
-                        .paint("•", dot_x, y, ROW_H, t.text_main, true, window, cx);
+                        .paint("•", dot_x, y, row_h(), t.text_main, true, window, cx);
                     continue;
                 }
                 let mut pos = FixedStr::<48>::new();
@@ -3362,7 +3747,7 @@ impl ChainView {
                             pos.as_str(),
                             cell_x + 2.0,
                             y,
-                            ROW_H,
+                            row_h(),
                             t.text_main,
                             false,
                             window,
@@ -3372,23 +3757,24 @@ impl ChainView {
                         if m.orders > 0 {
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(px(cell_x + 3.0 + tw), px(y + ROW_H / 2.0 - 2.0)),
+                                    point(px(cell_x + 3.0 + tw), px(y + row_h() / 2.0 - 2.0)),
                                     size(px(4.0), px(4.0)),
                                 ),
                                 t.text_dim,
                             ));
                         }
                     } else {
-                        let order = m.order.map(|(_, side, open, _)| (side, open));
+                        let order = m.order.map(|o| (o.side, o.open));
+                        let look = m.order.map_or(ticket::OrderLook::Working, |o| o.look);
                         let _ = ticket::write_compact(&mut pos, 0, order);
                         let tw = self.glyphs.width(pos.as_str(), t.bg, false, window);
-                        paint_order_chip(cell_x, y, tw + 4.0, &t, window);
+                        let ink = paint_order_chip(cell_x, y, tw + 4.0, look, &t, window);
                         self.glyphs.paint(
                             pos.as_str(),
                             cell_x + 2.0,
                             y,
-                            ROW_H,
-                            t.bg,
+                            row_h(),
+                            ink,
                             false,
                             window,
                             cx,
@@ -3396,15 +3782,15 @@ impl ChainView {
                     }
                     continue;
                 }
-                let mut order_x = cell_x + PAD;
+                let mut order_x = cell_x + pad();
                 if m.position != 0 {
                     let _ = ticket::write_position(&mut pos, &self.product, m.position, m.avg);
                     order_x += self.glyphs.width(pos.as_str(), t.text_main, false, window) + 6.0;
                     self.glyphs.paint(
                         pos.as_str(),
-                        cell_x + PAD,
+                        cell_x + pad(),
                         y,
-                        ROW_H,
+                        row_h(),
                         t.text_main,
                         false,
                         window,
@@ -3412,36 +3798,51 @@ impl ChainView {
                     );
                 }
                 // A working order is filled (`docs/design.md` §3), never a position's plain text.
-                if let Some((_, side, open, price)) = m.order {
+                if let Some(o) = m.order {
                     pos.clear();
                     let _ = if m.position != 0 {
-                        ticket::write_order_short(&mut pos, side, open, more)
+                        ticket::write_order_short(&mut pos, o.side, o.open, more)
                     } else {
-                        ticket::write_order(&mut pos, &self.product, side, open, price)
+                        ticket::write_order_look(
+                            &mut pos,
+                            &self.product,
+                            o.side,
+                            o.open,
+                            o.qty,
+                            o.look,
+                            o.price,
+                        )
                     };
                     if m.position == 0 && more > 0 {
                         let _ = std::fmt::Write::write_fmt(&mut pos, format_args!(" +{more}"));
                     }
                     let tw = self.glyphs.width(pos.as_str(), t.bg, false, window);
-                    paint_order_chip(order_x - 3.0, y, tw + 6.0, &t, window);
+                    let ink = paint_order_chip(order_x - 3.0, y, tw + 6.0, o.look, &t, window);
                     self.glyphs
-                        .paint(pos.as_str(), order_x, y, ROW_H, t.bg, false, window, cx);
+                        .paint(pos.as_str(), order_x, y, row_h(), ink, false, window, cx);
                 }
                 let (ax, end) = action_at(cell_x);
                 let word = if m.position != 0 { "Close" } else { "Cancel" };
-                window.paint_quad(gpui::outline(
-                    Bounds::new(
-                        point(px(ax), px(y + 1.0)),
-                        size(px(end - ax), px(ROW_H - 2.0)),
-                    ),
-                    t.control_edge,
-                    gpui::BorderStyle::Solid,
-                ));
+                let b = Bounds::new(
+                    point(px(ax), px(y + 1.0)),
+                    size(px(end - ax), px(row_h() - 2.0)),
+                );
+                // Under the foot beside a chart it isn't the row's (the foot takes the press).
+                if y + row_h() <= foot_end {
+                    if b.contains(&pointer) {
+                        window.paint_quad(fill(b, t.element_hover));
+                    }
+                    if let Some(slot) = self.action_boxes.get_mut(boxes) {
+                        *slot = Some(b);
+                        boxes += 1;
+                    }
+                }
+                window.paint_quad(gpui::outline(b, t.control_edge, gpui::BorderStyle::Solid));
                 self.glyphs.paint_right(
                     word,
-                    end - PAD / 2.0,
+                    end - pad() / 2.0,
                     y,
-                    ROW_H,
+                    row_h(),
                     t.text_main,
                     false,
                     window,
@@ -3450,7 +3851,7 @@ impl ChainView {
             }
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(x0), px(y + ROW_H - hair)),
+                    point(px(x0), px(y + row_h() - hair)),
                     size(px(x - x0), px(hair)),
                 ),
                 t.grid,
@@ -3458,7 +3859,7 @@ impl ChainView {
             if self.selected == Some(row.strike) {
                 // The selected strike: an accent outline; the selected side: a bar at its
                 // outer edge.
-                for (yy, hh) in [(y, 2.0 * hair), (y + ROW_H - 2.0 * hair, 2.0 * hair)] {
+                for (yy, hh) in [(y, 2.0 * hair), (y + row_h() - 2.0 * hair, 2.0 * hair)] {
                     window.paint_quad(fill(
                         Bounds::new(point(px(x0), px(yy)), size(px(x - x0), px(hh))),
                         t.accent,
@@ -3469,7 +3870,7 @@ impl ChainView {
                     Right::Put => x - 4.0,
                 };
                 window.paint_quad(fill(
-                    Bounds::new(point(px(bar_x), px(y)), size(px(4.0), px(ROW_H))),
+                    Bounds::new(point(px(bar_x), px(y)), size(px(4.0), px(row_h()))),
                     t.accent,
                 ));
                 // The selected cell: what Enter takes.
@@ -3482,7 +3883,7 @@ impl ChainView {
                     Cell::Ask => 6,
                 };
                 window.paint_quad(gpui::outline(
-                    Bounds::new(point(px(side_x[i]), px(y)), size(px(cols[i]), px(ROW_H))),
+                    Bounds::new(point(px(side_x[i]), px(y)), size(px(cols[i]), px(row_h()))),
                     t.accent,
                     gpui::BorderStyle::Solid,
                 ));
@@ -3495,13 +3896,13 @@ impl ChainView {
                 let (t, b) = self.frame.area;
                 Some(s.y(l)).filter(|y| *y >= t + 8.0 && *y < b - 8.0)
             }
-            _ => line_at.map(|v| top + HEAD_H + v as f32 * ROW_H + ROW_H / 2.0),
+            _ => line_at.map(|v| top + head_h() + v as f32 * row_h() + row_h() / 2.0),
         };
         if let (Some(l), Some(y)) = (last, line_y) {
-            let tag_h = 15.0;
+            let tag_h = crate::zoom::f(15.0);
             // On the chart's scale a row can be at this price: it keeps its cells.
             let (show_line, show_tag) = if scale.is_some() {
-                crate::chain_lock::price_mark(y, &self.frame.ys, ROW_H, tag_h)
+                crate::chain_lock::price_mark(y, &self.frame.ys, row_h(), tag_h)
             } else {
                 (true, true)
             };
@@ -3524,7 +3925,7 @@ impl ChainView {
                 let _ = std::fmt::Write::write_str(&mut s, self.product.symbol);
                 let _ = std::fmt::Write::write_char(&mut s, ' ');
                 let _ = self.product.price.write(l, &mut s);
-                let tw = self.glyphs.width(s.as_str(), t.on_last, true, window) + 2.0 * PAD;
+                let tw = self.glyphs.width(s.as_str(), t.on_last, true, window) + 2.0 * pad();
                 // Inside the table: with one side showing the strike is its outer column, and a price
                 // is never cut.
                 let tx = (strike_x + (strike_w - tw) / 2.0).min(ox + w - tw).max(ox);
@@ -3534,7 +3935,7 @@ impl ChainView {
                 ));
                 self.glyphs.paint(
                     s.as_str(),
-                    tx + PAD,
+                    tx + pad(),
                     y - tag_h / 2.0,
                     tag_h,
                     t.on_last,
@@ -3549,9 +3950,9 @@ impl ChainView {
                 let msg = "No strikes in view: zoom or pan the chart";
                 self.glyphs.paint(
                     msg,
-                    ox + PAD,
-                    top + HEAD_H + MARKER_H,
-                    ROW_H,
+                    ox + pad(),
+                    top + head_h() + marker_h(),
+                    row_h(),
                     t.text_dim,
                     false,
                     window,
@@ -3596,12 +3997,22 @@ impl ChainView {
         window: &mut Window,
     ) {
         let color = self.line_color(line);
+        // Heavier under the pointer: the press there takes this line.
+        let th = if self
+            .hover_line
+            .and_then(|n| self.lines.get(n))
+            .is_some_and(|l| l.same(line))
+        {
+            2.0
+        } else {
+            1.0
+        };
         let armed = matches!(line.source, crate::chain_lines::LineSource::Armed(_));
         if armed && !line.stale {
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(x0), px(y - 0.5)),
-                    size(px((x1 - x0).max(0.0)), px(1.0)),
+                    point(px(x0), px(y - th / 2.0)),
+                    size(px((x1 - x0).max(0.0)), px(th)),
                 ),
                 color,
             ));
@@ -3613,8 +4024,8 @@ impl ChainView {
             let dx = x0 + k as f32 * 10.0;
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(dx), px(y - 0.5)),
-                    size(px(6.0f32.min(x1 - dx).max(0.0)), px(1.0)),
+                    point(px(dx), px(y - th / 2.0)),
+                    size(px(6.0f32.min(x1 - dx).max(0.0)), px(th)),
                 ),
                 color,
             ));
@@ -3642,7 +4053,7 @@ impl ChainView {
             if y < top || y > bottom {
                 continue;
             }
-            let on_row = self.frame.ys.iter().any(|t| y >= *t && y < *t + ROW_H);
+            let on_row = self.frame.ys.iter().any(|t| y >= *t && y < *t + row_h());
             if on_row {
                 self.paint_line(&line, x0, cells.0, y, window);
                 self.paint_line(&line, cells.1, x1, y, window);
@@ -3758,7 +4169,7 @@ impl ChainView {
         }
         crate::chain_lines::spread_tags(
             &mut centers[..shown],
-            TAG_H + 2.0,
+            tag_h() + 2.0,
             scale.plot_top,
             scale.bottom(),
         );
@@ -3767,24 +4178,32 @@ impl ChainView {
             let line = self.lines[order[k]];
             let mut s = FixedStr::<128>::new();
             self.write_tag(&mut s, &line, false);
-            let mut w = self.glyphs.width(s.as_str(), t.text_main, true, window) + 2.0 * PAD;
+            let mut w = self.glyphs.width(s.as_str(), t.text_main, true, window) + 2.0 * pad();
             // Whole, in a narrow plot: the words it can spare go. Its armed row has them.
             if w > right - x0 {
                 s = FixedStr::<128>::new();
                 self.write_tag(&mut s, &line, true);
-                w = self.glyphs.width(s.as_str(), t.text_main, true, window) + 2.0 * PAD;
+                w = self.glyphs.width(s.as_str(), t.text_main, true, window) + 2.0 * pad();
             }
             let x = (right - w).max(x0);
-            let y = centers[k] - TAG_H / 2.0;
-            let chip = Bounds::new(point(px(x), px(y)), size(px(w), px(TAG_H)));
+            let y = centers[k] - tag_h() / 2.0;
+            let chip = Bounds::new(point(px(x), px(y)), size(px(w), px(tag_h())));
             window.paint_quad(fill(chip, t.panel));
             window.paint_quad(gpui::outline(
                 chip,
                 self.line_color(&line),
                 gpui::BorderStyle::Solid,
             ));
-            self.glyphs
-                .paint(s.as_str(), x + PAD, y, TAG_H, t.text_main, true, window, cx);
+            self.glyphs.paint(
+                s.as_str(),
+                x + pad(),
+                y,
+                tag_h(),
+                t.text_main,
+                true,
+                window,
+                cx,
+            );
             self.tag_boxes[order[k]] = (x - x0, y, w);
         }
         // The handles are built before this paints: a tag or plot that moved needs them built again.
@@ -3813,9 +4232,9 @@ impl ChainView {
         let Some(traded) = self.traded else {
             self.glyphs.paint(
                 "No estimate",
-                f(bounds.origin.x) + PAD,
+                f(bounds.origin.x) + pad(),
                 scale.plot_top + 6.0,
-                ROW_H,
+                row_h(),
                 t.text_dim,
                 false,
                 window,
@@ -3835,7 +4254,7 @@ impl ChainView {
         let mut title = FixedStr::<64>::new();
         let product = &self.product;
         let basis = traded.basis;
-        let room = w - 2.0 * PAD;
+        let room = w - 2.0 * pad();
         let _ = crate::chain_pnl::write_title(
             &mut title,
             traded.contract,
@@ -3858,7 +4277,7 @@ impl ChainView {
         }
         self.glyphs.paint(
             title.as_str(),
-            x0 + PAD,
+            x0 + pad(),
             band_top,
             top - band_top,
             t.text_main,
@@ -3869,9 +4288,9 @@ impl ChainView {
         let (Some(model), Some(_)) = (traded.model, basis) else {
             self.glyphs.paint(
                 "No estimate",
-                x0 + PAD,
+                x0 + pad(),
                 top + 6.0,
-                ROW_H,
+                row_h(),
                 t.text_dim,
                 false,
                 window,
@@ -3950,9 +4369,9 @@ impl ChainView {
         }
         // Signed values, so color isn't the only signal; none on the breakeven's line.
         let mut y = top + LABEL_EVERY / 2.0;
-        while y < bottom - ROW_H {
+        while y < bottom - row_h() {
             for col in LABEL_COLS {
-                if (even[col] - y).abs() < ROW_H {
+                if (even[col] - y).abs() < row_h() {
                     continue;
                 }
                 let Some(p) = traded.pnl_at(&model, price_at(y), time(col as f32 + 0.5)) else {
@@ -3968,8 +4387,8 @@ impl ChainView {
                 self.glyphs.paint(
                     s.as_str(),
                     lx,
-                    y - ROW_H / 2.0,
-                    ROW_H,
+                    y - row_h() / 2.0,
+                    row_h(),
                     t.text_main,
                     false,
                     window,
@@ -3982,20 +4401,20 @@ impl ChainView {
         // (A plot shorter than the chip has no room to name it.)
         let named = (3..COLS)
             .find(|c| !even[*c].is_nan())
-            .filter(|_| bottom - top >= TAG_H);
+            .filter(|_| bottom - top >= tag_h());
         if let Some(col) = named {
             let word = "breakeven";
             let tw = self.glyphs.width(word, t.text_main, false, window) + 2.0 * 4.0;
             let (bx, by) = (
                 (x0 + col as f32 * cw).min(x0 + w - tw),
-                (even[col] - TAG_H / 2.0).clamp(top, bottom - TAG_H),
+                (even[col] - tag_h() / 2.0).clamp(top, bottom - tag_h()),
             );
             window.paint_quad(fill(
-                Bounds::new(point(px(bx), px(by)), size(px(tw), px(TAG_H))),
+                Bounds::new(point(px(bx), px(by)), size(px(tw), px(tag_h()))),
                 t.panel,
             ));
             self.glyphs
-                .paint(word, bx + 4.0, by, TAG_H, t.text_main, false, window, cx);
+                .paint(word, bx + 4.0, by, tag_h(), t.text_main, false, window, cx);
         }
         // Now is the left edge; the lines and the price carry on across.
         window.paint_quad(fill(
@@ -4028,7 +4447,7 @@ impl ChainView {
             "now",
             x0 + 4.0,
             band,
-            band_h.min(ROW_H),
+            band_h.min(row_h()),
             t.text_dim,
             false,
             window,
@@ -4043,7 +4462,7 @@ impl ChainView {
             closes.as_str(),
             x0 + w - 4.0,
             band,
-            band_h.min(ROW_H),
+            band_h.min(row_h()),
             t.text_dim,
             false,
             window,
@@ -4065,9 +4484,9 @@ impl ChainView {
         use crate::chain_lock::Off;
         let off = self.frame.off_rows(scale, self.foot_top);
         let none = Off::default();
-        let top_y = f(bounds.origin.y) + HEAD_H;
+        let top_y = f(bounds.origin.y) + head_h();
         let foot_y = self.frame.area.1;
-        if self.foot_top < foot_y + MARKER_H {
+        if self.foot_top < foot_y + marker_h() {
             let above = off.above.nearest.is_some();
             let target = off.above.nearest.or(off.below.nearest);
             self.paint_marker(
@@ -4129,13 +4548,13 @@ impl ChainView {
             s = FixedStr::<128>::new();
             crate::chain_lock::write_marker(&mut s, above, below, between, detail);
             tw = self.glyphs.width(s.as_str(), t.text_main, true, window);
-            if tw + 2.0 * PAD <= w {
+            if tw + 2.0 * pad() <= w {
                 break;
             }
         }
-        let chip_w = (tw + 2.0 * PAD).min(w);
+        let chip_w = (tw + 2.0 * pad()).min(w);
         let x = ox + (w - chip_w) / 2.0;
-        let chip = Bounds::new(point(px(x), px(y)), size(px(chip_w), px(MARKER_H)));
+        let chip = Bounds::new(point(px(x), px(y)), size(px(chip_w), px(marker_h())));
         window.paint_quad(fill(chip, t.panel));
         let edge = if target.is_some() {
             t.control_edge
@@ -4145,9 +4564,9 @@ impl ChainView {
         window.paint_quad(gpui::outline(chip, edge, gpui::BorderStyle::Solid));
         self.glyphs.paint(
             s.as_str(),
-            x + PAD,
+            x + pad(),
             y,
-            MARKER_H,
+            marker_h(),
             t.text_main,
             true,
             window,
@@ -4155,7 +4574,7 @@ impl ChainView {
         );
         self.frame.markers[slot] = target.map(|target| crate::chain_lock::MarkerHit {
             x: (x, x + chip_w),
-            y: (y, y + MARKER_H),
+            y: (y, y + marker_h()),
             target,
             above: target_above,
         });
@@ -4168,7 +4587,7 @@ impl ChainView {
         if let Some(chart) = &self.chart {
             chart.update(cx, |c, cx| {
                 let range = c.locked_scale().and_then(|s| {
-                    crate::chain_lock::range_showing(&s, hit.target, area, ROW_H, hit.above)
+                    crate::chain_lock::range_showing(&s, hit.target, area, row_h(), hit.above)
                 });
                 if let Some((lo, hi)) = range {
                     c.set_price_range(lo, hi);
@@ -4182,7 +4601,7 @@ impl ChainView {
         let t = self.theme;
         let mut left = String::with_capacity(48);
         // Narrow: the price stays on its row, so the expiry and feed word fit whole.
-        let narrow = self.header_width() < NARROW_HEADER;
+        let narrow = at_100(self.header_width()) < NARROW_HEADER;
         let today = pane::today(self.frozen, &self.store);
         self.expiries.clear();
         let mut shown = None;
@@ -4226,6 +4645,7 @@ impl ChainView {
         });
         let one_click = self.one_click;
         let size = self.size(cx);
+        let account_list = self.account_list_el(cx);
         let exits = if self.exits_in_header() {
             self.exit_buttons(cx)
         } else {
@@ -4287,7 +4707,7 @@ impl ChainView {
             .border_b_1()
             .border_t_1()
             .border_color(t.axis_line)
-            .text_size(px(12.0))
+            .text_size(crate::zoom::ui(12.0))
             .child(
                 pane::header_content().child(
                     div()
@@ -4320,7 +4740,7 @@ impl ChainView {
                                 .flex_row()
                                 .flex_wrap()
                                 .gap_2()
-                                .h(px(18.0))
+                                .h(crate::zoom::ui(18.0))
                                 .overflow_hidden()
                                 .min_w_0()
                                 // Narrow: not even a whole one fits beside the switch.
@@ -4346,30 +4766,55 @@ impl ChainView {
                                     .flex_row()
                                     .flex_shrink_0()
                                     .justify_end()
-                                    .w(px(EXITS_SLOT))
+                                    .w(crate::zoom::ui(EXITS_SLOT))
                                     .children(exits),
                             )
                         },
                     )
                     .children(account.map(|(name, badge)| {
-                        // A click goes to the next account, on the badge alone when narrow.
-                        div()
+                        // A field (`docs/design.md` §6): the badge, then the name and ▾; its
+                        // list opens under it. Narrow: the badge and ▾ alone.
+                        let open = self.account_list;
+                        let field = div()
                             .id("chain-account")
                             .flex()
                             .flex_row()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1()
+                            .px_1()
                             .cursor_pointer()
+                            .border_1()
+                            .rounded_sm()
+                            .bg(t.panel)
+                            .border_color(if open { t.accent } else { t.axis_line })
+                            .hover(move |d| d.border_color(t.accent))
                             .text_color(t.text_main)
-                            .when(!narrow, |d| d.child(format!("{name} ▸")))
                             .child(trade_bar::account_badge(badge, &t))
+                            .child(if narrow {
+                                "▾".to_owned()
+                            } else {
+                                format!("{name} ▾")
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.next_account(cx);
+                                    if crate::popover::press_closes_popover(cx)
+                                        && !this.account_list
+                                    {
+                                        return;
+                                    }
+                                    this.toggle_account_list(cx);
                                 }),
-                            )
+                            );
+                        crate::dropdown::dropdown(field, account_list)
+                            .on_dismiss(Box::new(cx.listener(
+                                |this: &mut Self, _: &MouseDownEvent, _, cx| {
+                                    this.close_account_list(cx)
+                                },
+                            )))
+                            .lint_trigger(&format!("{name} ▾"))
                     }))
                     // One side in view: the way to the other. Left of the chips here, so turning P&L to close
                     // on moves none of them, and the same width either side.
@@ -4381,7 +4826,7 @@ impl ChainView {
                         div()
                             .id("chain-side")
                             .flex_shrink_0()
-                            .min_w(px(42.0))
+                            .min_w(crate::zoom::ui(42.0))
                             .cursor_pointer()
                             .px_1()
                             .border_1()
@@ -4399,7 +4844,7 @@ impl ChainView {
                     }))
                     // Off, it costs a narrow header room for nothing: the chart wouldn't fit there.
                     .children(
-                        (self.chart.is_some() || self.pane_w >= CHART_MIN_W).then(|| {
+                        (self.chart.is_some() || at_100(self.pane_w) >= CHART_MIN_W).then(|| {
                             let on = self.chart.is_some();
                             div()
                                 .id("chain-chart")
@@ -4471,9 +4916,103 @@ impl ChainView {
             )
     }
 
+    /// The account list, while open: every account, the one in force checked; read-only ones
+    /// dimmed with their reason. Picking one trades on it (as the palette's next account does).
+    fn account_list_el(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.account_list {
+            return None;
+        }
+        let t = self.theme;
+        let trading = Trading::try_global(cx)?;
+        let accounts = trading.accounts();
+        let sections = crate::account_menu::sections(&accounts, |v| trading.venue_short(v));
+        let row_h = crate::zoom::ui(22.0);
+        let mut rows = div()
+            .id("chain-account-rows")
+            .flex()
+            .flex_col()
+            .max_h(row_h * 12.0)
+            .overflow_y_scroll();
+        for sec in &sections {
+            rows = rows.child(
+                div()
+                    .px_2()
+                    .pt(crate::zoom::ui(4.0))
+                    .pb(crate::zoom::ui(2.0))
+                    .text_size(crate::zoom::ui(11.0))
+                    .text_color(t.text_dim)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(sec.title.clone()),
+            );
+            for r in &sec.rows {
+                let Some(a) = accounts.get(r.index) else {
+                    continue;
+                };
+                let id = a.id.clone();
+                let on = self.trade.account.as_ref() == Some(&a.id);
+                rows = rows.child(
+                    div()
+                        .id(("chain-acct", r.index as u64))
+                        .h(row_h)
+                        .flex_none()
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .when(on, |d| d.border_l_2().border_color(t.accent))
+                        .hover(move |d| d.bg(t.ghost_hover))
+                        .text_color(if r.read_only { t.text_dim } else { t.text_main })
+                        .child(if on {
+                            format!("✓ {}", r.name)
+                        } else {
+                            r.name.clone()
+                        })
+                        .child(trade_bar::account_badge(a.badge, &t))
+                        .children(r.detail.clone().map(|d| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_right()
+                                .text_color(t.text_dim)
+                                .text_size(crate::zoom::ui(11.0))
+                                .child(d)
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.set_account(Some(id.clone()), cx);
+                            }),
+                        ),
+                );
+            }
+        }
+        Some(
+            div()
+                .id("chain-account-list")
+                .block_mouse_except_scroll()
+                .w(crate::zoom::ui(300.0))
+                .whitespace_normal()
+                .flex()
+                .flex_col()
+                .py_1()
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.accent)
+                .rounded_sm()
+                .text_size(crate::zoom::ui(12.0))
+                .child(rows)
+                .into_any_element(),
+        )
+    }
+
     /// The header has room for the exits (below this they're in the footer).
     fn exits_in_header(&self) -> bool {
-        self.header_width() >= EXITS_IN_HEADER
+        at_100(self.header_width()) >= EXITS_IN_HEADER
     }
 
     /// The header spans the pane; beside a chart the table is only part of it.
@@ -4515,9 +5054,18 @@ impl ChainView {
             (Some(key), Some(st)) => {
                 let contract = self.contract(key);
                 let position = st.position(account, contract).map(|p| (p.qty, p.avg_price));
-                let orders: Vec<(OrderId, Side, i64, Option<Price>)> = st
+                let orders: Vec<MarkOrder> = st
                     .open_orders(account, contract)
-                    .map(|o| (o.id, o.side, o.qty.0 - o.filled.0, o.kind.prices().next()))
+                    .filter_map(|o| {
+                        Some(MarkOrder {
+                            id: o.id,
+                            side: o.side,
+                            open: o.qty.0 - o.filled.0,
+                            qty: o.qty.0,
+                            price: o.kind.prices().next(),
+                            look: ticket::order_look(&o.state, o.filled.0)?,
+                        })
+                    })
                     .collect();
                 (position, orders)
             }
@@ -4529,22 +5077,24 @@ impl ChainView {
                 .flex_shrink_0()
                 .cursor_pointer()
                 .px_1()
-                .h(px(MIN_HIT))
+                .h(crate::zoom::hit(MIN_HIT))
                 .flex()
                 .items_center()
                 .border_1()
                 .rounded_sm()
                 .border_color(t.control_edge)
                 .text_color(t.text_main)
+                .hover(move |d| d.bg(t.element_hover))
                 .child(word)
         };
-        let width = f(self.bounds.size.width);
+        // In 100 % units, as the width rules are given.
+        let width = at_100(f(self.bounds.size.width));
         let narrow = width < NARROW_HEADER;
         let mut row = div()
             .flex()
             .flex_row()
             .flex_shrink_0()
-            .h(px(STRIP_H))
+            .h(px(strip_h()))
             .overflow_hidden()
             .whitespace_nowrap()
             .items_center()
@@ -4553,7 +5103,7 @@ impl ChainView {
             .bg(t.panel)
             .border_t_1()
             .border_color(t.axis_line)
-            .text_size(px(12.0))
+            .text_size(crate::zoom::ui(12.0))
             .text_color(t.text_main);
         // Narrow: the row's own place in the table names it; the room goes to its actions.
         if let Some(key) = key.filter(|_| !narrow) {
@@ -4577,24 +5127,27 @@ impl ChainView {
         if let Some((qty, avg)) = position {
             let mut s = String::new();
             let _ = ticket::write_position(&mut s, &self.product, qty, avg);
-            row = row
-                .child(s)
-                .child(button("chain-close".into(), "Close").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if ev.click_count > 1 {
-                            return;
-                        }
-                        this.focus.focus(window, cx);
-                        this.press_close(key, cx);
-                        cx.notify();
-                    }),
-                ));
+            row = row.child(s).child(Self::on_release(
+                button("chain-close".into(), "Close"),
+                "chain-close".into(),
+                cx,
+                move |this, _, cx| this.press_close(key, cx),
+            ));
         }
-        for (id, side, open, price) in orders {
+        for o in orders {
             let mut s = String::new();
-            let _ = ticket::write_order(&mut s, &self.product, side, open, price);
+            let _ = ticket::write_order_look(
+                &mut s,
+                &self.product,
+                o.side,
+                o.open,
+                o.qty,
+                o.look,
+                o.price,
+            );
+            let id = o.id;
+            let pending = o.look == ticket::OrderLook::Pending;
+            let cancel_id: gpui::SharedString = format!("chain-cancel-{}", id.0).into();
             // An order and its Cancel wrap as one.
             row = row.child(
                 div()
@@ -4604,28 +5157,24 @@ impl ChainView {
                     .items_center()
                     .gap_2()
                     .child(
+                        // Pending is outlined, working filled (`docs/design.md` §3).
                         div()
                             .px_1()
                             .rounded_sm()
-                            .bg(t.text_dim)
-                            .text_color(t.bg)
+                            .when(pending, |d| {
+                                d.border_1()
+                                    .border_color(t.text_dim)
+                                    .text_color(t.text_main)
+                            })
+                            .when(!pending, |d| d.bg(t.text_dim).text_color(t.bg))
                             .child(s),
                     )
-                    .child(
-                        button(format!("chain-cancel-{}", id.0).into(), "Cancel").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                // The next order's Cancel slides under a double-click's second press.
-                                if ev.click_count > 1 {
-                                    return;
-                                }
-                                this.focus.focus(window, cx);
-                                this.press_cancel(id, cx);
-                                cx.notify();
-                            }),
-                        ),
-                    ),
+                    .child(Self::on_release(
+                        button(cancel_id.clone(), "Cancel"),
+                        cancel_id,
+                        cx,
+                        move |this, _, cx| this.press_cancel(id, cx),
+                    )),
             );
         }
         // The rest stay reachable: the row's mark, and Cancel for all of them.
@@ -4688,8 +5237,8 @@ impl ChainView {
                 .flex_shrink_0()
                 .cursor_pointer()
                 .px_1()
-                .h(px(MIN_HIT))
-                .min_w(px(MIN_HIT))
+                .h(crate::zoom::hit(MIN_HIT))
+                .min_w(crate::zoom::hit(MIN_HIT))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4710,7 +5259,7 @@ impl ChainView {
                 p.is_some() && p == tk.price && tk.typed.is_none(),
                 label,
             )
-            .min_w(px(PRICE_CHIP))
+            .min_w(crate::zoom::ui(PRICE_CHIP))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -4724,7 +5273,7 @@ impl ChainView {
             )
         });
         let size = self.size(cx);
-        let narrow = f(self.bounds.size.width) < NARROW_HEADER;
+        let narrow = at_100(f(self.bounds.size.width)) < NARROW_HEADER;
         let qty_chips = (!tk.close).then(|| {
             crate::dom_trade::QTY_PRESETS.map(|n| {
                 chip(format!("ticket-qty-{n}").into(), n == size, n.to_string()).on_mouse_down(
@@ -4732,14 +5281,34 @@ impl ChainView {
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.focus.focus(window, cx);
+                        this.qty_typed = None;
                         this.set_size(n, cx);
                     }),
                 )
             })
         });
-        // A size set elsewhere that isn't a preset still reads.
-        let custom = (!tk.close && !crate::dom_trade::QTY_PRESETS.contains(&size))
-            .then(|| chip("ticket-qty-own".into(), true, size.to_string()));
+        // Any other size: typed here (a click, then digits and Enter), or set elsewhere, still
+        // reads. While typing it is the field with the keys (accent edge and a caret).
+        let typing = self.qty_typed.clone();
+        let custom = (!tk.close).then(|| {
+            let preset = crate::dom_trade::QTY_PRESETS.contains(&size);
+            let label = match &typing {
+                Some(s) => format!("{s}▏"),
+                None if preset => "…".to_owned(),
+                None => size.to_string(),
+            };
+            chip("ticket-qty-own".into(), typing.is_some() || !preset, label)
+                .min_w(crate::zoom::ui(32.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.focus.focus(window, cx);
+                        this.qty_typed = Some(String::new());
+                        cx.notify();
+                    }),
+                )
+        });
         let price_text = match (&tk.typed, tk.price) {
             (Some(s), _) => s.clone(),
             (None, Some(p)) => product.price.format::<32>(p).as_str().to_owned(),
@@ -4860,7 +5429,7 @@ impl ChainView {
                     .flex()
                     .flex_row()
                     .flex_shrink_0()
-                    .min_w(px(QTY_SLOT))
+                    .min_w(crate::zoom::ui(QTY_SLOT))
                     .items_center()
                     .gap_1()
                     .child(div().text_color(t.text_dim).child("Qty"))
@@ -4872,7 +5441,7 @@ impl ChainView {
             controls = controls.child(
                 div()
                     .flex_shrink_0()
-                    .min_w(px(QTY_SLOT))
+                    .min_w(crate::zoom::ui(QTY_SLOT))
                     .text_color(t.text_dim)
                     .child(format!("Qty {qty}")),
             );
@@ -4911,8 +5480,8 @@ impl ChainView {
                     .child(div().text_color(t.text_dim).child(product.symbol))
                     .child(
                         div()
-                            .min_w(px(56.0))
-                            .h(px(MIN_HIT))
+                            .min_w(crate::zoom::ui(56.0))
+                            .h(crate::zoom::hit(MIN_HIT))
                             .px_1()
                             .flex()
                             .items_center()
@@ -4952,8 +5521,8 @@ impl ChainView {
                         )
                     })
                     .flex_shrink_0()
-                    .min_w(px(56.0))
-                    .h(px(MIN_HIT))
+                    .min_w(crate::zoom::ui(56.0))
+                    .h(crate::zoom::hit(MIN_HIT))
                     .px_1()
                     .flex()
                     .items_center()
@@ -4972,61 +5541,61 @@ impl ChainView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .min_w(px(92.0))
+                    .min_w(crate::zoom::ui(92.0))
                     .text_color(t.text_main)
                     .children(premium),
             )
-            .child(
-                chip("ticket-esc".into(), false, "Esc".to_owned()).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.leave_ticket();
-                        cx.notify();
-                    }),
-                ),
-            )
+            // Esc and Send are one unit: a wrap never puts Send on a line of its own, away from
+            // the Esc beside it.
             .child(
                 div()
-                    .id("ticket-send")
-                    .flex_shrink_0()
-                    .ml_2()
-                    .min_w(px(SEND_W))
-                    .justify_center()
-                    .px_2()
-                    .h(px(MIN_HIT))
                     .flex()
+                    .flex_row()
+                    .flex_shrink_0()
                     .items_center()
-                    .rounded_sm()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .when(can_send, |d| {
-                        d.cursor_pointer().bg(t.accent).text_color(t.bg)
-                    })
-                    .when(!can_send, |d| {
-                        d.border_1()
-                            .border_color(t.control_edge)
-                            .text_color(t.text_dim)
-                    })
-                    // Enter's glyph only where Enter sends.
-                    .child(if can_send {
-                        format!("{send} ⏎")
-                    } else {
-                        send
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            // A popover open elsewhere: this press only closes it.
-                            if crate::popover::press_closes_popover(cx) {
+                    .gap_2()
+                    .child(
+                        chip("ticket-esc".into(), false, "Esc".to_owned()).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.leave_ticket();
                                 cx.notify();
-                                return;
-                            }
-                            this.focus.focus(window, cx);
-                            this.send_ticket(cx);
-                            cx.notify();
-                        }),
-                    ),
+                            }),
+                        ),
+                    )
+                    .child(Self::on_release(
+                        div()
+                            .id("ticket-send")
+                            .flex_shrink_0()
+                            .min_w(crate::zoom::ui(SEND_W))
+                            .justify_center()
+                            .px_2()
+                            .h(crate::zoom::hit(MIN_HIT))
+                            .flex()
+                            .items_center()
+                            .rounded_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            // A primary action is solid in its side's color, text in `bg`
+                            // (`docs/design.md` §6); the words say the side.
+                            .when(can_send, |d| {
+                                d.cursor_pointer().bg(side_color).text_color(t.bg)
+                            })
+                            .when(!can_send, |d| {
+                                d.border_1()
+                                    .border_color(t.control_edge)
+                                    .text_color(t.text_dim)
+                            })
+                            // Enter's glyph only where Enter sends.
+                            .child(if can_send {
+                                format!("{send} ⏎")
+                            } else {
+                                send
+                            }),
+                        "ticket-send".into(),
+                        cx,
+                        |this, _, cx| this.send_ticket(cx),
+                    )),
             );
         let flagged = |word: &'static str, text: String| {
             // The reason wraps beside its word, whole at any width.
@@ -5055,7 +5624,7 @@ impl ChainView {
             (Some(why), _) => flagged("Can't send", why),
             (None, _) if others > 0 => flagged("Still working", leaves_working(others)),
             // The line's height stays, or a message arriving would move Send under the pointer.
-            (None, false) if when.is_some() => div().min_h(px(ROW_H)),
+            (None, false) if when.is_some() => div().min_h(px(row_h())),
             (None, true) => flagged(
                 "Stale feed",
                 "no new data: this quote may be old".to_owned(),
@@ -5081,7 +5650,7 @@ impl ChainView {
                 .bg(t.panel)
                 .border_t_1()
                 .border_color(t.accent)
-                .text_size(px(12.0))
+                .text_size(crate::zoom::ui(12.0))
                 .text_color(t.text_main)
                 .child(top)
                 .child(controls)
@@ -5141,13 +5710,14 @@ impl ChainView {
                 .flex_shrink_0()
                 .cursor_pointer()
                 .px_1()
-                .h(px(MIN_HIT))
+                .h(crate::zoom::hit(MIN_HIT))
                 .flex()
                 .items_center()
                 .border_1()
                 .rounded_sm()
                 .border_color(t.control_edge)
                 .text_color(t.text_main)
+                .hover(move |d| d.bg(t.element_hover))
                 .child(word)
         };
         let row = |swatch: gpui::Hsla, text: String| {
@@ -5158,13 +5728,13 @@ impl ChainView {
                 .items_center()
                 .gap_x_2()
                 .px_2()
-                .py(px(2.0))
+                .py(crate::zoom::ui(2.0))
                 .bg(t.panel)
                 .border_t_1()
                 .border_color(t.axis_line)
-                .text_size(px(12.0))
+                .text_size(crate::zoom::ui(12.0))
                 .text_color(t.text_main)
-                .child(div().flex_shrink_0().size(px(8.0)).bg(swatch))
+                .child(div().flex_shrink_0().size(crate::zoom::ui(8.0)).bg(swatch))
                 .child(
                     div()
                         .max_w_full()
@@ -5202,11 +5772,11 @@ impl ChainView {
             rows.push(
                 div()
                     .px_2()
-                    .py(px(2.0))
+                    .py(crate::zoom::ui(2.0))
                     .bg(t.panel)
                     .border_t_1()
                     .border_color(t.axis_line)
-                    .text_size(px(12.0))
+                    .text_size(crate::zoom::ui(12.0))
                     .text_color(t.text_main)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(text)
@@ -5241,18 +5811,19 @@ impl ChainView {
                 row(color, text)
                     .children(row_warning(&v).map(|(word, why)| warned(word, why)))
                     .child(limit())
-                    .child(
-                        button(format!("trigger-cancel-{}", v.id.0), "Cancel").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.focus.focus(window, cx);
-                                if ev.click_count <= 1 && this.rows_guard_ok(cx) {
+                    .child({
+                        let id = format!("trigger-cancel-{}", v.id.0);
+                        Self::on_release(
+                            button(id.clone(), "Cancel"),
+                            id.into(),
+                            cx,
+                            move |this, _, cx| {
+                                if this.rows_guard_ok(cx) {
                                     this.cancel_trigger(&view, cx);
                                 }
-                            }),
-                        ),
-                    )
+                            },
+                        )
+                    })
                     .into_any_element(),
             );
         }
@@ -5264,29 +5835,25 @@ impl ChainView {
             rows.push(
                 row(color, text.as_str().to_owned())
                     .child(limit())
-                    .child(button(format!("draft-arm-{n}"), "Arm").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.focus.focus(window, cx);
-                            if ev.click_count <= 1 && this.rows_guard_ok(cx) {
+                    .child(Self::on_release(
+                        button(format!("draft-arm-{n}"), "Arm"),
+                        format!("draft-arm-{n}").into(),
+                        cx,
+                        move |this, _, cx| {
+                            if this.rows_guard_ok(cx) {
                                 this.arm_draft(n, cx);
                             }
-                        }),
+                        },
                     ))
-                    .child(button(format!("draft-drop-{n}"), "Discard").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.focus.focus(window, cx);
-                            if ev.click_count <= 1
-                                && this.rows_guard_ok(cx)
-                                && n < this.drafts.len()
-                            {
+                    .child(Self::on_release(
+                        button(format!("draft-drop-{n}"), "Discard"),
+                        format!("draft-drop-{n}").into(),
+                        cx,
+                        move |this, _, cx| {
+                            if this.rows_guard_ok(cx) && n < this.drafts.len() {
                                 this.drafts.remove(n);
                             }
-                            cx.notify();
-                        }),
+                        },
                     ))
                     .into_any_element(),
             );
@@ -5333,11 +5900,11 @@ impl ChainView {
                         .items_center()
                         .gap_2()
                         .px_2()
-                        .py(px(2.0))
+                        .py(crate::zoom::ui(2.0))
                         .bg(t.panel)
                         .border_t_1()
                         .border_color(t.axis_line)
-                        .text_size(px(12.0))
+                        .text_size(crate::zoom::ui(12.0))
                         .text_color(t.text_main)
                         .child(
                             div().child(format!("Exits for {series}, on {}:", self.product.symbol)),
@@ -5371,7 +5938,7 @@ impl ChainView {
                 .id("armed-rows")
                 .flex()
                 .flex_col()
-                .max_h(px(ARMED_MAX_H))
+                .max_h(crate::zoom::ui(ARMED_MAX_H))
                 .overflow_y_scroll()
                 .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, _| {
                     this.rows_guard.moved_under_pointer();
@@ -5388,7 +5955,7 @@ impl ChainView {
             .flex_row()
             .flex_shrink_0()
             // The exits' height whether they show or not.
-            .min_h(px(STRIP_H))
+            .min_h(px(strip_h()))
             .items_center()
             .gap_2()
             .px_2()
@@ -5396,7 +5963,7 @@ impl ChainView {
             .bg(t.panel)
             .border_t_1()
             .border_color(t.axis_line)
-            .text_size(px(12.0))
+            .text_size(crate::zoom::ui(12.0))
             .child(
                 div()
                     .flex_1()
@@ -5415,7 +5982,8 @@ impl ChainView {
                     .when(
                         self.note.is_some()
                             || (self.ticket.is_none()
-                                && !(exits.is_some() && f(self.bounds.size.width) < NARROW_HEADER)),
+                                && !(exits.is_some()
+                                    && at_100(f(self.bounds.size.width)) < NARROW_HEADER)),
                         |d| d.children(self.footer_text(size)),
                     ),
             )
@@ -5480,7 +6048,7 @@ fn hold_rows(
 /// Cancel can clip: Cancel for all of them stays).
 pub fn strip_orders_fit(width: f32, narrow: bool, has_position: bool, orders: usize) -> usize {
     const ORDER_W: f32 = 150.0;
-    let mut room = width - 2.0 * PAD;
+    let mut room = width - 2.0 * pad();
     if !narrow {
         room -= 150.0; // the contract's name
     }
@@ -5516,9 +6084,27 @@ fn leaves_working(n: i64) -> String {
 }
 
 /// A working order's mark behind its text (`t.bg` on it): filled, as `docs/design.md` §3 has it.
-fn paint_order_chip(x: f32, y: f32, w: f32, t: &Theme, window: &mut Window) {
-    let b = Bounds::new(point(px(x), px(y + 1.0)), size(px(w), px(ROW_H - 2.0)));
-    window.paint_quad(fill(b, t.text_dim));
+/// An order's chip on its row, in its look (`docs/design.md` §3): pending outlined, working and
+/// partly filled filled (the words say which). Returns its text's color.
+fn paint_order_chip(
+    x: f32,
+    y: f32,
+    w: f32,
+    look: ticket::OrderLook,
+    t: &Theme,
+    window: &mut Window,
+) -> gpui::Hsla {
+    let b = Bounds::new(point(px(x), px(y + 1.0)), size(px(w), px(row_h() - 2.0)));
+    match look {
+        ticket::OrderLook::Pending => {
+            window.paint_quad(gpui::outline(b, t.text_dim, gpui::BorderStyle::Solid));
+            t.text_main
+        }
+        ticket::OrderLook::Working | ticket::OrderLook::Partial => {
+            window.paint_quad(fill(b, t.text_dim));
+            t.bg
+        }
+    }
 }
 
 /// A limit command's price.
@@ -5536,6 +6122,16 @@ impl Render for ChainView {
         let entity = cx.entity();
         let t = self.theme;
         self.aimed = self.focus.is_focused(window) && window.is_window_active();
+        // When the window comes forward: the press that brought it is never an aimed One-click.
+        let wid = window.window_handle().window_id();
+        if self.activation.as_ref().map(|a| a.0) != Some(wid) {
+            let sub = cx.observe_window_activation(window, |v: &mut Self, window, _| {
+                if window.is_window_active() {
+                    v.activated_at = Some(std::time::Instant::now());
+                }
+            });
+            self.activation = Some((wid, sub));
+        }
         self.sync_chart_visible(cx);
         self.sync_chart_span(cx);
         self.apply_shot(cx);
@@ -5564,8 +6160,19 @@ impl Render for ChainView {
         let body = match pane::unavailable_body(&self.feed, &t, offer, cx) {
             Some(b) => b.into_any_element(),
             None => canvas(
-                |_, _, _| {},
-                move |bounds, _, window, cx| {
+                {
+                    let e = entity.clone();
+                    // The rows' Close and Cancel, as last painted: the pointing hand.
+                    move |_, window, cx| {
+                        e.read(cx).action_boxes.map(|b| {
+                            b.map(|b| window.insert_hitbox(b, gpui::HitboxBehavior::Normal))
+                        })
+                    }
+                },
+                move |bounds, hitboxes, window, cx| {
+                    for h in hitboxes.iter().flatten() {
+                        window.set_cursor_style(gpui::CursorStyle::PointingHand, h);
+                    }
                     entity.update(cx, |view, cx| view.paint(bounds, window, cx));
                 },
             )
@@ -5581,6 +6188,12 @@ impl Render for ChainView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| this.pressed_row = None),
+            )
+            .on_scroll(cx.listener(Self::on_wheel))
             // A redraw when the pointer crosses the edge: the hold is worked out in paint.
             .on_hover(cx.listener(|_, _: &bool, _, cx| cx.notify()))
             .child(body)
@@ -5594,12 +6207,12 @@ impl Render for ChainView {
                     entity.update(cx, |v, _| {
                         v.main_top = f(bounds.origin.y);
                         // (A notify during this draw wouldn't bring another.)
-                        if (v.pane_w >= CHART_MIN_W) != (w >= CHART_MIN_W) {
+                        if (at_100(v.pane_w) >= CHART_MIN_W) != (at_100(w) >= CHART_MIN_W) {
                             window.on_next_frame(|window, _| window.refresh());
                             // The chart comes or goes and every row moves, as with the toggle.
                             if v.pane_w > 0.0 && v.chart.is_some() {
                                 v.rows_moved();
-                                if w < CHART_MIN_W {
+                                if at_100(w) < CHART_MIN_W {
                                     v.end_line_state();
                                 }
                             }
@@ -5701,6 +6314,14 @@ impl Render for ChainView {
                     .absolute()
                     .occlude()
                     .cursor_row_resize()
+                    .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        if *on {
+                            this.hover_line = Some(n);
+                        } else if this.hover_line == Some(n) {
+                            this.hover_line = None;
+                        }
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -5721,9 +6342,9 @@ impl Render for ChainView {
                 line_handles.push(
                     handle(format!("line-grab-{n}"), n, cx)
                         .left_0()
-                        .top(px(y - self.main_top - LINE_GRAB))
+                        .top(px(y - self.main_top - line_grab()))
                         .w(px(s.vp.width as f32))
-                        .h(px(2.0 * LINE_GRAB)),
+                        .h(px(2.0 * line_grab())),
                 );
                 let (x, top, w) = self.tag_boxes[n];
                 if w > 0.0 {
@@ -5732,7 +6353,7 @@ impl Render for ChainView {
                             .left(px(x))
                             .top(px(top - self.main_top))
                             .w(px(w))
-                            .h(px(TAG_H)),
+                            .h(px(tag_h())),
                     );
                 }
             }
@@ -5800,7 +6421,7 @@ impl Render for ChainView {
                         .h_full()
                         .w(chain_w)
                         .child(table)
-                        .child(div().flex_shrink_0().h(px(2.0 * STRIP_H)))
+                        .child(div().flex_shrink_0().h(px(2.0 * strip_h())))
                         .child(
                             below
                                 .id("chain-foot")

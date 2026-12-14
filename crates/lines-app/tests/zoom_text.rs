@@ -13,13 +13,6 @@
 /// (file under `src/`, what may stay at 100 % and why, how many such sizes the file has).
 const NOT_YET: &[(&str, &str, usize)] = &[
     (
-        "chain_view.rs",
-        "the option chain's header, row strip, ticket dock, armed rows and footer (their 100 % \
-         width rules: NARROW_HEADER, EXITS_IN_HEADER, strip_orders_fit) and its ladder (cells \
-         are the pointer's)",
-        8,
-    ),
-    (
         "chart_view.rs",
         "a note being typed (drawings don't zoom)",
         1,
