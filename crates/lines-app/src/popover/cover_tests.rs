@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use gpui::{
     AppContext, Context, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement,
-    Render, Styled, TestAppContext, Window, div, point, px,
+    Render, Styled, TestAppContext, VisualContext, Window, div, point, px,
 };
 
 #[derive(Clone, Default)]
@@ -88,6 +88,10 @@ impl Render for Panel {
         div()
             .size_full()
             .relative()
+            // As every window's root: where input lands, before anything under it sees it.
+            .capture_any_mouse_down(|_, window, _| {
+                crate::popover::note_input_window(window.window_handle().window_id())
+            })
             .child(order_button(
                 "flatten",
                 (10.0, 40.0),
@@ -164,8 +168,15 @@ impl Elsewhere {
     }
 }
 
-/// A popover open in another view: a press on Flatten or Cancel all only closes it; the next
-/// press acts. One that view shut without saying so (a stale entry) doesn't take the press.
+impl Render for Elsewhere {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full()
+    }
+}
+
+/// A popover open in another view of this window (no backdrop here): a press on Flatten or
+/// Cancel all only closes it; the next press acts. One that view shut without saying so (a
+/// stale entry) doesn't take the press.
 #[gpui::test]
 fn a_press_with_a_popover_open_elsewhere_only_closes_it(cx: &mut TestAppContext) {
     let hits = Hits::default();
@@ -175,6 +186,9 @@ fn a_press_with_a_popover_open_elsewhere_only_closes_it(cx: &mut TestAppContext)
         list_open: false,
     });
     cx.run_until_parked();
+    // The popover opens from input in this window.
+    let here = cx.window_handle().window_id();
+    crate::popover::note_input_window(here);
     let closed = Rc::new(Cell::new(0));
     let c = closed.clone();
     let menu = cx.new(move |_| Elsewhere {
@@ -207,4 +221,109 @@ fn a_press_with_a_popover_open_elsewhere_only_closes_it(cx: &mut TestAppContext)
     menu.update(cx, |m, _| m.open = false);
     press(cx, 160.0, 50.0);
     assert_eq!(hits.flatten.get(), 2, "a stale entry never eats an exit");
+}
+
+/// A popover open in another OS window covers nothing here: a press on Flatten or Cancel all
+/// closes it and acts on that same press, with nothing remembered against it. One that opened from input in this window still only closes.
+#[gpui::test]
+fn a_popover_in_another_window_never_eats_an_exit(cx: &mut TestAppContext) {
+    let hits = Hits::default();
+    let h = hits.clone();
+    let (_view, cx) = cx.add_window_view(move |_, _| Panel {
+        hits: h,
+        list_open: false,
+    });
+    cx.run_until_parked();
+    let closed = Rc::new(Cell::new(0));
+    let c = closed.clone();
+    let menu = cx.new(move |_| Elsewhere {
+        open: false,
+        closed: c,
+    });
+    let open_menu = |cx: &mut gpui::VisualTestContext, from: gpui::WindowId| {
+        // The input that opens it lands in window `from`.
+        crate::popover::note_input_window(from);
+        menu.update(cx, |m, cx| {
+            m.open = true;
+            crate::popover::opened(
+                cx,
+                crate::popover::Kind::Studies,
+                Elsewhere::close,
+                |m: &Elsewhere| m.open,
+            );
+        });
+    };
+    let other = gpui::WindowId::from(u64::MAX >> 1);
+    for (y, hit) in [(50.0, &hits.flatten), (90.0, &hits.cancel_all)] {
+        open_menu(cx, other);
+        let before = closed.get();
+        press(cx, 160.0, y);
+        assert_eq!(closed.get(), before + 1, "the other window's menu closed");
+        assert_eq!(hit.get(), 1, "and the exit acted on the same press");
+        hit.set(0);
+    }
+    // Opened from this window: the first press only closes it, as before.
+    let here = cx.window_handle().window_id();
+    open_menu(cx, here);
+    press(cx, 160.0, 50.0);
+    assert_eq!(hits.flatten.get(), 0, "same window: covered");
+    press(cx, 160.0, 50.0);
+    assert_eq!(hits.flatten.get(), 1);
+}
+
+/// A window that deactivates closes the popover it opened; another window's stays.
+#[gpui::test]
+fn a_deactivated_window_closes_its_popover(cx: &mut TestAppContext) {
+    let closed = Rc::new(Cell::new(0));
+    let c = closed.clone();
+    let (menu, cx) = cx.add_window_view(move |_, _| Elsewhere {
+        open: false,
+        closed: c,
+    });
+    let here = cx.window_handle().window_id();
+    let other = gpui::WindowId::from(u64::MAX >> 1);
+    crate::popover::note_input_window(here);
+    menu.update(cx, |m, cx| {
+        m.open = true;
+        crate::popover::opened(
+            cx,
+            crate::popover::Kind::Studies,
+            Elsewhere::close,
+            |m: &Elsewhere| m.open,
+        );
+    });
+    cx.update(|_, cx| crate::popover::window_deactivated(other, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        closed.get(),
+        0,
+        "another window's deactivation leaves it open"
+    );
+    cx.update(|_, cx| crate::popover::window_deactivated(here, cx));
+    cx.run_until_parked();
+    assert_eq!(closed.get(), 1, "its own window's closes it");
+}
+
+/// A popover whose view is gone (a closed pane's symbol picker, whose own flag said open) is
+/// never open: the next press on an order control acts.
+#[gpui::test]
+fn a_dropped_views_popover_never_eats_a_press(cx: &mut TestAppContext) {
+    let (panel, cx) = cx.add_window_view(|_, _| Panel {
+        hits: Hits::default(),
+        list_open: false,
+    });
+    crate::popover::note_input_window(cx.window_handle().window_id());
+    let gone = cx.update(|_, cx| {
+        cx.new(|cx| {
+            crate::popover::opened_with(cx, crate::popover::Kind::Menu, Elsewhere::close, |_| true);
+            Elsewhere {
+                open: true,
+                closed: Default::default(),
+            }
+        })
+    });
+    drop(gone);
+    cx.run_until_parked();
+    let eaten = panel.update(cx, |_, cx| crate::popover::press_closes_popover(cx));
+    assert!(!eaten, "a dropped view's popover lets the press act");
 }

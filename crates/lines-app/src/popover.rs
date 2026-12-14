@@ -6,11 +6,13 @@
 //! it); Esc closes it; inline edits not yet applied stay as a draft for the next open; and only
 //! one popover is open at a time in the app.
 //!
-//! An open popover covers everything under it, Flatten and Cancel all included (owner,
-//! 2026-11-10: no accidental flatten through a menu, no controls drawn over a list): with one
-//! open in any pane or window, the first press outside it only closes it
-//! ([`press_closes_popover`] for a popover in another window). Their keys always act
-//! (`commands::emergency`) and close it.
+//! An open popover covers everything under it in its own window, Flatten and Cancel all
+//! included (owner, 2026-11-10: no accidental flatten through a menu, no controls drawn over a
+//! list): the first press outside it in that window only closes it. A popover in another OS
+//! window covers nothing here: a press here closes it and acts at once
+//! ([`press_closes_popover`]), and a window's popover closes when the window deactivates or
+//! minimizes ([`window_deactivated`]). Their keys always act (`commands::emergency`) and close
+//! it.
 //!
 //! [`outside_click`] is the click rule. A popover puts a transparent, occluding, window-wide
 //! backdrop under itself ([`defer_backdrop`], deferred at `dropdown::BACKDROP_PRIORITY`, below
@@ -72,7 +74,9 @@ pub enum Kind {
     Studies,
     Timeframe,
     Account,
-    /// A pane, tab, column or detached-pane menu (`crate::menu`).
+    /// A pane, tab, column or detached-pane menu (`crate::menu`); a main window's prompt (the
+    /// command palette, Open, Save as, Rename tab, Go to, a list) with its menu; a pane's symbol
+    /// picker (`crate::picker_view`). None of them is a chart's own popover.
     Menu,
     /// A chart's drawing style editor (`crate::style_editor`).
     StyleEditor,
@@ -125,9 +129,51 @@ struct Open {
     /// `opened`'s `is_open` (an entry can be stale: a popover shut by a path that skipped
     /// [`closed`]).
     is_open: Option<Probe>,
+    /// The OS window it opened in (the window of the input that opened it,
+    /// [`note_input_window`]); `None` when unknown, read as "could be this one".
+    window: Option<gpui::WindowId>,
 }
 
 impl Global for Open {}
+
+thread_local! {
+    /// The window of the latest press or key (noted by each window's root before its panes see
+    /// it): where a popover opening now opens, and where a press now lands.
+    static INPUT_WINDOW: std::cell::Cell<Option<gpui::WindowId>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A press or key is reaching window `id` (each window's root calls this in its capture
+/// phase, before any pane sees the input).
+pub fn note_input_window(id: gpui::WindowId) {
+    INPUT_WINDOW.with(|w| w.set(Some(id)));
+}
+
+fn input_window() -> Option<gpui::WindowId> {
+    INPUT_WINDOW.with(|w| w.get())
+}
+
+/// What a press on an order control (or a DOM, chart or chain) does with a popover open in
+/// `popover`'s window when the press lands in `press`'s: `true` consumes it (same window, or
+/// either unknown: the safe reading), `false` lets it act (another OS window: nothing of that
+/// popover is under the pointer here).
+pub fn press_is_covered(popover: Option<gpui::WindowId>, press: Option<gpui::WindowId>) -> bool {
+    match (popover, press) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Window `id` deactivated or minimized: its open popover closes (a menu left open behind
+/// another window would take a later press there).
+pub fn window_deactivated(id: gpui::WindowId, cx: &mut App) {
+    if cx
+        .try_global::<Open>()
+        .is_some_and(|g| g.close.is_some() && g.window == Some(id))
+    {
+        close_any(cx);
+    }
+}
 
 /// The view's popover `kind` just opened: any other open popover (this view's, another pane's,
 /// another window's) closes. `close` closes this one when the next popover opens; it must do
@@ -140,16 +186,32 @@ pub fn opened<V: 'static>(
     close: fn(&mut V, &mut Context<V>),
     is_open: fn(&V) -> bool,
 ) {
+    let probe = cx.weak_entity();
+    opened_with(cx, kind, close, move |cx: &App| {
+        probe.upgrade().is_some_and(|v| is_open(v.read(cx)))
+    });
+}
+
+/// [`opened`] with the open state read some other way (a part of the view, the symbol picker,
+/// that keeps its own: `is_open` must not read the view itself, which may be updating).
+pub fn opened_with<V: 'static>(
+    cx: &mut Context<V>,
+    kind: Kind,
+    close: fn(&mut V, &mut Context<V>),
+    is_open: impl Fn(&App) -> bool + 'static,
+) {
     let key = (cx.entity_id(), kind);
     let weak = cx.weak_entity();
     let probe = weak.clone();
     let g = cx.default_global::<Open>();
     let prev = g.slot.open(key).and(g.close.take());
+    g.window = input_window();
     g.close = Some(Box::new(move |cx: &mut App| {
         let _ = weak.update(cx, close);
     }));
+    // A dropped view's popover is never open, whatever `is_open` kept (a closed pane's picker).
     g.is_open = Some(Box::new(move |cx: &App| {
-        probe.upgrade().is_some_and(|v| is_open(v.read(cx)))
+        probe.upgrade().is_some() && is_open(cx)
     }));
     if let Some(prev) = prev {
         cx.defer(prev);
@@ -168,6 +230,7 @@ pub fn closed<V: 'static>(cx: &mut Context<V>, kind: Kind) {
         g.slot.close(key);
         g.close = None;
         g.is_open = None;
+        g.window = None;
     }
 }
 
@@ -313,6 +376,7 @@ pub fn close_any(cx: &mut App) -> bool {
         let g = cx.global_mut::<Open>();
         let close = g.close.take();
         g.is_open = None;
+        g.window = None;
         g.slot = Slot::default();
         if let Some(close) = close {
             cx.defer(close);
@@ -324,11 +388,17 @@ pub fn close_any(cx: &mut App) -> bool {
 
 /// An order control's press (Flatten, Cancel all, Buy, Sell, Stop all, a position's Flatten),
 /// or a press on a DOM or chart, with another view's popover open (another pane's, another
-/// window's): the press only closes it and does nothing else, its release included (owner,
-/// 2026-11-10). In the popover's own window its backdrop takes the press first; this covers a
-/// popover in another window. The view's own popover is left to its backdrop and its own
-/// fallback. Asks the popover's view whether it is really open (a stale entry is dropped and
-/// the press acts). `true`: stop here.
+/// window's). In the popover's own window its backdrop takes the press first; this covers the
+/// rest. Asks the popover's view whether it is really open (a stale entry is dropped and the
+/// press acts).
+///
+/// - The popover is in this press's OS window (or either window is unknown): the press only
+///   closes it and does nothing else, its release included (owner, 2026-11-10). `true`: stop.
+/// - It is in another OS window: it closes and the press acts at once (`false`), with nothing
+///   remembered against it, so Flatten or Cancel all here is one press: nothing of that popover
+///   is under the pointer here.
+///
+/// The view's own popover is left to its backdrop and its own fallback.
 pub fn press_closes_popover<V: 'static>(cx: &mut Context<V>) -> bool {
     let here = cx.entity_id();
     let Some(g) = cx.try_global::<Open>() else {
@@ -342,14 +412,19 @@ pub fn press_closes_popover<V: 'static>(cx: &mut Context<V>) -> bool {
     }
     // The popover's view isn't the one being updated here, so it can be read.
     let open = g.is_open.as_ref().is_some_and(|f| f(cx));
+    let covered = press_is_covered(g.window, input_window());
     if !open {
         let g = cx.global_mut::<Open>();
         g.slot = Slot::default();
         g.close = None;
         g.is_open = None;
+        g.window = None;
         return false;
     }
     close_any(cx);
+    if !covered {
+        return false;
+    }
     mark_dismissing();
     true
 }
@@ -427,6 +502,11 @@ pub fn wheel_steps(carry: &mut f32, dy: f32, line: f32) -> isize {
 
 /// What earlier small wheel deltas left over, kept apart per kind of delta: a pixel leftover
 /// is never read as lines (a touchpad, which reports pixels, then a smooth wheel, lines).
+/// Lines a high-resolution wheel's fractions add up to per physical notch (the system's
+/// default 3 lines per notch; GPUI reports a smooth wheel's notch as that many lines in
+/// fractions).
+pub const NOTCH_LINES: f32 = 3.0;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelCarry {
     px: f32,
@@ -434,16 +514,22 @@ pub struct WheelCarry {
 }
 
 impl WheelCarry {
-    /// A line-based event (`lines` > 0: up; a mouse wheel, smooth or not) as rows: a whole
-    /// notch (a line or more) is one row, whatever the system's lines per notch; smaller
-    /// deltas add up, a row per line.
+    /// A line-based event (`lines` > 0: up; a mouse wheel, smooth or not) as rows: a notch is
+    /// one row, whatever the system's lines per notch. A classic wheel reports a whole notch
+    /// at once ([`NOTCH_LINES`] or more, or at least a line): one row. A high-resolution wheel
+    /// reports a notch in fractions (0.25 to 0.75 lines, adding up to the system's 3 lines):
+    /// they add up, a row per [`NOTCH_LINES`].
     pub fn lines(&mut self, lines: f32) -> isize {
         self.px = 0.0;
         if lines.abs() >= 1.0 {
             self.lines = 0.0;
             return if lines > 0.0 { -1 } else { 1 };
         }
-        wheel_steps(&mut self.lines, lines, 1.0)
+        // A turn the other way starts afresh.
+        if self.lines * lines < 0.0 {
+            self.lines = 0.0;
+        }
+        wheel_steps(&mut self.lines, lines, NOTCH_LINES)
     }
 
     /// A pixel-based event (`dy` px, > 0: up; a precision touchpad) as rows, a row per `line`
@@ -472,6 +558,23 @@ pub fn wheel_rows(ev: &gpui::ScrollEvent, window: &Window) -> isize {
         c.set(carry);
         n
     })
+}
+
+/// A 16 px fade over the bottom of a panel's list (`bg`: the list's background) while rows go
+/// on past its end: a scroll cue, not a UI state (no state token), as a dropdown's list has.
+/// The list is its positioned parent.
+pub fn bottom_fade(bg: gpui::Hsla) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(crate::zoom::ui(16.0))
+        .bg(gpui::linear_gradient(
+            180.0,
+            gpui::linear_color_stop(gpui::Hsla { a: 0.0, ..bg }, 0.0),
+            gpui::linear_color_stop(bg, 1.0),
+        ))
 }
 
 /// The title bar's height at 100 % (logical px): the × keeps its 20 px hit box.
@@ -652,6 +755,14 @@ impl IntoElement for Floating {
     }
 }
 
+/// Where a panel drawn at `priority` puts its backdrop: just under it, never below
+/// `dropdown::BACKDROP_PRIORITY`.
+pub fn backdrop_priority(priority: usize) -> usize {
+    priority
+        .saturating_sub(1)
+        .max(crate::dropdown::BACKDROP_PRIORITY)
+}
+
 impl Floating {
     /// Drawn at this deferred priority instead of `dropdown::PRIORITY` (the workspace's
     /// prompts sit above header dropdowns).
@@ -788,14 +899,10 @@ impl Element for Floating {
             }
             close(ev, window, cx)
         });
-        defer_backdrop(
-            window,
-            cx,
-            crate::dropdown::BACKDROP_PRIORITY,
-            &[rect],
-            close,
-        );
+        // Just under the panel: a panel raised above the header lists (a prompt) has its
+        // backdrop over them too, so nothing draws between the two.
         let priority = self.priority;
+        defer_backdrop(window, cx, backdrop_priority(priority), &[rect], close);
         let mut bar = self.title_bar(bounds.size.width, at, dismiss);
         bar.layout_as_root(
             size(
@@ -919,13 +1026,34 @@ mod panel_tests {
         assert_eq!(c.lines(3.0), -1);
         assert_eq!(c.lines(-3.0), 1);
         assert_eq!(c.lines(0.0), 0);
-        // A smooth wheel's quarter lines: a row per four.
-        let steps: isize = (0..8).map(|_| c.lines(-0.25)).sum();
+        // A high-resolution wheel's quarter lines: twelve make a notch, one row.
+        let steps: isize = (0..24).map(|_| c.lines(-0.25)).sum();
         assert_eq!(steps, 2);
         // A whole notch after a partial one: one row, the partial dropped.
         c.lines(-0.5);
         assert_eq!(c.lines(-1.0), 1);
         assert_eq!(c, WheelCarry::default());
+    }
+
+    /// A high-resolution notch in uneven fractions (0.25 to 0.75 lines, adding up to 3): one
+    /// row per notch, never three.
+    #[test]
+    fn a_high_resolution_notch_is_one_row() {
+        let mut c = WheelCarry::default();
+        for notch in 1..=4 {
+            let steps: isize = [-0.75, -0.25, -0.5, -0.75, -0.25, -0.5]
+                .into_iter()
+                .map(|l| c.lines(l))
+                .sum();
+            assert_eq!(steps, 1, "notch {notch}");
+        }
+        // Up: the other way, one row per notch, the leftover of the other way dropped.
+        c.lines(-0.5);
+        let steps: isize = [0.75, 0.75, 0.75, 0.75]
+            .into_iter()
+            .map(|l| c.lines(l))
+            .sum();
+        assert_eq!(steps, -1);
     }
 
     /// A touchpad's pixel leftover is never read as lines: a wheel step after it moves by its
@@ -1129,6 +1257,29 @@ mod tests {
         // the window's overlays.
         const { assert!(PRIORITY < NESTED_PRIORITY - 1) };
         const { assert!(NESTED_PRIORITY < OVERLAY_PRIORITY) };
+    }
+
+    /// A popover covers presses only in its own OS window; with either window unknown, the
+    /// press is covered (the safe reading).
+    #[test]
+    fn a_popover_covers_only_its_own_window() {
+        let (a, b) = (gpui::WindowId::from(1), gpui::WindowId::from(2));
+        assert!(press_is_covered(Some(a), Some(a)));
+        assert!(!press_is_covered(Some(a), Some(b)));
+        assert!(press_is_covered(None, Some(b)));
+        assert!(press_is_covered(Some(a), None));
+        assert!(press_is_covered(None, None));
+    }
+
+    /// A panel's backdrop is just under the panel: a prompt raised over the header lists has
+    /// its backdrop over them too.
+    #[test]
+    fn a_panel_backdrop_sits_just_under_it() {
+        use crate::dropdown::{BACKDROP_PRIORITY, OVERLAY_PRIORITY, PRIORITY};
+        assert_eq!(backdrop_priority(PRIORITY), PRIORITY - 1);
+        assert!(backdrop_priority(OVERLAY_PRIORITY) >= PRIORITY);
+        assert_eq!(backdrop_priority(OVERLAY_PRIORITY), OVERLAY_PRIORITY - 1);
+        assert_eq!(backdrop_priority(0), BACKDROP_PRIORITY);
     }
 
     #[test]

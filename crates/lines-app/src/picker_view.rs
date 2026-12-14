@@ -5,6 +5,12 @@
 //! the same way and saves go through one background writer.
 //!
 //! While closed the picker costs nothing per frame.
+//!
+//! The search line is a text field (`crate::text_edit`): Left/Right, Home/End, word moves,
+//! Shift to select, Ctrl+A, Delete, a click or drag to place the caret, and paste, copy and cut
+//! of the selection; Up/Down still move the selection in the list. Open, it is its pane's
+//! popover (`popover::opened_with`): opening it closes any other (a header list that would draw
+//! over it), and another opening closes it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +24,7 @@ use lines_feed::catalog::{self, Target};
 
 use crate::persist::Writer;
 use crate::picker::{self, Picker, Settings};
+use crate::text_edit::{self, TextEdit};
 use crate::theme::Theme;
 
 /// Lines shown at once: result rows and group headings.
@@ -130,6 +137,17 @@ pub struct PickerUi {
     tnum: FontFeatures,
     /// What the panel keeps clear at the pane's right (a chart's price axis), px.
     right_inset: f32,
+    /// The search line being typed (the picker's query follows it).
+    edit: TextEdit,
+    /// Whether the picker is open, for the popover registry's probe (it can't read the pane).
+    alive: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Drop for PickerUi {
+    /// A dropped picker (its pane closed) is shut for the popover registry's probe.
+    fn drop(&mut self) {
+        self.alive.set(false);
+    }
 }
 
 impl PickerUi {
@@ -142,6 +160,8 @@ impl PickerUi {
             error: None,
             tnum: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
             right_inset: 0.0,
+            edit: TextEdit::new(open_on.unwrap_or_default()),
+            alive: Default::default(),
         }
     }
 
@@ -156,11 +176,13 @@ impl PickerUi {
 
     pub fn open(&mut self, query: &str, cx: &App) {
         self.error = None;
+        self.edit = TextEdit::new(query);
         self.picker = Some(Picker::open(query, &self.entries, settings(cx)));
     }
 
     pub fn close(&mut self) -> bool {
         self.error = None;
+        self.alive.set(false);
         let closed = self.picker.take().is_some();
         if closed {
             crate::popover::mark_moved_under_pointer();
@@ -183,19 +205,34 @@ impl PickerUi {
         };
         self.error = None;
         let entries = &self.entries;
+        let edit = &mut self.edit;
+        // The query follows the field when its text changed (a search again).
+        let sync = |p: &mut Picker, edit: &TextEdit, cx: &App| {
+            if p.query != edit.text() {
+                p.query.clear();
+                p.push_str(edit.text(), entries, settings(cx));
+            }
+        };
         if crate::field_clip::with(k, cx, |op, pasted| {
-            p.clip(op, pasted, entries, settings(cx))
+            edit.clip(op, pasted, usize::MAX, |_| true)
         }) {
+            sync(p, edit, cx);
             return PickerKey::Handled;
         }
         match k.key.as_str() {
-            "escape" => self.picker = None,
+            "escape" => {
+                self.picker = None;
+                self.alive.set(false);
+            }
             "enter" => return self.confirm(today, availability),
             "up" => p.move_selection(-1),
             "down" => p.move_selection(1),
             "tab" => p.cycle_contract(if m.shift { -1 } else { 1 }, entries, today),
-            "backspace" => p.backspace(entries, settings(cx)),
-            "m" if m.alt => p.toggle_size(entries, settings(cx)),
+            "m" if m.alt => {
+                p.toggle_size(entries, settings(cx));
+                // The field shows the query the swap searched (the next key keeps it).
+                *edit = TextEdit::new(p.query.clone());
+            }
             "d" if m.control => {
                 if let Some(id) = p.selected_entry(entries).map(|e| e.product.id) {
                     update_settings(cx, |s| {
@@ -207,12 +244,13 @@ impl PickerUi {
                 }
             }
             _ => {
-                let Some(text) = k.key_char.as_deref().filter(|t| {
-                    !m.control && !m.alt && !m.platform && t.chars().all(|c| !c.is_control())
-                }) else {
+                // The field's keys: caret moves, selection, delete, typed text.
+                if edit.key(&text_edit::Key::of(k), usize::MAX, |_| true)
+                    == text_edit::Edited::Ignored
+                {
                     return PickerKey::Ignored;
-                };
-                p.push_str(text, entries, settings(cx));
+                }
+                sync(p, edit, cx);
             }
         }
         PickerKey::Handled
@@ -254,6 +292,7 @@ impl PickerUi {
     /// The pane switched successfully: close and remember the product.
     pub fn switched(&mut self, product: ProductId, cx: &mut App) {
         self.picker = None;
+        self.alive.set(false);
         self.error = None;
         update_settings(cx, |s| s.push_recent(product));
     }
@@ -286,6 +325,22 @@ impl PickerUi {
                 .collect();
             p.set_served(served, &self.entries, settings(cx));
         }
+        self.picker.as_ref()?;
+        // Open: this pane's popover. Opening it closes any other (in any pane or window).
+        if !self.alive.get() {
+            self.alive.set(true);
+            let alive = self.alive.clone();
+            crate::popover::opened_with(
+                cx,
+                crate::popover::Kind::Menu,
+                |v: &mut V, cx| {
+                    if v.picker_ui().close() {
+                        cx.notify();
+                    }
+                },
+                move |_| alive.get(),
+            );
+        }
         let p = self.picker.as_ref()?;
         let t = *theme;
         let settings = settings(cx).clone();
@@ -293,6 +348,7 @@ impl PickerUi {
         // as the selection moves (docs/design.md §7). In a short pane the list gives way first
         // (clipped), never the query or the hints line.
         let mut rows = div()
+            .relative()
             .flex()
             .flex_col()
             .py_1()
@@ -306,6 +362,12 @@ impl PickerUi {
             });
         let lines =
             picker::visible_lines(&self.entries, &p.hits, &p.query, p.selected, PICKER_ROWS);
+        // Hits past the last row shown: a fade says the list goes on.
+        let last = lines.iter().rev().find_map(|l| match l {
+            picker::Line::Row(i) => Some(*i),
+            picker::Line::Heading(_) => None,
+        });
+        let more = last.is_some_and(|i| i + 1 < p.hits.len());
         for line in lines {
             let i = match line {
                 picker::Line::Heading(label) => {
@@ -445,6 +507,9 @@ impl PickerUi {
                     ),
             );
         }
+        if more {
+            rows = rows.child(crate::popover::bottom_fade(t.panel));
+        }
         if p.hits.is_empty() {
             rows = rows.child(
                 div()
@@ -454,10 +519,36 @@ impl PickerUi {
                     .child("no matching symbols"),
             );
         }
-        let query = if p.query.is_empty() {
-            div().text_color(t.text_dim).child("Search symbols")
+        // The search line: a placeholder and the caret while empty, else the field (caret,
+        // selection, a click or drag to place it).
+        let query = if self.edit.is_empty() {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(div().text_color(t.text_dim).child("Search symbols"))
+                .child(
+                    div()
+                        .w(crate::zoom::ui(2.0))
+                        .h(crate::zoom::ui(15.0))
+                        .bg(t.accent),
+                )
+                .into_any_element()
         } else {
-            div().text_color(t.text_main).child(p.query.clone())
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(t.text_main)
+                .child(
+                    crate::text_field::field("picker-query", &self.edit, &t).on_mouse(cx.listener(
+                        |v: &mut V, m: &text_edit::Mouse, _, cx| {
+                            v.picker_ui().edit.mouse(*m);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element()
         };
         // A refusal (an unavailable contract) says why; no key hints (the title bar carries the
         // panel).
@@ -526,13 +617,7 @@ impl PickerUi {
                                 .py_2()
                                 .border_b_1()
                                 .border_color(t.axis_line)
-                                .child(query)
-                                .child(
-                                    div()
-                                        .w(crate::zoom::ui(2.0))
-                                        .h(crate::zoom::ui(15.0))
-                                        .bg(t.accent),
-                                ),
+                                .child(query),
                         )
                         .child(rows)
                         .children(error),

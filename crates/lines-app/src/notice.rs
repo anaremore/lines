@@ -6,6 +6,9 @@
 //! - A notice that only explains a refused action expires after [`NOTICE_TTL`]. One the trader
 //!   must act on (a file that couldn't be read or saved) stays until dismissed.
 //! - At most [`MAX_NOTICES`] are kept; the oldest goes first.
+//! - The footer says them apart: a passing one quietly in its middle zone
+//!   ([`Notices::info_text`]), one that needs action as a safety item ([`Notices::action_text`])
+//!   that a click dismisses ([`Notices::clear_actions`]), never the passing ones with it.
 
 use std::time::{Duration, Instant};
 
@@ -58,6 +61,7 @@ impl Notices {
         self.0.len() != before
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.0.clear();
     }
@@ -68,13 +72,31 @@ impl Notices {
     }
 
     /// The footer text: notices oldest first, repeats counted.
+    #[cfg(test)]
     pub fn text(&self) -> Option<String> {
-        if self.0.is_empty() {
-            return None;
-        }
+        self.text_of(|_| true)
+    }
+
+    /// The notices that need action (stay until dismissed), oldest first.
+    pub fn action_text(&self) -> Option<String> {
+        self.text_of(|n| n.expires.is_none())
+    }
+
+    /// The passing notices (they expire), oldest first: said quietly.
+    pub fn info_text(&self) -> Option<String> {
+        self.text_of(|n| n.expires.is_some())
+    }
+
+    /// Dismiss the notices that need action (a click on them); passing ones run out alone.
+    pub fn clear_actions(&mut self) {
+        self.0.retain(|n| n.expires.is_some());
+    }
+
+    fn text_of(&self, keep: impl Fn(&Notice) -> bool) -> Option<String> {
         let parts: Vec<String> = self
             .0
             .iter()
+            .filter(|n| keep(n))
             .map(|n| {
                 if n.count > 1 {
                     format!("{} ×{}", n.text, n.count)
@@ -83,7 +105,7 @@ impl Notices {
                 }
             })
             .collect();
-        Some(parts.join("  ·  "))
+        (!parts.is_empty()).then(|| parts.join("  ·  "))
     }
 }
 
@@ -132,6 +154,23 @@ mod tests {
             !n.expire(t0 + NOTICE_TTL * 100),
             "once it needs action it stays"
         );
+    }
+
+    /// Passing notices and ones that need action are told apart; a click dismisses only the
+    /// latter.
+    #[test]
+    fn passing_and_action_notices_apart() {
+        let t0 = Instant::now();
+        let mut n = Notices::default();
+        n.push("Recording saved".into(), false, t0);
+        n.push("couldn't read workspace".into(), true, t0);
+        assert_eq!(n.info_text().as_deref(), Some("Recording saved"));
+        assert_eq!(n.action_text().as_deref(), Some("couldn't read workspace"));
+        n.clear_actions();
+        assert_eq!(n.action_text(), None);
+        assert_eq!(n.info_text().as_deref(), Some("Recording saved"));
+        n.clear();
+        assert_eq!(n.info_text(), None);
     }
 
     #[test]
