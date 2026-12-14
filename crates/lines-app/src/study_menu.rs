@@ -1585,7 +1585,10 @@ fn controls_of(input: &MenuInput, r: &StudyRef, out: &mut Vec<Item>) {
                 );
             }
             // A typed one ("Custom…"): listed, in force.
-            if !MaSpec::PRESETS.iter().any(|&p| usize::from(p) == m.period()) {
+            if !MaSpec::PRESETS
+                .iter()
+                .any(|&p| usize::from(p) == m.period())
+            {
                 c!(
                     "Length",
                     format!("{}", m.period()),

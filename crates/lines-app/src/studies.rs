@@ -1056,10 +1056,14 @@ impl Studies {
                 s.level_rows = [None; 9];
                 let half = (vp.bar_px * 0.5) as f32;
                 for (row, l) in s.level_rows.iter_mut().zip(s.levels.iter()) {
-                    // Its line starts at the first bar of its window (the plot's left edge
-                    // when that is before the first bar shown).
-                    let i = bars.bars.partition_point(|b| b.time < l.since);
-                    if i >= bars.len() {
+                    // Its line starts at the bar holding its window's start (the plot's left
+                    // edge when that is before the first bar shown): on hour, day and week
+                    // bars the start falls inside a bar, never past the newest.
+                    let i = bars
+                        .bars
+                        .partition_point(|b| b.time <= l.since)
+                        .saturating_sub(1);
+                    if bars.is_empty() {
                         continue;
                     }
                     *row = Some(LevelRow {
@@ -2596,7 +2600,8 @@ fn paint_level_tags(
         [(0, 0.0, lines_core::Price(0), false, LevelKind::Pdh); 9];
     let mut n = 0;
     for r in s.level_rows.iter().flatten() {
-        if !(0.0..=ph).contains(&r.y) {
+        // No tag for a level whose line isn't on the plot (off-scale, or panned to before it).
+        if !(0.0..=ph).contains(&r.y) || r.x0 >= pw {
             continue;
         }
         let bit = 1u16
@@ -3519,6 +3524,48 @@ mod tests {
         let key = s.levels_key;
         st.prepare(BarsView::fixed(chart, 60_000), &base, &fp, &none, &vp, 200);
         assert_eq!(st.list[0].levels_key, key);
+        // Hour and day bars: a window's start falls inside a bar (08:30 CT in the 08:00 bar,
+        // the RTH open in the day bar from 17:00 CT); every level still has its row, from the
+        // bar holding its start.
+        let n_levels = st.list[0].levels.iter().count();
+        let hourly: Vec<lines_core::Bar> = base.iter().step_by(60).copied().collect();
+        let mut vp_h = vp.clone();
+        vp_h.right_index = (hourly.len() - 1) as f64;
+        st.prepare(
+            BarsView::fixed(&hourly, 3_600_000),
+            &base,
+            &fp,
+            &none,
+            &vp_h,
+            200,
+        );
+        let rows = &st.list[0].level_rows;
+        assert_eq!(rows.iter().flatten().count(), n_levels, "hourly rows");
+        let rth = rows
+            .iter()
+            .flatten()
+            .find(|r| r.kind == LevelKind::RthOpen)
+            .expect("RTH open row");
+        // 2026-11-12 14:30Z sits in the 14:00Z bar, the 39th hour from 23:00Z.
+        let want = vp_h.index_to_x(39.0) as f32 - (vp_h.bar_px * 0.5) as f32;
+        assert!((rth.x0 - want).abs() < 1e-3, "{} vs {want}", rth.x0);
+        // Two day bars: Wednesday's and Thursday's (from 17:00 CT the day before).
+        let daily = [base[0], base[24 * 60]];
+        let mut vp_d = vp.clone();
+        vp_d.right_index = 1.0;
+        st.prepare(
+            BarsView::fixed(&daily, 86_400_000),
+            &base,
+            &fp,
+            &none,
+            &vp_d,
+            200,
+        );
+        assert_eq!(
+            st.list[0].level_rows.iter().flatten().count(),
+            n_levels,
+            "daily rows"
+        );
         // The words: names joined where they meet, the price, and "partial".
         let fmt = lines_core::PriceFormat::new(
             lines_core::PriceScale::decimal(2),
