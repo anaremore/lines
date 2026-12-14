@@ -45,3 +45,5 @@ Format: Status · Context · Decision · Consequences.
 | 0038 | Lucide icons, from its releases, at a thinner stroke (Accepted) |
 | 0039 | Studies belong to the symbol, shared by every chart showing it (Accepted) |
 | 0040 | Agent access: local MCP server over OS IPC and shared control layer (Accepted) |
+| 0041 | A ProjectX Gateway connector for TopstepX: data and execution, private, staged (Proposed) |
+| 0042 | Tradovate through vendor partnership, with execution-only use on another data source (Proposed) |

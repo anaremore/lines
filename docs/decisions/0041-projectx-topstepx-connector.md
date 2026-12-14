@@ -1,0 +1,93 @@
+# 0041: A ProjectX Gateway connector for TopstepX: data and execution, private, staged
+
+**Status:** Proposed (drafted 2026-12-14 for the owner; not accepted, nothing built)
+
+**Context:**
+- Topstep accounts have been reachable only through TopstepX since 2025-07-07 (ROADMAP "Vendor
+  access status"), so the Rithmic path (decision 0014) never reaches a Topstep account.
+- TopstepX runs on ProjectX. As reported to the planning thread, ProjectX narrowed to serving
+  TopstepX alone in February 2026. Its **Gateway API** is a REST API plus two SignalR hubs
+  (user and market).
+- **Commercial terms, as reported (confirm before building, see the brief's "Verify first"):**
+  - no vendor fee for Lines;
+  - the trader buys the API subscription, which covers every combine, practice and funded
+    account under one TopstepX profile;
+  - the subscription includes real-time top of book and depth (L2), with no CME sub-vendor
+    (ILA) license for Lines;
+  - orders must originate from the trader's own device: no VPS or server-side order routing.
+- That last term suits Lines exactly: a native desktop app, on the trader's machine, where
+  the connector, the keys and the order path all live.
+- The seams already exist: `SourceExtension` (`lines_feed::extension`, `API_VERSION` 2;
+  decisions 0011, 0020, 0030, 0035) and `BrokerExtension` (`lines_trading::extension`;
+  0004, 0018). The Sierra DTC broker (0023, 0024) set the safety pattern for a first venue.
+
+**Decision (proposed):**
+
+1. **Private, like every live connector.** A `projectx` source and a `projectx` broker live in
+   the private `lines-connectors` repo and the official build (0014, 0020). The public repo
+   gains no vendor name in code. A public interface change it needs ships with its
+   `lines-connectors` PR opened alongside.
+2. **One login, two extensions.** Both read the same Settings › Connections fields (0030 §3):
+   - `username` (`FieldKind::Text`, required);
+   - `api-key` (`FieldKind::Secret`, required, OS keychain, never shown again: 0035).
+
+   Both share one token holder inside the connector (`POST /api/Auth/loginKey`). The token is
+   renewed well before its 24-hour life ends, and never reaches a frame, a log, a recording or
+   diagnostics.
+3. **Market data is an I/O-free session (0011).** The connector's `DynTransport`:
+   - speaks SignalR JSON protocol v1 over WebSocket (handshake, `0x1E` record separators,
+     invocation, ping and close messages), over `tokio-tungstenite` with `rustls` and the
+     `ring` provider, never native TLS;
+   - hands the session one `Text` frame per SignalR message, with the token removed;
+   - runs REST calls (POST with a bearer token) for the session's `Outgoing::HttpGet` requests
+     to `projectx:` pseudo-URLs, and returns each body as an `Http` frame.
+
+   The session is therefore the same code live, recorded (`.lfr`) and replayed, and feeds the
+   local store (0019) like Databento and Kraken.
+4. **Exact numbers (0002).** Prices and sizes arrive as JSON numbers. They are read from the
+   raw JSON text (`serde_json` `RawValue`) with `Price::parse_decimal`, never through `f64`. A
+   value off the product's grid or tick is counted and dropped, never rounded.
+5. **One market session per user.** If the market hub refuses a second session or replaces
+   it, Lines shows that as the source's status, in plain words. It never reconnects in a loop
+   that steals the session back from the trader's other app. HTTP 429 backs off on the
+   server's terms.
+6. **Execution is a `BrokerExtension` with the 0023 safety rules, adapted:**
+   - **Account kinds fail closed:** practice and combine accounts are `AccountKind::Simulated`
+     only when the venue says so explicitly. Everything else is `Live`, and an account the
+     venue doesn't describe is `Unknown`, which is treated as live.
+   - **Startup reconciliation:** accounts, open orders, positions and fills are rebuilt from the
+     venue before an account is listed (`BrokerCaps::external_fills` contract).
+   - **Staged enablement**, each stage a separate owner go:
+     1. **Observe:** read only; no order message is ever sent. The default.
+     2. **TopstepX Practice:** order entry on accounts the venue marks as practice.
+     3. **Evaluation (combine) and funded accounts:** behind the 0023 live gate (allowlist,
+        typed confirmation, contract alignment per 0024, audit log). Funded accounts are real
+        money to the trader.
+   - Flatten and Cancel all are always available in every stage that can place an order.
+7. **Capabilities come from what the venue does, not from its name (0018).** `oco` is declared
+   only if Lines' `Order::oco` and `reduce_only` semantics hold exactly at the venue. Otherwise
+   it stays `false`, and chart exits stay refused there. `server_brackets` is declared only for
+   brackets the venue holds after Lines closes.
+8. **Attribution** goes through `Attribution` (logos and notices) if the vendor's terms ask for
+   it. Lines draws it, as for every connector.
+
+**Alternatives considered:**
+- **Wait for Rithmic to reach Topstep.** Rejected: Topstep left Rithmic for new accounts, and
+  that isn't coming back.
+- **Route TopstepX orders through Sierra Chart (0023).** Rejected: Sierra doesn't connect to
+  TopstepX accounts, and a second hop adds a failure point to every order.
+- **Use a SignalR client crate.** Not ruled out, but the protocol subset Lines needs (JSON
+  hub protocol, no negotiation fallbacks, no long polling) is small, and a hand-written framer
+  keeps the transport testable from recorded frames and keeps the TLS stack the one Lines
+  already audits (`rustls`, `ring`). Decided in the brief: hand-written, about 300 lines and
+  fuzzed.
+- **A server component (VPS) for order routing.** Excluded by the vendor's terms, and by Lines'
+  design: the trader's machine is the only place keys and orders live.
+
+**Consequences:**
+- The ROADMAP's vendor-access section and milestone 12 gain a ProjectX line when this is
+  accepted. Owner only: the API subscription and any vendor agreement.
+- `docs/known-gaps.md` keeps stating that no TopstepX path exists until the connector ships.
+- Decision 0018's cross-source warning badge is not needed here: the account's own data is the
+  default.
+- The full engineering plan is in `docs/briefs/projectx-topstepx.md`.
