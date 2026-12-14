@@ -1416,18 +1416,21 @@ impl WindowView {
     /// samples) or else the data folder's.
     fn open_replays(&mut self, query: &str, rows: Option<Vec<crate::palette_lists::ReplayRow>>) {
         use crate::palette_lists as pl;
+        let sample = rows.is_some();
         let rows = rows.unwrap_or_else(|| {
             crate::data_dir::root()
                 .map(|root| pl::scan_replays(&root, &lines_core::display_tz::current()))
                 .unwrap_or_default()
         });
+        // A screenshot's samples always show the Download days… row (the same on any machine).
+        let download = sample || !crate::download_view::sources().is_empty();
         let shown = pl::filter_replays(&rows, query);
         self.prompt = Some(Prompt::Replays {
             query: query.to_owned(),
             rows,
             shown,
             selected: 0,
-            download: !crate::download_view::sources().is_empty(),
+            download,
             error: None,
         });
     }

@@ -170,7 +170,7 @@ pub struct ReplayRow {
     pub kind: ReplayKind,
     /// The contract (`ESZ26`), else the product (`BTC/USD`).
     pub title: String,
-    /// "Recording · coinbase · Tue Nov 24 08:30 · 12.3 MB".
+    /// "Recording · Coinbase · Tue Nov 24, 2026 · 08:30 · 12.3 MB".
     pub detail: String,
     /// What the filter reads (lowercase): the title, kind, source and date.
     pub search: String,
@@ -184,12 +184,28 @@ pub struct ReplayRow {
 pub fn size_label(bytes: u64) -> String {
     const K: f64 = 1000.0;
     let b = bytes as f64;
-    if b < K * K {
-        format!("{} KB", (b / K).ceil() as u64)
+    let kb = (b / K).ceil() as u64;
+    if kb < 1000 {
+        format!("{kb} KB")
     } else if b < K * K * K {
         format!("{:.1} MB", b / (K * K))
     } else {
         format!("{:.1} GB", b / (K * K * K))
+    }
+}
+
+/// A source as people write it: "CQG", "Databento", "Coinbase" (an extension's name with its
+/// first letter capitalized).
+pub fn source_label(name: &str) -> String {
+    match name {
+        "cqg" => "CQG".to_owned(),
+        _ => {
+            let mut s = name.to_owned();
+            if let Some(f) = s.get_mut(..1) {
+                f.make_ascii_uppercase();
+            }
+            s
+        }
     }
 }
 
@@ -224,11 +240,12 @@ pub fn scan_replays(data_root: &Path, zone: &DisplayTz) -> Vec<ReplayRow> {
             continue;
         };
         let title = contract_title(&h);
-        let date = when(zone, UtcMillis(h.start_wall_ms));
+        let date = when_with_year(zone, UtcMillis(h.start_wall_ms));
+        let source = source_label(&h.provider);
         rows.push(ReplayRow {
             kind: ReplayKind::Recording,
-            search: format!("{title} recording {} {date}", h.provider).to_lowercase(),
-            detail: format!("Recording · {} · {date} · {}", h.provider, size_label(size)),
+            search: format!("{title} recording {source} {date}").to_lowercase(),
+            detail: format!("Recording · {source} · {date} · {}", size_label(size)),
             title,
             path,
             sort: h.start_wall_ms,
@@ -247,10 +264,12 @@ pub fn scan_replays(data_root: &Path, zone: &DisplayTz) -> Vec<ReplayRow> {
         v
     };
     for source in dirs(&store) {
-        let source_name = source
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let source_name = source_label(
+            &source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
         for contract in dirs(&source) {
             let days = files(&contract, "lseg");
             let Some(h) = days
@@ -285,6 +304,15 @@ pub fn scan_replays(data_root: &Path, zone: &DisplayTz) -> Vec<ReplayRow> {
     }
     rows.sort_by(|a, b| b.sort.cmp(&a.sort).then_with(|| a.title.cmp(&b.title)));
     rows
+}
+
+/// "Thu Nov 5, 2026 · 09:28" in the display zone (a recording's start).
+fn when_with_year(z: &DisplayTz, t: UtcMillis) -> String {
+    let (y, m, d, h, min, _) = z.civil(t);
+    match lines_core::CivilDate::new(y as u16, m as u8, d as u8) {
+        Some(c) => format!("{} · {h:02}:{min:02}", day_label(c)),
+        None => when(z, t),
+    }
 }
 
 /// A segment's file stem as its trade date (`2026-11-05`).
@@ -329,35 +357,35 @@ pub fn sample_replays() -> Vec<ReplayRow> {
         row(
             ReplayKind::Recording,
             "ESZ26",
-            "Recording · cqg · Thu Nov 5 09:28 · 48.2 MB",
+            "Recording · CQG · Thu Nov 5, 2026 · 09:28 · 48.2 MB",
             "recordings/cqg-ESZ26-20261105T142800Z.lfr",
             5,
         ),
         row(
             ReplayKind::StoredDay,
             "ESZ26",
-            "Stored day · databento · Thu Nov 5, 2026 · 31.7 MB",
+            "Stored day · Databento · Thu Nov 5, 2026 · 31.7 MB",
             "store-v1/databento/ES_2026-12/2026-11-05.lseg",
             4,
         ),
         row(
             ReplayKind::StoredDay,
             "NQZ26",
-            "Stored day · databento · Wed Nov 4, 2026 · 27.9 MB",
+            "Stored day · Databento · Wed Nov 4, 2026 · 27.9 MB",
             "store-v1/databento/NQ_2026-12/2026-11-04.lseg",
             3,
         ),
         row(
             ReplayKind::Recording,
             "BTC/USD",
-            "Recording · coinbase · Tue Nov 3 20:15 · 6.4 MB",
+            "Recording · Coinbase · Tue Nov 3, 2026 · 20:15 · 6.4 MB",
             "recordings/coinbase-BTC-USD-20261104T011500Z.lfr",
             2,
         ),
         row(
             ReplayKind::StoredDay,
             "ESZ26",
-            "Stored day · databento · Tue Nov 3, 2026 · 30.1 MB",
+            "Stored day · Databento · Tue Nov 3, 2026 · 30.1 MB",
             "store-v1/databento/ES_2026-12/2026-11-03.lseg",
             1,
         ),
@@ -437,17 +465,17 @@ mod tests {
                 (
                     ReplayKind::StoredDay,
                     "ESZ26",
-                    "Stored day · databento · Fri Nov 6, 2026 · 1 KB"
+                    "Stored day · Databento · Fri Nov 6, 2026 · 1 KB"
                 ),
                 (
                     ReplayKind::Recording,
                     "ESZ26",
-                    "Recording · cqg · Thu Nov 5 14:28 · 2 KB"
+                    "Recording · CQG · Thu Nov 5, 2026 · 14:28 · 2 KB"
                 ),
                 (
                     ReplayKind::StoredDay,
                     "ESZ26",
-                    "Stored day · databento · Wed Nov 4, 2026 · 1 KB"
+                    "Stored day · Databento · Wed Nov 4, 2026 · 1 KB"
                 ),
             ]
         );
@@ -464,6 +492,7 @@ mod tests {
         assert_eq!(size_label(0), "0 KB");
         assert_eq!(size_label(1), "1 KB");
         assert_eq!(size_label(820_000), "820 KB");
+        assert_eq!(size_label(999_999), "1.0 MB");
         assert_eq!(size_label(12_340_000), "12.3 MB");
         assert_eq!(size_label(1_400_000_000), "1.4 GB");
     }

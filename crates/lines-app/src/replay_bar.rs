@@ -55,9 +55,14 @@ pub fn open_in_window(path: &std::path::Path) -> Result<(), String> {
     if let Some(logs) = crate::logs::config() {
         cmd.env("LINES_LOG_DIR", logs.dir.join("replay"));
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Couldn't start a replay: {e}"))
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Couldn't start a replay: {e}"))?;
+    // Reaped when it closes (no zombie on macOS and Linux).
+    let _ = std::thread::Builder::new()
+        .name("lines-replay-window".into())
+        .spawn(move || child.wait());
+    Ok(())
 }
 
 /// The arguments of a replay window's run.
@@ -325,6 +330,47 @@ pub fn session_marks(
     v
 }
 
+/// Which session marks get a time label on a track `width` px wide, each label `label_w` px
+/// (an open's to its right, a close's to its left): a label that would touch the one before
+/// it is left out (the tick stays), opens kept before closes. Every label when the width
+/// isn't known yet.
+pub fn label_marks(
+    marks: &[(UtcMillis, bool)],
+    first: UtcMillis,
+    last: UtcMillis,
+    width: f32,
+    label_w: f32,
+) -> Vec<bool> {
+    if width <= 0.0 {
+        return vec![true; marks.len()];
+    }
+    let gap = label_w * 0.25;
+    let span = |at: UtcMillis, open: bool| {
+        let x = fraction(at, first, last) * width;
+        if open {
+            (x, x + label_w)
+        } else {
+            (x - label_w, x)
+        }
+    };
+    let mut keep = vec![false; marks.len()];
+    // Opens first (they say where a session starts), then the closes that fit between them.
+    let mut taken: Vec<(f32, f32)> = Vec::new();
+    for pass_open in [true, false] {
+        for (i, &(at, open)) in marks.iter().enumerate() {
+            if open != pass_open {
+                continue;
+            }
+            let (a, b) = span(at, open);
+            if taken.iter().all(|&(x, y)| b + gap <= x || y + gap <= a) {
+                taken.push((a, b));
+                keep[i] = true;
+            }
+        }
+    }
+    keep
+}
+
 /// What a jump back cancels on the paper accounts: their working orders and triggers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Canceled {
@@ -516,7 +562,10 @@ impl ReplayBar {
                         if !s.paused && v.note.is_some() && s.seeking.is_none() {
                             v.note = None;
                             if cx.has_global::<Replay>() {
-                                cx.global_mut::<Replay>().note = None;
+                                let r = cx.global_mut::<Replay>();
+                                r.note = None;
+                                // ✕ warns again once the replay has moved on.
+                                r.close_armed = false;
                             }
                         }
                         cx.notify();
@@ -726,10 +775,14 @@ impl Render for ReplayBar {
                     .bg(t.accent)
                     .w(gpui::relative(done)),
             );
-        for (at, open) in marks {
+        let shown_labels =
+            label_marks(&marks, first, last, self.track.get().1, f32::from(ui(26.0)));
+        for ((at, open), labelled) in marks.into_iter().zip(shown_labels) {
             let f = fraction(at, first, last);
             let mut label = String::new();
-            let _ = zone.write_hhmm(at, &mut label);
+            if labelled {
+                let _ = zone.write_hhmm(at, &mut label);
+            }
             track = track
                 .child(
                     div()
@@ -1033,6 +1086,25 @@ mod tests {
 
     fn at(s: &str) -> UtcMillis {
         UtcMillis::parse_iso(s).unwrap()
+    }
+
+    /// Session labels never run together on a short track: a close too near the session's
+    /// open loses its label (its tick stays); with room, every label shows.
+    #[test]
+    fn session_labels_never_touch() {
+        let (first, last) = (at("2026-11-04T00:00:00Z"), at("2026-11-06T00:00:00Z"));
+        let marks = [
+            (at("2026-11-04T14:30:00Z"), true),
+            (at("2026-11-04T21:00:00Z"), false),
+            (at("2026-11-05T14:30:00Z"), true),
+            (at("2026-11-05T21:00:00Z"), false),
+        ];
+        assert_eq!(label_marks(&marks, first, last, 1200.0, 26.0), [true; 4]);
+        assert_eq!(
+            label_marks(&marks, first, last, 300.0, 26.0),
+            [true, false, true, false]
+        );
+        assert_eq!(label_marks(&marks, first, last, 0.0, 26.0), [true; 4]);
     }
 
     /// ✕ in a replay window closes it at once with nothing open; with a replay position or

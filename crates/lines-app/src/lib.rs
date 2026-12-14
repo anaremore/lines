@@ -1493,6 +1493,14 @@ fn replay_setup(
     })
 }
 
+/// A replay window (`--replay-window`) trades its replay's paper accounts only: no broker
+/// extension (the window that opened it is logged in; a second login could end that session)
+/// and no saved venue state (guardrail progress belongs to that window).
+fn replay_window_trading(setup: &mut trading::TradingSetup) {
+    setup.brokers.clear();
+    setup.venue_dir = None;
+}
+
 fn feed_config(
     cli: &Cli,
     choice: &SourceChoice,
@@ -2684,9 +2692,11 @@ where
     // The app: restore the autosaved workspace (or open the one asked for).
     let dir = persist::config_dir();
     let writer = persist::Writer::spawn();
+    // A replay window reads the settings but never writes them: the window that opened it
+    // owns the file (its guardrails and rules must never go back to this run's copy).
     let (mut settings, settings_report) = AppSettings::load(
         dir.as_ref().map(|d| d.join("settings.json")),
-        Some(writer.clone()),
+        (!cli.replay_window).then(|| writer.clone()),
     );
     let mut reports: Vec<String> = settings_report.into_iter().collect();
     // Plugins' saved settings, before any chart attaches a level source.
@@ -2773,6 +2783,9 @@ where
     // Broker extensions (decision 0020): each switched on runs beside the paper core (an
     // opt-in one only once switched on in Settings › Connections).
     setup.brokers = connections::brokers_on(ext.brokers(), &settings.settings.sources);
+    if cli.replay_window {
+        replay_window_trading(&mut setup);
+    }
     connections::set_brokers(ext.brokers(), &setup.brokers);
     let trading = trading::Trading::start(setup, registry.clone(), config.clone());
     if let Some(r) = &replay {
@@ -3210,6 +3223,18 @@ mod tests {
             .collect();
         let cli = parse(&argv).unwrap();
         assert!(cli.replay_window && !cli.several_sources());
+        // Its trading: the replay's paper accounts only, nothing saved.
+        let dir = lines_core::scratch::Scratch::new("replay-window-venue");
+        let mut setup = trading::TradingSetup::for_live(
+            Some(&data_dir::Locations::resolve(Some(&dir), None)),
+            &Source::Replay {
+                path: "x.lfr".into(),
+                speed: 1.0,
+                stop_at: None,
+            },
+        );
+        replay_window_trading(&mut setup);
+        assert!(setup.brokers.is_empty() && setup.venue_dir.is_none());
         // A plain run's sources: extensions, Coinbase, Kraken, less those switched off;
         // every one off leaves none (the run then opens on the mock, limited).
         let names_with = |prefs: &[(&str, bool)], key: bool| -> Vec<String> {
