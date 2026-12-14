@@ -1042,6 +1042,7 @@ impl PositionsView {
                         .when(!side_shown, |d| {
                             d.child(
                                 div()
+                                    .font_family(crate::fonts::ui_family())
                                     .text_color(side_color)
                                     .child(model::side_glyph(r.side)),
                             )
