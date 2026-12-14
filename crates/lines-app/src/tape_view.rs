@@ -158,7 +158,13 @@ impl Pane for TapeView {
     fn set_feed(&mut self, feed: PaneFeed, cx: &mut Context<Self>) {
         self.picker.close();
         self.store = feed.store().clone();
-        self.product = self.store.read().product.clone();
+        let product = self.store.read().product.clone();
+        // A large-print size is in the last product's units too: another product starts on its
+        // own default.
+        if product.symbol != self.product.symbol {
+            self.custom_large = None;
+        }
+        self.product = product;
         self.large = self
             .custom_large
             .unwrap_or_else(|| default_large_print(&self.product));

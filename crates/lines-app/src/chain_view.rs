@@ -41,9 +41,8 @@
 //! - **Presses that act on orders** (Send, Arm, Discard, a row's or the strip's Close and
 //!   Cancel) act on a release over the same control; a press after the window moved, or a
 //!   double-click's second press aimed at what changed, does nothing (`popover::second_press`).
-//!   Flatten and Cancel all act on the press, refused once with a word after a change. With
-//!   One-click, the press that brings the window forward never sends
-//!   (`chain_ticket::just_activated`); a size still being typed is set, not passed over, by a
+//!   Flatten and Cancel all act on the press, refused once with a word after a change. The
+//!   press that brings the window forward never sends (`chain_ticket::just_activated`); a size still being typed is set, not passed over, by a
 //!   press that would send.
 //! - **Orders** read by their state (`docs/design.md` §3): pending outlined, working filled,
 //!   partly filled filled, with filled of its size as on the DOM (`B 3 2/5 @ 1.60`); the side is a letter.
@@ -1572,6 +1571,11 @@ impl ChainView {
                     return;
                 }
                 this.focus.focus(window, cx);
+                // The press that brought the window forward only focuses: it never sends.
+                if ticket::just_activated(this.activated_at, std::time::Instant::now()) {
+                    cx.notify();
+                    return;
+                }
                 // A double-click's second press is never a second order.
                 if ev.click_count <= 1 {
                     this.pressed = Some(down.clone());
@@ -3293,7 +3297,9 @@ impl ChainView {
                 }
             } else if ev.click_count <= 1 && !second {
                 // Close and Cancel act on their release over the same control.
-                self.pressed_row = self.row_act_at(ev.position);
+                self.pressed_row = self.row_act_at(ev.position).filter(|_| {
+                    !ticket::just_activated(self.activated_at, std::time::Instant::now())
+                });
             }
         }
         cx.notify();
