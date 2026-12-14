@@ -880,9 +880,10 @@ fn open_sized(at: Option<usize>, size: (f32, f32), cx: &mut App) {
     let id = h.window_id();
     let _ = h.update(cx, |_, window, cx| {
         window.on_window_should_close(cx, move |_, cx| {
-            // A UI font still being tried goes back to the saved one.
-            let _ = fonts::apply(&fonts::UiFont::from_saved(settings(cx).ui_font.as_deref()));
-            cx.refresh_windows();
+            // A UI font still being tried goes back to the one in force before it.
+            if fonts::end_trial(false) {
+                cx.refresh_windows();
+            }
             cx.set_global(SettingsWindowGlobal(None));
             crate::window_size::forget(id);
             true
@@ -1709,7 +1710,7 @@ impl SettingsWindow {
             // Whatever is being tried goes first: picking the saved font again shows it.
             self.revert_font(cx);
             if choice != fonts::UiFont::BuiltIn && choice != saved {
-                if let Some(p) = fonts::apply(&choice) {
+                if let Some(p) = fonts::try_font(&choice) {
                     crate::workspace::notice(p, cx);
                 }
                 self.font_trial = Some((value, std::time::Instant::now()));
@@ -1727,15 +1728,16 @@ impl SettingsWindow {
         if let Some((value, _)) = self.font_trial.take()
             && let Some(i) = schema::index_of(fonts::KEY)
         {
+            fonts::end_trial(true);
             self.set(i, Value::Text(value), false, cx);
         }
         cx.notify();
     }
 
-    /// Put back the saved UI font (Esc, Revert, or the trial's time running out).
+    /// Put back the UI font in force before the trial (Esc, Revert, or the trial's time
+    /// running out).
     fn revert_font(&mut self, cx: &mut Context<Self>) {
-        if self.font_trial.take().is_some() {
-            let _ = fonts::apply(&fonts::UiFont::from_saved(settings(cx).ui_font.as_deref()));
+        if self.font_trial.take().is_some() && fonts::end_trial(false) {
             cx.refresh_windows();
         }
     }
@@ -1998,12 +2000,14 @@ impl SettingsWindow {
                         cx.notify();
                         return;
                     }
-                    // A held Enter (the one that picked the font from the list) never keeps it.
-                    "enter" if !ev.is_held => {
-                        self.keep_font(cx);
+                    // Enter on the UI font's row keeps it; a held Enter (the one that picked the
+                    // font from the list) never does. Elsewhere Enter does what it does.
+                    "enter" if self.selected() == schema::index_of(fonts::KEY) => {
+                        if !ev.is_held {
+                            self.keep_font(cx);
+                        }
                         return;
                     }
-                    "enter" => return,
                     _ => {}
                 }
             }

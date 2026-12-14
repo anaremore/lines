@@ -84,6 +84,46 @@ impl UiFont {
 /// The UI family in force: `None` is the built-in [`SANS`].
 static FAMILY: RwLock<Option<SharedString>> = RwLock::new(None);
 
+/// The choice last applied (what a trial goes back to).
+static CHOICE: RwLock<Option<UiFont>> = RwLock::new(None);
+
+/// While a font is being tried (Settings' list): the choice in force before it.
+static TRIAL: RwLock<Option<UiFont>> = RwLock::new(None);
+
+/// The choice in force (the built-in font before any is applied).
+pub fn in_force() -> UiFont {
+    CHOICE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// Show `choice` for a trial: what was in force before the first trial is kept for
+/// [`end_trial`] (a `--ui-font` this run started with included).
+pub fn try_font(choice: &UiFont) -> Option<String> {
+    {
+        let mut t = TRIAL.write().unwrap_or_else(|e| e.into_inner());
+        if t.is_none() {
+            *t = Some(in_force());
+        }
+    }
+    apply(choice)
+}
+
+/// End a trial: `keep`, the tried font stays; otherwise the font in force before it comes
+/// back. `true` if a trial was going and was put back.
+pub fn end_trial(keep: bool) -> bool {
+    let before = TRIAL.write().unwrap_or_else(|e| e.into_inner()).take();
+    match before {
+        Some(b) if !keep => {
+            let _ = apply(&b);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The installed families (from the text system at [`load`]), sorted, without the embedded
 /// ones or the OS's hidden and vertical-writing names.
 static INSTALLED: OnceLock<Vec<String>> = OnceLock::new();
@@ -157,6 +197,7 @@ fn installed_name(name: &str) -> Option<&'static str> {
 /// Draw UI text in `choice`'s family from now on. A family that isn't installed shows the
 /// built-in one, and the returned text says so.
 pub fn apply(choice: &UiFont) -> Option<String> {
+    *CHOICE.write().unwrap_or_else(|e| e.into_inner()) = Some(choice.clone());
     let (family, problem) = resolve(choice, installed());
     let family = (family != SANS).then(|| SharedString::from(family.to_owned()));
     let mut now = FAMILY.write().unwrap_or_else(|e| e.into_inner());
@@ -353,6 +394,13 @@ mod tests {
         assert_eq!(ui_family().as_ref(), SANS);
         assert_ne!(crate::zoom::generation(), changed);
         assert_eq!(mono().family.as_ref(), MONO, "numbers never follow it");
+        // A trial goes back to what was in force before it (not to a saved setting).
+        assert_eq!(apply(&UiFont::System), None);
+        let _ = try_font(&UiFont::BuiltIn);
+        let _ = try_font(&UiFont::Named("Not A Font".into()));
+        assert!(end_trial(false));
+        assert_eq!(in_force(), UiFont::System);
+        assert!(!end_trial(false), "no trial: nothing changes");
         assert_eq!(apply(&UiFont::BuiltIn), None);
     }
 

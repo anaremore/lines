@@ -195,6 +195,9 @@ pub struct Model {
 
 /// How long a first Delete press waits for its second.
 pub const DELETE_CONFIRM_MS: u64 = 4_000;
+/// The least time between Delete's two presses ([`STOP_AFTER_MS`], as Stop now): a
+/// double-click or a double tap never deletes a paid day.
+pub const DELETE_AFTER_MS: u64 = STOP_AFTER_MS;
 
 /// What can be done to a stored day.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -442,9 +445,18 @@ impl Model {
             return None;
         }
         let date = self.rows[k].date;
-        if a == StoreAction::Delete && !self.delete_asks(date, now_ms) {
-            self.delete_armed = Some((date, now_ms));
-            return None;
+        if a == StoreAction::Delete {
+            if !self.delete_asks(date, now_ms) {
+                self.delete_armed = Some((date, now_ms));
+                return None;
+            }
+            // Too soon after the first (a double-click): it stays armed, nothing deleted.
+            if self
+                .delete_armed
+                .is_some_and(|(_, at)| now_ms.saturating_sub(at) < DELETE_AFTER_MS)
+            {
+                return None;
+            }
         }
         self.delete_armed = None;
         self.store_busy = Some(date);
@@ -1557,6 +1569,11 @@ mod tests {
             m.press_store(0, StoreAction::Delete, 300, true),
             None,
             "held"
+        );
+        assert_eq!(
+            m.press_store(0, StoreAction::Delete, 220, false),
+            None,
+            "a double-click is too soon"
         );
         assert!(!m.delete_asks(d(5), 100 + DELETE_CONFIRM_MS));
         assert_eq!(

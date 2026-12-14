@@ -704,6 +704,8 @@ impl ConnPage {
         if edit.field.kind == FieldKind::Secret && op != crate::field_clip::Clip::Paste {
             return None;
         }
+        // What is typed changes: an earlier refusal no longer applies.
+        edit.refused = None;
         crate::field_clip::apply(&mut edit.buf, op, pasted, usize::MAX, |_| true)
     }
 

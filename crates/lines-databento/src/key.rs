@@ -137,11 +137,15 @@ pub fn status() -> std::result::Result<(), String> {
     slot.get_or_insert(s).clone()
 }
 
-/// Look the key up again (Settings › Connections saved or removed it) and cache the answer.
-/// Reads the keychain: call it off the UI thread.
+/// Look the key up again (Settings › Connections saved a replacement) and cache the answer
+/// when it is usable: a lookup that fails (a keychain prompt or timeout) never turns a run's
+/// usable key into "not set up" while its feeds run. Reads the keychain: call it off the UI
+/// thread.
 pub fn refresh() -> std::result::Result<(), String> {
     let s = lookup();
-    *STATUS.write().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+    if s.is_ok() {
+        *STATUS.write().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+    }
     s
 }
 

@@ -119,6 +119,8 @@ const VENUE_NOTE: &str = "Paper accounts for now; venue accounts join with the c
 
 /// How long a first Delete group press waits for its second.
 const DELETE_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
+/// The least time between its two presses: a double-click never deletes.
+const DELETE_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// What the page holds between frames.
 #[derive(Default)]
@@ -352,6 +354,13 @@ impl GroupPage {
                 // Two presses: the first only asks (the button says so).
                 if !self.delete_asks(&g.name) {
                     self.delete_armed = Some((g.name.clone(), std::time::Instant::now()));
+                    return;
+                }
+                if self
+                    .delete_armed
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() < DELETE_AFTER)
+                {
                     return;
                 }
                 self.delete_armed = None;

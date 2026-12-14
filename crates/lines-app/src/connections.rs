@@ -659,8 +659,7 @@ pub fn check_secret(field: &Field, value: &str) -> Result<(), String> {
 }
 
 /// After `source`'s secret `field` was saved: while Databento is in this run with a key, its
-/// cached key status is looked up again (a replaced key of the wrong shape then says so
-/// wherever the run checks it). Never when it isn't in the run (it starts at the next start,
+/// cached key status is looked up again (kept when the lookup fails, `key::refresh`). Never when it isn't in the run (it starts at the next start,
 /// and a pane saved on it keeps saying it isn't set up until then) and never on a remove (its
 /// feeds keep the key they connected with; the card says "not set up"). Reads the keychain:
 /// call it off the UI thread.
