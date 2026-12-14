@@ -3189,6 +3189,7 @@ pub fn singular(unit: &str) -> &str {
         "contracts" => "contract",
         "trades" => "trade",
         "losses" => "loss",
+        "micros" => "micro",
         u => u,
     }
 }

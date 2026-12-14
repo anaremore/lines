@@ -1134,6 +1134,7 @@ impl TradingCore {
                 if let Some(a) = self.accounts.get_mut(&account) {
                     a.modifies.push_back(now);
                 }
+                self.ratchet_sent(&o, price);
                 if !legs.is_empty()
                     && self.broker.capabilities().oco
                     && self.broker.moves_brackets()
@@ -2491,6 +2492,7 @@ impl TradingCore {
 
     fn finish(&mut self, id: OrderId) {
         self.cancelling.remove(&id);
+        self.ratchet_answered(id, None);
         self.finished.push_back(id);
         while self.finished.len() > KEEP_FINISHED {
             if let Some(old) = self.finished.pop_front() {
@@ -2518,6 +2520,7 @@ impl TradingCore {
             }
             BrokerEvent::Working { id, at } => self.transition(id, OrderState::Working, at),
             BrokerEvent::Rejected { id, reason, at } => {
+                self.ratchet_answered(id, None);
                 if self.cancel_refused(id, &reason, at) {
                     return self.orders.get(&id).map(|o| o.account.clone());
                 }
@@ -2570,6 +2573,15 @@ impl TradingCore {
                 Some(account)
             }
             BrokerEvent::Modified { order } => {
+                let now = match order.kind {
+                    OrderKind::Stop { trigger } | OrderKind::StopLimit { trigger, .. } => {
+                        Some(trigger)
+                    }
+                    _ => None,
+                };
+                if now.is_some() {
+                    self.ratchet_answered(order.id, now);
+                }
                 let o = self.orders.get_mut(&order.id)?;
                 o.qty = order.qty;
                 o.kind = order.kind;

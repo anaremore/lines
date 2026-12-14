@@ -289,6 +289,48 @@ fn a_second_modify_before_the_first_is_answered_cant_widen() {
 }
 
 #[test]
+fn a_refused_move_never_freezes_the_stop() {
+    let mut r = Rig::new(ratchet());
+    r.market_fill(Side::Buy, 2);
+    let stop = r.stop_exit(Side::Sell, 2, 5995.00);
+    // At the market (bid 5999.75): refused as crossing it, not by the ratchet.
+    let e = r
+        .modify(stop, None, Some(6000.25))
+        .expect_err("across the market");
+    assert_eq!(e.code, RejectCode::Invalid, "{e:?}");
+    // Off the tick grid: refused too.
+    let e = r
+        .modify(stop, None, Some(5998.10))
+        .expect_err("off the grid");
+    assert_eq!(e.code, RejectCode::Invalid, "{e:?}");
+    // A smaller tightening still goes.
+    r.modify(stop, None, Some(5998.00)).expect("toward profit");
+    r.wait(LAT);
+    assert_eq!(r.trigger_of(stop), Some(px(5998.00)));
+    // Answered: judged against the order's own trigger again.
+    r.modify(stop, None, Some(5998.50)).expect("toward profit");
+}
+
+#[test]
+fn an_unacknowledged_stop_is_no_cover() {
+    let mut r = Rig::new(ratchet());
+    r.market_fill(Side::Buy, 2);
+    let old = r.stop_exit(Side::Sell, 2, 5995.00);
+    // The tighter replacement is sent, not yet acknowledged.
+    r.order(
+        Side::Sell,
+        2,
+        OrderKind::Stop {
+            trigger: px(5997.00),
+        },
+    )
+    .unwrap();
+    refused(r.cancel(old), CANCEL);
+    r.wait(LAT);
+    r.cancel(old).expect("acknowledged now");
+}
+
+#[test]
 fn a_shorts_stop_only_moves_down() {
     let mut r = Rig::new(ratchet());
     r.market_fill(Side::Sell, 2);

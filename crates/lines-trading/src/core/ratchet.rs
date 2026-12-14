@@ -13,8 +13,8 @@
 //!   short's buy stop) is refused; so is a smaller quantity that leaves the position less
 //!   covered by stops at least as tight as this one was. Breakeven, trailing and dragging
 //!   toward profit pass.
-//! - **Cancel**: refused unless other protective stops, at least as tight and not already being
-//!   canceled, cover the whole position (place the tighter stop first, then cancel the old one).
+//! - **Cancel**: refused unless other protective stops, at least as tight, acknowledged by the
+//!   broker and not already being canceled, cover the whole position (place the tighter stop first, then cancel the old one).
 //!   Cancel All cancels everything else and keeps these stops (`ratchet_keeps`).
 //! - **Position bracket**: switching to one, when it would replace a tighter stop with its own
 //!   wider one, is refused.
@@ -32,7 +32,7 @@ use lines_core::{ContractKey, Price, Qty, UtcMillis};
 use super::TradingCore;
 use crate::broker::Origin;
 use crate::command::{Envelope, Reject, RejectCode};
-use crate::order::{Order, Role};
+use crate::order::{Order, OrderState, Role};
 use crate::types::{AccountId, OrderId, OrderKind, Side};
 
 /// The refusals' words.
@@ -94,6 +94,8 @@ impl TradingCore {
         self.open_orders(account)
             .filter(|o| o.contract == contract && o.id != except)
             .filter(|o| self.ratchet_protects(o, position) && !self.cancel_pending(o.id))
+            // Acknowledged: a stop the broker may still refuse covers nothing yet.
+            .filter(|o| matches!(o.state, OrderState::Working | OrderState::PartiallyFilled))
             .filter(|o| trigger(o).is_some_and(|t| tightness(position, t) >= level))
             .map(|o| o.remaining().0.min(position.abs()))
             .sum()
@@ -148,12 +150,25 @@ impl TradingCore {
                 return Err(Reject::new(RejectCode::Guardrail, SHRINK));
             }
         }
-        if let Some(p) = price {
-            let open: Vec<OrderId> = self.open_orders(&o.account).map(|x| x.id).collect();
-            self.ratchet_asked.retain(|id, _| open.contains(id));
+        Ok(())
+    }
+
+    /// A stop's move passed every check and is going to the broker: until it answers, the next
+    /// modify is judged against it (a refused modify records nothing).
+    pub(super) fn ratchet_sent(&mut self, o: &Order, price: Option<Price>) {
+        if let Some(p) = price
+            && trigger(o).is_some()
+        {
             self.ratchet_asked.insert(o.id, p);
         }
-        Ok(())
+    }
+
+    /// The broker answered a modify of `id` (`Some`: the trigger it now has) or refused
+    /// something on it, or the order ended: a move answered is the order's own trigger again.
+    pub(super) fn ratchet_answered(&mut self, id: OrderId, now: Option<Price>) {
+        if now.is_none() || self.ratchet_asked.get(&id) == now.as_ref() {
+            self.ratchet_asked.remove(&id);
+        }
     }
 
     /// A `CancelOrder` of `id`: a protective stop goes only when stops at least as tight still

@@ -2793,7 +2793,15 @@ pub fn parse_script(
                     "loss" => g.max_daily_loss = Some(n(value)?),
                     "position" => g.max_position = Some(n(value)?),
                     "close" => g.no_entries_before_close_min = Some(n(value)? as u32),
-                    "pause" => g.loss_cooldown_secs = Some(n(value)? as u32),
+                    "pause" | "afterloss" if n(value)? < 1 => {
+                        bail!("guard {key} {value}: at least 1")
+                    }
+                    "pause" => {
+                        g.loss_cooldown_secs = Some(
+                            u32::try_from(n(value)?)
+                                .map_err(|_| anyhow!("guard pause {value}: too long"))?,
+                        )
+                    }
                     "afterloss" => g.post_loss_max_qty = Some(n(value)?),
                     "ratchet" => {
                         g.ratchet_stops = match *value {
@@ -4578,6 +4586,8 @@ mod tests {
         assert!(last.ratchet_stops);
         assert!(parse_script("guard ratchet maybe", &es_product, es(), &a).is_err());
         assert!(parse_script("guard pause soon", &es_product, es(), &a).is_err());
+        assert!(parse_script("guard pause -5", &es_product, es(), &a).is_err());
+        assert!(parse_script("guard afterloss 0", &es_product, es(), &a).is_err());
     }
 
     /// The DOM's switch counts the instances armed on its account: not paused or stopped ones,
