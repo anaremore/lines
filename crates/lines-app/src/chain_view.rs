@@ -3946,7 +3946,9 @@ impl ChainView {
             }
         }
         if let Some(s) = &scale {
-            if self.frame.rows.is_empty() {
+            // Only where a row could be: a foot over the whole band leaves the marker alone.
+            let (band_top, band_bottom) = self.frame.area;
+            if self.frame.rows.is_empty() && band_bottom - band_top >= row_h() {
                 let msg = "No strikes in view: zoom or pan the chart";
                 self.glyphs.paint(
                     msg,
@@ -4486,7 +4488,9 @@ impl ChainView {
         let none = Off::default();
         let top_y = f(bounds.origin.y) + head_h();
         let foot_y = self.frame.area.1;
-        if self.foot_top < foot_y + marker_h() {
+        // No room for a row between two markers (a tall foot over a short column): one marker,
+        // at the top, says it all.
+        if self.foot_top < foot_y + marker_h() || foot_y < top_y + 2.0 * marker_h() + row_h() {
             let above = off.above.nearest.is_some();
             let target = off.above.nearest.or(off.below.nearest);
             self.paint_marker(
