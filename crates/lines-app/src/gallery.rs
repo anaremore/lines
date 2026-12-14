@@ -532,6 +532,21 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
         "--arm --order-controls",
     ));
     v.push(paper("orders-disarmed", false, ORDERS, ""));
+    // Orders past the DOM's visible rows: `↑ 2 Sell` / `↓ 1 Buy` on the orders column's top and bottom
+    // rows (the title cell names the nearest), with the Volume column over a window ("Vol 15m",
+    // "Vol sess"); dark, and light with the colorblind palette at 150 %.
+    let far = "buy 1 @ 5990.00; ack; sell 1 @ 6050.00; ack; sell 1 @ 6052.00; ack";
+    v.push(paper(
+        "dom-order-edges",
+        true,
+        far,
+        "--arm --dom-volume 15m",
+    ));
+    let mut a = args(
+        "--layout trading --size 1600x900 --theme light --palette cb --ui-zoom 150 --dom-volume session",
+    );
+    a.extend(["--paper".into(), far.into()]);
+    v.push(s("dom-order-edges-light-150", false, end, a));
     // Chart trading's one style (docs/design.md "Chart trading"): the position, working, held
     // and pending orders, the order strip, a staged bracket and a refusal flash on one chart;
     // dark and light, at 100 % and 150 %. The staged order sits below the working ones, so the

@@ -177,6 +177,8 @@ cargo run -p lines-app --features screenshot -- --replay recordings/x.lfr \
 # --dom-grouping N (ticks per row; G / Shift+G cycle 1 2 5 10 25 in the app), --large-print SIZE.
 # --dom-trail: DOMs start with the price trail on (a DOM's saved `trail` wins). Evidence from synthetic data:
 #   lines --replay recordings/synth-es-2026-11-05.lfr --screenshot out.png --at 2026-11-05T14:52:00Z --size 1400x800 --dom-trail
+# --dom-volume session|5m|15m|30m|60m|all: what DOMs' Volume column counts (default all; a DOM's saved `volume` wins;
+#   in the app: the DOM's pane menu › Volume or the palette). Rolling windows end at the newest trade's exchange time.
 # Local market-data store (decision 0019): on by default for coinbase, kraken, cqg and extensions with a local
 # store, never for mock, replay or screenshots unless --store-dir names one. Location: the data folder (below). On/off, budget and depth
 # products are Settings › Data folder (applied at the next start); for one run --no-store, --store-depth ES,NQ (depth off by default),

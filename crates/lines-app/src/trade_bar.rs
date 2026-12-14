@@ -3562,6 +3562,19 @@ fn cell(id: impl Into<gpui::ElementId>, t: &Theme) -> gpui::Stateful<gpui::Div> 
         .cursor_pointer()
 }
 
+/// Whether a press on a DOM trade-panel button acts, before the popover rules. Buy and Sell MKT
+/// and Reverse send at market at once, so never on a double-click's second (or third) press:
+/// one double-click is one market order (one reversal), not two (and one bracket), as on the
+/// chart strip
+/// (`chart_trade::strip_press_acts`). `popover::second_press` alone lets a second press on the
+/// same spot through. After a pause the system counts 1 again, so deliberate presses each act.
+pub fn press_acts(cmd: TradeCmd, click_count: usize) -> bool {
+    match cmd {
+        TradeCmd::BuyMarket | TradeCmd::SellMarket | TradeCmd::Reverse => click_count <= 1,
+        _ => true,
+    }
+}
+
 fn run_on_click<V: TradePane>(
     el: gpui::Stateful<gpui::Div>,
     cmd: TradeCmd,
@@ -3581,7 +3594,9 @@ fn run_on_click<V: TradePane>(
             let refused = if exit {
                 crate::popover::second_press_exit(ev.click_count, ev.position)
             } else {
+                // Always asked, so a first press is remembered for the controls after it.
                 crate::popover::second_press(ev.click_count, ev.position)
+                    || !press_acts(cmd, ev.click_count)
             };
             if refused {
                 if exit {
@@ -8772,5 +8787,26 @@ mod tests {
         };
         assert!(dom_trade::quick(dom_trade::QuickOrder::Reverse, a, &ctx).is_err());
         assert!(a.is_armed(), "denied, still enabled");
+    }
+
+    /// One double-click on the DOM's Buy or Sell MKT is one market order, however long the run
+    /// of presses; a press after a pause (count 1) acts. Joins, exits and switches keep the
+    /// popover rules alone.
+    #[test]
+    fn a_double_click_on_a_dom_market_button_sends_once() {
+        for cmd in [TradeCmd::BuyMarket, TradeCmd::SellMarket, TradeCmd::Reverse] {
+            assert!(press_acts(cmd, 1), "the first");
+            assert!(!press_acts(cmd, 2), "a double-click's second");
+            assert!(!press_acts(cmd, 3), "nor a third");
+        }
+        for cmd in [
+            TradeCmd::JoinBid,
+            TradeCmd::JoinAsk,
+            TradeCmd::Flatten,
+            TradeCmd::CancelAll,
+            TradeCmd::ToggleArm,
+        ] {
+            assert!(press_acts(cmd, 2), "{cmd:?}");
+        }
     }
 }

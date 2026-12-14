@@ -577,6 +577,11 @@ pub struct DomState {
     /// The price trail (optional: written only when on or at a non-default half-life).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trail: Option<crate::dom_trail::TrailDoc>,
+    /// Which trades the Volume column counts (`lines_core::VapWindow::key`: `session`, `5m`,
+    /// `15m`, `30m`, `60m`). Optional: absent is every trade since data start; a name this
+    /// build doesn't know reads as that too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
 }
 
 /// An economic calendar pane's view (roadmap 8b).
@@ -1477,6 +1482,7 @@ mod tests {
                                     },
                                 )]),
                                 trail: None,
+                                volume: Some("15m".into()),
                             }),
                             target: Some(TargetDoc::from_target(&Target::Contract(
                                 ContractKey::monthly(catalog::ES, 2027, Month::new(3).unwrap()),
@@ -2018,6 +2024,7 @@ mod tests {
         let leaves = value.windows[0].tabs[0].layout.leaves();
         let dom = leaves[0].dom.as_ref().unwrap();
         assert_eq!((dom.grouping, dom.columns.is_empty()), (2, true));
+        assert_eq!(dom.volume, None, "no volume window: every trade, as before");
         let tape = leaves[1].tape.as_ref().unwrap();
         assert_eq!(
             (tape.large_print, tape.columns.is_empty()),
@@ -2026,6 +2033,7 @@ mod tests {
         // And defaults write no `columns` field: files stay as they were.
         let text = String::from_utf8(encode(&FORMAT, &value).unwrap()).unwrap();
         assert!(!text.contains("columns"), "{text}");
+        assert!(!text.contains("volume"), "{text}");
     }
 
     #[test]
@@ -2042,6 +2050,7 @@ mod tests {
             grouping: 1,
             columns: dom.save(&DomCol::ALL),
             trail: None,
+            volume: None,
         };
         let w = WorkspaceDoc::single(
             "cols",

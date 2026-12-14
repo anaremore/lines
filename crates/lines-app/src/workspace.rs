@@ -2030,6 +2030,14 @@ impl WindowView {
                 let show = !cx.global::<Workspace>().show_latency_hud;
                 set_show_latency_hud(show, cx);
             }
+            Command::DomVolume(w) => {
+                let Some(PaneHandle::Dom(dom)) = self.tab().focused_handle().cloned() else {
+                    self.refuse("the volume column is on a DOM: focus one first", cx);
+                    return;
+                };
+                dom.update(cx, |v, cx| v.set_vap_window(w, cx));
+                cx.notify();
+            }
             Command::DomTrail | Command::DomTrailHalfLife => {
                 let Some(PaneHandle::Dom(dom)) = self.tab().focused_handle().cloned() else {
                     self.refuse("the price trail is on a DOM: focus one first", cx);
@@ -2888,6 +2896,7 @@ impl WindowView {
                 Some(DomMenu {
                     trail: tr.enabled(),
                     half_life_ms: tr.half_life_ms(),
+                    volume: d.read(cx).vap_window(),
                 })
             }
             _ => None,

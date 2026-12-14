@@ -393,6 +393,9 @@ pub struct Columns {
     /// The Time column's header with the display zone ("Time ET"; [`Columns::name_zone`]).
     /// Kept within its capacity, so writing it each frame never allocates.
     time_header: String,
+    /// The DOM Volume column's header when it isn't plain "Vol" (the window it counts:
+    /// "Vol sess", "Vol 15m"; [`Columns::set_volume_header`]).
+    volume_header: &'static str,
 }
 
 /// A divider drag, kept absolute (start width + pointer offset) so moves that arrive between
@@ -434,7 +437,14 @@ impl Columns {
             needed: [0.0; MAX_COLS],
             drag: None,
             time_header: String::with_capacity(TIME_HEADER_CAP),
+            volume_header: "",
         }
+    }
+
+    /// Title the DOM's Volume column with the window it counts (`""`: plain "Vol"). The
+    /// columns are measured again with it.
+    pub fn set_volume_header(&mut self, title: &'static str) {
+        self.volume_header = title;
     }
 
     /// Name the display zone in the Time column's header ("Time ET", "Time Chicago"): a time
@@ -699,6 +709,9 @@ impl Columns {
                 | Column::Journal(JournalCol::Time)
                 | Column::Calendar(CalCol::Time),
             ) if !self.time_header.is_empty() => self.time_header.as_str(),
+            Some(Column::Dom(DomCol::Volume)) if !self.volume_header.is_empty() => {
+                self.volume_header
+            }
             Some(Column::Dom(c)) => c.header(),
             Some(Column::Tape(c)) => c.header(),
             Some(Column::Journal(c)) => c.header(),

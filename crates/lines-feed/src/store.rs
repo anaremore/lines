@@ -23,7 +23,7 @@ use lines_core::latency::{ClockOffset, LatencyWindow};
 use lines_core::sessions::SessionKind;
 use lines_core::{
     BarSeries, Capabilities, ContractKey, OrderBook, Price, Print, Product, SessionProfiles,
-    Stitcher, Tape, UtcMillis, VolumeAtPrice,
+    Stitcher, Tape, UtcMillis, VapWindows, VolumeAtPrice,
 };
 use parking_lot::{Mutex, MutexGuard};
 
@@ -187,10 +187,12 @@ pub struct ChartData {
     /// The underlying's option chains (decision 0028), from `MarketEvent::OptionQuote`.
     /// Their own revision tells panes what changed; they never move `chart_epoch`.
     pub chains: lines_core::OptionChains,
-    /// Traded volume per price since data start for this contract (trading sessions are not
-    /// modelled yet). Only trades the stitch counts as new, so a re-delivered trade is never
-    /// counted twice.
+    /// Traded volume per price since data start for this contract. Only trades the stitch
+    /// counts as new, so a re-delivered trade is never counted twice.
     pub vap: VolumeAtPrice,
+    /// The same counted trades over the current session and the last 5 to 60 minutes of the
+    /// market clock, for the DOM's volume column (`lines_core::vap::VapWindows`).
+    pub vap_windows: VapWindows,
     /// Volume profiles per ETH/RTH session (the product's session calendar) and per bar, from
     /// the same counted trades as `vap`, split by aggressor (`lines_core::profile`).
     pub profiles: SessionProfiles,
@@ -266,6 +268,7 @@ impl ChartData {
             tape: Tape::new(TAPE_PRINTS),
             chains: lines_core::OptionChains::default(),
             vap: VolumeAtPrice::default(),
+            vap_windows: VapWindows::new(calendar),
             profiles: SessionProfiles::new(calendar, period_ms, max_bars),
             // Journal cap: ~ one busy hour of trades while history is outstanding.
             stitch: Stitcher::new(period_ms, 500_000),
@@ -386,6 +389,7 @@ impl ChartData {
                             aggressor,
                         });
                         self.vap.add(price, qty);
+                        self.vap_windows.add(time, price, qty);
                         self.profiles.add(time, price, qty, aggressor);
                         self.live_run = Some(match self.live_run {
                             Some((a, b)) => (a, b.max(time.0)),
@@ -473,6 +477,7 @@ impl ChartData {
         for p in trades {
             self.tape.push(*p);
             self.vap.add(p.price, p.qty);
+            self.vap_windows.add(p.time, p.price, p.qty);
             self.profiles.add(p.time, p.price, p.qty, p.aggressor);
             self.counted_n += 1;
             self.ticks.push(*p);
@@ -653,6 +658,7 @@ impl ChartData {
         self.book.clear();
         self.tape.clear();
         self.vap.clear();
+        self.vap_windows.clear();
         self.profiles.clear();
         self.counted = crate::disk::Ranges::default();
         self.live_run = None;
@@ -699,6 +705,8 @@ impl ChartData {
     fn bump_time(&mut self, t: UtcMillis) {
         if self.market_time.is_none_or(|m| t > m) {
             self.market_time = Some(t);
+            // The rolling windows end at the market clock, trades or not.
+            self.vap_windows.advance(t);
         }
     }
 }
@@ -1212,6 +1220,11 @@ mod tests {
         store.update(|d| d.apply(&[live(t0 + 2000, 2), live(t0 + 5000, 4)]));
         let d = store.read();
         assert_eq!(d.vap.total(), Qty(1 + 2 + 4));
+        // The DOM's session and rolling windows take the same trades, each once.
+        for w in lines_core::VapWindow::ALL {
+            let n = d.vap_windows.get(w).map_or(d.vap.total(), |v| v.total());
+            assert_eq!(n, Qty(1 + 2 + 4), "{w:?}");
+        }
         assert_eq!(d.tape.len(), 3);
         assert_eq!(
             d.profiles
