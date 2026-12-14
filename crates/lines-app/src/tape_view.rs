@@ -264,7 +264,8 @@ impl TapeView {
         let Some(d) = self.store.try_read() else {
             return;
         };
-        let skip = self.skip;
+        // From where the rows are now, prints that came since the last paint included.
+        let skip = self.skip_now(d.tape.pushed(), d.tape.len());
         let to = if n > 0 {
             skip + d.tape.prints_older(skip, self.rule, n as usize)
         } else {
@@ -282,6 +283,17 @@ impl TapeView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// How many prints the rows start back from: the scroll plus every print since it, so the
+    /// rows hold still as prints arrive. Live: 0.
+    fn skip_now(&self, pushed: u64, len: usize) -> usize {
+        match self.anchor {
+            Some(a) => (self.back as u64)
+                .saturating_add(pushed.saturating_sub(a))
+                .min(len.saturating_sub(1) as u64) as usize,
+            None => 0,
+        }
     }
 
     /// Open or close the header field's list.
@@ -577,12 +589,7 @@ impl TapeView {
             .clamp(1, MAX_ROWS);
         if let Some(d) = self.store.try_read() {
             // Scrolled back: the rows hold still as prints arrive (they're counted as newer).
-            self.skip = match self.anchor {
-                Some(a) => (self.back as u64)
-                    .saturating_add(d.tape.pushed().saturating_sub(a))
-                    .min(d.tape.len().saturating_sub(1) as u64) as usize,
-                None => 0,
-            };
+            self.skip = self.skip_now(d.tape.pushed(), d.tape.len());
             // The bar takes the first row's place.
             if self.skip > 0 {
                 rows = rows.saturating_sub(1).max(1);

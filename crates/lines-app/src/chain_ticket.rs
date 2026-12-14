@@ -82,6 +82,13 @@ pub fn typed_size(typed: &str) -> Option<i64> {
     crate::dom_trade::parse_qty(typed).filter(|q| *q <= MAX_SIZE)
 }
 
+/// What a press that would send does while a size is being typed: `None`, nothing is being
+/// typed and it sends; `Some(Some(q))`, it only sets `q`; `Some(None)`, it only drops the typing.
+/// Never a send at the old size while the ticket shows the new one.
+pub fn size_before_send(typing: Option<&str>) -> Option<Option<i64>> {
+    typing.map(typed_size)
+}
+
 /// How an order reads on its row and in the strip (`docs/design.md` §3): pending, working and
 /// partially filled never borrow each other's look.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

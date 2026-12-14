@@ -767,6 +767,19 @@ fn sizes_step_past_ten_and_type_whole() {
     assert!(!size_keeps('x') && !size_keeps(' '));
 }
 
+/// A press that would send while a size is being typed sets that size and doesn't send: the
+/// ticket read `2▏`, so an order at the old size would be a surprise.
+#[test]
+fn a_send_while_typing_a_size_only_sets_it() {
+    assert_eq!(size_before_send(None), None, "nothing typed: it sends");
+    assert_eq!(size_before_send(Some("2")), Some(Some(2)));
+    assert_eq!(
+        size_before_send(Some("")),
+        Some(None),
+        "empty: unchanged, no send"
+    );
+}
+
 /// Pending, working and partly filled never read alike (`docs/design.md` §3); an order of no
 /// known outcome isn't drawn as working.
 #[test]

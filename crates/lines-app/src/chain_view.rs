@@ -41,8 +41,10 @@
 //! - **Presses that act on orders** (Send, Arm, Discard, a row's or the strip's Close and
 //!   Cancel) act on a release over the same control; a press after the window moved, or a
 //!   double-click's second press aimed at what changed, does nothing (`popover::second_press`).
-//!   Flatten and Cancel all act on the press, refused once with a word after a change. The
-//!   press that brings the window forward never sends (`chain_ticket::just_activated`).
+//!   Flatten and Cancel all act on the press, refused once with a word after a change. With
+//!   One-click, the press that brings the window forward never sends
+//!   (`chain_ticket::just_activated`); a size still being typed is set, not passed over, by a
+//!   press that would send.
 //! - **Orders** read by their state (`docs/design.md` §3): pending outlined, working filled,
 //!   partly filled filled, with filled of its size as on the DOM (`B 3 2/5 @ 1.60`); the side is a letter.
 //! - **The ticket's size**: the presets, or the "…" field (digits, Enter keeps, Esc drops);
@@ -1534,13 +1536,39 @@ impl ChainView {
         cx: &mut Context<Self>,
         act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::on_release_in(el, id, false, cx, act)
+    }
+
+    /// [`Self::on_release`] for a control on the armed rows: the press is refused too when the
+    /// rows just changed under a still pointer (the row under it may not be the one aimed at),
+    /// and the release asks again.
+    fn on_release_rows(
+        el: gpui::Stateful<gpui::Div>,
+        id: gpui::SharedString,
+        cx: &mut Context<Self>,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        Self::on_release_in(el, id, true, cx, move |this, window, cx| {
+            if this.rows_guard_ok(cx) {
+                act(this, window, cx);
+            }
+        })
+    }
+
+    fn on_release_in(
+        el: gpui::Stateful<gpui::Div>,
+        id: gpui::SharedString,
+        rows: bool,
+        cx: &mut Context<Self>,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
         let (down, out) = (id.clone(), id.clone());
         el.on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 this.pressed = None;
-                if this.press_refused(ev, false, window, cx) {
+                if this.press_refused(ev, false, window, cx) || (rows && !this.rows_guard_ok(cx)) {
                     return;
                 }
                 this.focus.focus(window, cx);
@@ -2034,10 +2062,28 @@ impl ChainView {
         }
     }
 
+    /// A size still being typed is applied, never passed over: the press that would send at the
+    /// old size only sets the new one and says so (true), so the next press sends what the
+    /// ticket shows.
+    fn size_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(set) = ticket::size_before_send(self.qty_typed.take().as_deref()) else {
+            return false;
+        };
+        self.note = Some(match set {
+            Some(q) => {
+                self.set_size(q, cx);
+                format!("Size set to {q}: press again to send")
+            }
+            None => "Size unchanged: press again to send".to_owned(),
+        });
+        cx.notify();
+        true
+    }
+
     /// Enter on the ticket: send what the button says, once.
     fn send_ticket(&mut self, cx: &mut Context<Self>) {
         self.note = None;
-        if self.busy(cx) {
+        if self.size_pending(cx) || self.busy(cx) {
             return;
         }
         let Some(t) = self.ticket.as_ref() else {
@@ -3237,7 +3283,9 @@ impl ChainView {
             if let Some(cell) = self.layout.calls_or_puts(right).at(x) {
                 self.cell = cell;
                 if !second && ticket::click_sends(self.one_click, focused, ev.click_count) {
-                    self.send_click(key, cell, cx);
+                    if !self.size_pending(cx) {
+                        self.send_click(key, cell, cx);
+                    }
                 } else if !self.one_click && ev.click_count <= 1 {
                     self.open_ticket(key, cell, cx);
                 } else if !focused {
@@ -4805,7 +4853,7 @@ impl ChainView {
                     )
                     .children(account.map(|(name, badge)| {
                         // A field (`docs/design.md` §6): the badge, then the name and ▾; its
-                        // list opens under it. Narrow: the badge and ▾ alone.
+                        // list opens under it. Narrow: the badge alone.
                         let open = self.account_list;
                         let field = div()
                             .id("chain-account")
@@ -5844,15 +5892,11 @@ impl ChainView {
                     .child(limit())
                     .child({
                         let id = format!("trigger-cancel-{}", v.id.0);
-                        Self::on_release(
+                        Self::on_release_rows(
                             button(id.clone(), "Cancel"),
                             id.into(),
                             cx,
-                            move |this, _, cx| {
-                                if this.rows_guard_ok(cx) {
-                                    this.cancel_trigger(&view, cx);
-                                }
-                            },
+                            move |this, _, cx| this.cancel_trigger(&view, cx),
                         )
                     })
                     .into_any_element(),
@@ -5866,22 +5910,18 @@ impl ChainView {
             rows.push(
                 row(color, text.as_str().to_owned())
                     .child(limit())
-                    .child(Self::on_release(
+                    .child(Self::on_release_rows(
                         button(format!("draft-arm-{n}"), "Arm"),
                         format!("draft-arm-{n}").into(),
                         cx,
-                        move |this, _, cx| {
-                            if this.rows_guard_ok(cx) {
-                                this.arm_draft(n, cx);
-                            }
-                        },
+                        move |this, _, cx| this.arm_draft(n, cx),
                     ))
-                    .child(Self::on_release(
+                    .child(Self::on_release_rows(
                         button(format!("draft-drop-{n}"), "Discard"),
                         format!("draft-drop-{n}").into(),
                         cx,
-                        move |this, _, cx| {
-                            if this.rows_guard_ok(cx) && n < this.drafts.len() {
+                        move |this, _, _| {
+                            if n < this.drafts.len() {
                                 this.drafts.remove(n);
                             }
                         },
@@ -6115,9 +6155,9 @@ fn leaves_working(n: i64) -> String {
     format!("{n} more on this side stay working and could open a new position; Cancel them")
 }
 
-/// A working order's mark behind its text (`t.bg` on it): filled, as `docs/design.md` §3 has it.
-/// An order's chip on its row, in its look (`docs/design.md` §3): pending outlined, working and
-/// partly filled filled (the words say which). Returns its text's color.
+/// An order's chip on its row, in its look (`docs/design.md` §3): pending outlined, working
+/// filled, partly filled filled inside a `text_main` ring, so even a short `S2` mark never
+/// borrows a working order's look. Returns its text's color.
 fn paint_order_chip(
     x: f32,
     y: f32,
@@ -6132,8 +6172,13 @@ fn paint_order_chip(
             window.paint_quad(gpui::outline(b, t.text_dim, gpui::BorderStyle::Solid));
             t.text_main
         }
-        ticket::OrderLook::Working | ticket::OrderLook::Partial => {
+        ticket::OrderLook::Working => {
             window.paint_quad(fill(b, t.text_dim));
+            t.bg
+        }
+        ticket::OrderLook::Partial => {
+            window.paint_quad(fill(b, t.text_dim));
+            window.paint_quad(gpui::outline(b, t.text_main, gpui::BorderStyle::Solid));
             t.bg
         }
     }
