@@ -251,17 +251,10 @@ pub enum Primary {
     Download,
 }
 
-/// A day arriving: `9.0 MiB received · ~58.2 MiB uncompressed` (the estimate is the
-/// provider's uncompressed size; the bytes arrive compressed).
-pub fn receiving_text(received: u64, est: Option<u64>) -> String {
-    match est {
-        Some(b) => format!(
-            "{} received · ~{} uncompressed",
-            size_text(received),
-            size_text(b)
-        ),
-        None => format!("{} received", size_text(received)),
-    }
+/// A day arriving: `9.0 MiB received (compressed)`; the size column keeps the provider's
+/// uncompressed estimate (`~58.2 MiB`), so the two are never read as "x of y".
+pub fn receiving_text(received: u64) -> String {
+    format!("{} received (compressed)", size_text(received))
 }
 
 /// `Thu 2026-11-05`.
@@ -1045,14 +1038,14 @@ impl Model {
         Some(if held > budget {
             format!(
                 "Passes the {} store budget by {}: older live days are removed first; \
-                 downloaded days are kept.",
+                 downloaded days are pinned.",
                 size_text(budget),
                 size_text(after - budget)
             )
         } else {
             format!(
                 "Up to {} before compression · store budget {}: older live days are removed \
-                 first; downloaded days are kept.",
+                 first; downloaded days are pinned.",
                 size_text(bytes),
                 size_text(budget)
             )
@@ -1131,12 +1124,7 @@ impl Model {
         let est_size = r.est.map(|e| e.bytes);
         let (status, size, problem, quiet) = match &r.status {
             Status::Store(DayState::Stored { complete: true }) if self.pinned.contains(&r.date) => {
-                (
-                    "Already stored (downloaded: kept)".into(),
-                    String::new(),
-                    false,
-                    true,
-                )
+                ("Already stored · pinned".into(), String::new(), false, true)
             }
             Status::Store(DayState::Stored { complete: true }) => {
                 ("Already stored".into(), String::new(), false, true)
@@ -1179,14 +1167,18 @@ impl Model {
             // What arrives is compressed and the estimate is the provider's uncompressed
             // size: never put as "x of y", which would look stuck far short of the end.
             Status::Receiving { received } => (
-                receiving_text(*received, est_size),
-                String::new(),
+                receiving_text(*received),
+                est_size
+                    .map(|b| format!("~{}", size_text(b)))
+                    .unwrap_or_default(),
                 false,
                 false,
             ),
             Status::Converting { received } => (
                 format!("Converting… · {} received", size_text(*received)),
-                String::new(),
+                est_size
+                    .map(|b| format!("~{}", size_text(b)))
+                    .unwrap_or_default(),
                 false,
                 false,
             ),
@@ -1545,10 +1537,7 @@ mod tests {
             m.store_actions(0),
             vec![StoreAction::Unpin, StoreAction::Delete]
         );
-        assert_eq!(
-            m.row_text(&m.rows[0]).status,
-            "Already stored (downloaded: kept)"
-        );
+        assert_eq!(m.row_text(&m.rows[0]).status, "Already stored · pinned");
         m.selected = Some(1);
         assert!(m.store_actions(1).is_empty(), "nothing stored");
         m.selected = Some(0);
@@ -1599,7 +1588,7 @@ mod tests {
             m.budget_note().as_deref(),
             Some(
                 "Up to 58.2 MiB before compression · store budget 95.4 MiB: older live days are \
-                 removed first; downloaded days are kept."
+                 removed first; downloaded days are pinned."
             )
         );
         m.store_bytes = Some(120_000_000);
@@ -1607,7 +1596,7 @@ mod tests {
             m.budget_note().as_deref(),
             Some(
                 "Passes the 95.4 MiB store budget by 77.2 MiB: older live days are removed \
-                 first; downloaded days are kept."
+                 first; downloaded days are pinned."
             )
         );
     }
@@ -1689,8 +1678,8 @@ mod tests {
         });
         // Compressed bytes against an uncompressed estimate: said as such, never "x of y".
         let rt = m.row_text(&m.rows[1]);
-        assert_eq!(rt.status, "12.0 MiB received · ~58.2 MiB uncompressed");
-        assert_eq!(rt.size, "");
+        assert_eq!(rt.status, "12.0 MiB received (compressed)");
+        assert_eq!(rt.size, "~58.2 MiB");
         assert_eq!(
             m.summary(),
             "Day 1 of 2 · 0 done · Charged $1.63 of est. $3.26 · 1\u{a0}unavailable"

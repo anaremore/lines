@@ -820,18 +820,19 @@ impl Render for DownloadWindow {
                 // `$1.63` (the status says whether it is an estimate or charged).
                 rt.cost = rt.cost.rsplit(' ').next().unwrap_or_default().to_owned();
             }
-            // A selected stored day's Unpin and Delete, on a line of their own under it.
+            // A selected stored day's Unpin and Delete: in its (empty) money and size columns,
+            // so the row keeps its height; compact, on a line of their own under it.
             let actions = self.model.store_actions(i);
+            let inline = columns && !compact && !actions.is_empty();
             let asks = self.model.delete_asks(r.date, self.now_ms());
             let busy_here = self.model.store_busy == Some(r.date);
             let actions = (!actions.is_empty()).then(|| {
-                let mut line = div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .pt_1();
+                let mut line = div().flex().flex_row().justify_end().gap_2();
+                line = if inline {
+                    line.flex_none().w(crate::zoom::ui(COST_W + SIZE_W + 8.0))
+                } else {
+                    line.w_full().pt_1()
+                };
                 for a in actions {
                     let (label, color) = match a {
                         StoreAction::Unpin => ("Unpin", t.text_main),
@@ -841,7 +842,8 @@ impl Render for DownloadWindow {
                     line = line.child(
                         div()
                             .id(("download-store", a as usize))
-                            .min_h(crate::zoom::hit(22.0))
+                            // A text line's height: an inline pair never grows its row.
+                            .min_h(crate::zoom::hit(20.0))
                             .px_2()
                             .flex()
                             .items_center()
@@ -916,7 +918,7 @@ impl Render for DownloadWindow {
                             .when(rt.problem, |d| d.font_weight(FontWeight::BOLD))
                             .child(rt.status),
                     )
-                    .when(columns, |d| {
+                    .when(columns && !inline, |d| {
                         d.child(
                             div()
                                 .w(crate::zoom::ui(if compact {
@@ -931,7 +933,7 @@ impl Render for DownloadWindow {
                                 .child(rt.cost.clone()),
                         )
                     })
-                    .when(columns, |d| {
+                    .when(columns && !inline, |d| {
                         d.child(
                             div()
                                 .w(crate::zoom::ui(if compact {
