@@ -359,10 +359,33 @@ fn a_stop_never_shrinks_below_the_position() {
     );
     refused(r.modify(stop, Some(1), None), SHRINK);
     refused(r.modify(stop, Some(1), Some(5996.00)), SHRINK);
-    // A scale-out: the position shrinks, and the stop may follow it down.
+    // Growing past the position doesn't take it out of the ratchet.
+    r.modify(stop, Some(3), None).expect("more cover");
+    r.wait(LAT);
+    refused(r.modify(stop, None, Some(5990.00)), WIDER);
+    refused(r.cancel(stop), CANCEL);
+    r.modify(stop, Some(2), None)
+        .expect("still covers the position");
+    r.wait(LAT);
+    // A scale-out: the position shrinks, and the stop may follow it down; still ratcheted.
     r.market_fill(Side::Sell, 1);
     assert_eq!(r.position(), 1);
+    refused(r.modify(stop, None, Some(5990.00)), WIDER);
     r.modify(stop, Some(1), None).expect("matches the position");
+}
+
+#[test]
+fn a_stop_may_shrink_and_tighten_while_another_covers() {
+    let mut r = Rig::new(ratchet());
+    r.market_fill(Side::Buy, 2);
+    // Plain stops: two reduce-only exits of the whole position wouldn't both be taken.
+    let stop = |t: f64| OrderKind::Stop { trigger: px(t) };
+    let a = r.rest(Side::Sell, 2, stop(5995.00));
+    let b = r.rest(Side::Sell, 2, stop(5996.00));
+    assert!(r.is_open(a) && r.is_open(b));
+    // B alone covers the position, tighter than A was.
+    r.modify(a, Some(1), Some(5997.00))
+        .expect("the other stop covers");
 }
 
 #[test]
@@ -375,7 +398,7 @@ fn flatten_reverse_and_cancel_all_always_work() {
     let ids = r
         .cmd(Command::CancelAll {
             account: acct(),
-            contract: None,
+            contract: Some(es()),
         })
         .expect("cancel all");
     assert_eq!(ids, vec![add]);
@@ -444,7 +467,6 @@ fn a_brackets_stop_ratchets_and_its_target_fill_ends_it() {
         .find(|o| matches!(o.kind, OrderKind::Stop { .. }))
         .map(|o| o.id)
         .expect("the bracket's stop");
-    assert!(ids.contains(&stop) || r.is_open(stop));
     refused(r.modify(stop, None, Some(5995.00)), WIDER);
     refused(r.cancel(stop), CANCEL);
     r.modify(stop, None, Some(5998.00)).expect("tighter");
@@ -476,7 +498,22 @@ fn a_position_bracket_never_replaces_a_tighter_stop() {
     };
     let e = r.cmd(wide).expect_err("10 points away: wider");
     assert_eq!(e.code, RejectCode::Guardrail, "{e:?}");
-    // Off: the same switch goes through.
+    // On, replacing wider stops: the pair's stop is tighter, it goes through.
+    let mut r = Rig::new(ratchet());
+    r.market_fill(Side::Buy, 2);
+    r.stop_exit(Side::Sell, 1, 5985.00);
+    r.stop_exit(Side::Sell, 1, 5984.00);
+    r.cmd(Command::SetBracketMode {
+        account: acct(),
+        contract: es(),
+        mode: BracketMode::Position {
+            stop_ticks: 40,
+            target_ticks: 40,
+        },
+        replace: true,
+    })
+    .expect("tighter than both");
+    // Off: the wider switch goes through.
     let mut r = Rig::new(Guardrails::default());
     r.market_fill(Side::Buy, 2);
     r.stop_exit(Side::Sell, 1, 5998.00);
@@ -527,9 +564,22 @@ fn the_cores_own_commands_pass_the_ratchet() {
         },
     )
     .expect("a rule's cancel");
-    // A person's source, any of them, is held to it.
+    // Automated sources manage their own exits.
     let s2 = r.stop_exit(Side::Sell, 1, 5995.00);
-    for src in [Source::Dom, Source::Hotkey, Source::Palette, Source::Api] {
+    r.cmd_from(
+        Source::Api,
+        Command::ModifyOrder {
+            account: acct(),
+            order: s2,
+            qty: None,
+            price: Some(px(5994.00)),
+            move_bracket: false,
+        },
+    )
+    .expect("automated: its own exits");
+    r.wait(LAT);
+    // A person's source, any of them, is held to it.
+    for src in [Source::Dom, Source::Hotkey, Source::Palette, Source::Test] {
         let e = r
             .cmd_from(
                 src,

@@ -4553,6 +4553,33 @@ mod tests {
         assert!(parse_script("guard news loud", &es_product, es(), &a).is_err());
     }
 
+    /// `guard pause S | afterloss N | ratchet on|off` set the anti-tilt guardrails.
+    #[test]
+    fn scripts_set_the_anti_tilt_guardrails() {
+        let es_product = catalog::get(catalog::ES).unwrap();
+        let a = AccountId::new("paper");
+        let steps = parse_script(
+            "guard pause 30; guard afterloss 1; guard ratchet on",
+            &es_product,
+            es(),
+            &a,
+        )
+        .unwrap();
+        let last = steps
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                Step::Command(TradeCommand::SetGuardrails { guardrails, .. }) => Some(guardrails),
+                _ => None,
+            })
+            .expect("guardrails set");
+        assert_eq!(last.loss_cooldown_secs, Some(30));
+        assert_eq!(last.post_loss_max_qty, Some(1));
+        assert!(last.ratchet_stops);
+        assert!(parse_script("guard ratchet maybe", &es_product, es(), &a).is_err());
+        assert!(parse_script("guard pause soon", &es_product, es(), &a).is_err());
+    }
+
     /// The DOM's switch counts the instances armed on its account: not paused or stopped ones,
     /// not another account's, not one removed.
     #[test]

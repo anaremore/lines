@@ -4140,6 +4140,69 @@ mod tests {
         assert!(loosens(&old, &removed), "removing a limit loosens");
     }
 
+    /// The anti-tilt guardrails: on, longer or smaller is tighter; off, shorter or larger asks.
+    #[test]
+    fn anti_tilt_loosening_is_told_apart() {
+        let old = lines_trading::Guardrails {
+            ratchet_stops: true,
+            loss_cooldown_secs: Some(60),
+            post_loss_max_qty: Some(2),
+            ..Default::default()
+        };
+        let g = |f: fn(&mut lines_trading::Guardrails)| {
+            let mut n = old.clone();
+            f(&mut n);
+            n
+        };
+        assert!(loosens(&old, &g(|n| n.ratchet_stops = false)));
+        assert!(loosens(&old, &g(|n| n.loss_cooldown_secs = Some(30))));
+        assert!(loosens(&old, &g(|n| n.loss_cooldown_secs = None)));
+        assert!(loosens(&old, &g(|n| n.post_loss_max_qty = Some(3))));
+        assert!(loosens(&old, &g(|n| n.post_loss_max_qty = None)));
+        assert!(!loosens(&old, &g(|n| n.loss_cooldown_secs = Some(300))));
+        assert!(!loosens(&old, &g(|n| n.post_loss_max_qty = Some(1))));
+        assert!(!loosens(
+            &lines_trading::Guardrails::default(),
+            &lines_trading::Guardrails {
+                ratchet_stops: true,
+                ..Default::default()
+            }
+        ));
+    }
+
+    /// The ratchet's row sets and clears the account's entry (none left once all is off), and
+    /// its status line reads the core's on / off.
+    #[test]
+    fn the_ratchet_row_saves_and_says_what_is_in_force() {
+        let t = risk_target();
+        let st = by_key("guard.ratchet_stops").unwrap();
+        let mut p = Prefs::default();
+        st.apply(&mut p, &t, Value::Bool(true)).unwrap();
+        assert_eq!((st.get)(&p, &t, &Facts::default()), Value::Bool(true));
+        assert!(p.app.guardrails.values().any(|g| g.ratchet_stops));
+        st.apply(&mut p, &t, Value::Bool(false)).unwrap();
+        assert!(p.app.guardrails.is_empty(), "nothing else set: no entry");
+        let mut f = Facts::default();
+        f.accounts.push(AccountFact {
+            id: "paper-eval".into(),
+            name: "Paper 50K eval".into(),
+            guard_in_force: lines_trading::Guardrails {
+                ratchet_stops: true,
+                ..Default::default()
+            },
+            guard_pending: Some(lines_trading::Guardrails::default()),
+            ..Default::default()
+        });
+        assert_eq!(
+            status(st, &Prefs::default(), &t, &f).as_deref(),
+            Some("In force on now · off from the next session")
+        );
+        let pause = by_key("guard.loss_cooldown").unwrap();
+        assert_eq!(pause.value_text(&Value::Number(Some(30))), "30 s");
+        assert_eq!(stepped(pause.kind, None, true), Some(Some(15)));
+        assert_eq!(stepped(pause.kind, Some(30), true), Some(Some(45)));
+    }
+
     /// Look flags hold for the run; a field the trader sets is saved and drops its flag, the
     /// others stay as saved (a flag is never saved).
     #[test]

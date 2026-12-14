@@ -19,8 +19,8 @@
 //! - **Cooldown after a loss** (seconds): any losing round trip pauses entries for N seconds
 //!   (no revenge entry). With the losing streak's cooldown, the one that ends later holds.
 //! - **Size after a loss**: after a losing round trip, entries are capped at N (the position,
-//!   worst case with open orders, as max position) until a round trip that isn't a loss, or
-//!   the next trade date.
+//!   worst case with open orders, as max position) until a winning round trip, or the next
+//!   trade date.
 //! - **Ratchet-only stops**: while a position is open, its protective stops only move toward
 //!   profit and can't be canceled or shrunk below the position. Enforced by the core on
 //!   `ModifyOrder`, `CancelOrder`, Cancel All and position brackets (`core/ratchet.rs`);
@@ -70,7 +70,7 @@ pub struct Guardrails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loss_cooldown_secs: Option<u32>,
     /// After a losing round trip, the largest position (worst case with open orders) until a
-    /// round trip that isn't a loss.
+    /// winning one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_loss_max_qty: Option<i64>,
 }
@@ -287,8 +287,8 @@ pub struct GuardrailTracker {
     /// date. Optional: older files have none.
     #[serde(default, skip_serializing_if = "crate::types::Money::is_zero")]
     pub carried: crate::types::Money,
-    /// The last round trip finished this trade date was a loss: entries are held to
-    /// `post_loss_max_qty` until one that isn't. Optional: older files have none.
+    /// A round trip finished this trade date was a loss and no win has come since: entries are
+    /// held to `post_loss_max_qty`. Optional: older files have none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_loss: bool,
 }
@@ -449,7 +449,12 @@ impl GuardrailTracker {
         } else {
             self.streak = 0;
         }
-        self.after_loss = lost;
+        // A loss sets the size cap, a win clears it (a trade of exactly zero leaves it).
+        if lost {
+            self.after_loss = true;
+        } else if trade.pnl > Money::ZERO {
+            self.after_loss = false;
+        }
         if let Some(max) = self.active.max_trades_per_day
             && self.trades >= max
         {

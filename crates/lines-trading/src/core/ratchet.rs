@@ -2,11 +2,17 @@
 //! protect it only move toward profit and never stop covering it.
 //!
 //! - **Protective stop**: a live (not a held bracket exit) untriggered stop or stop-limit on
-//!   the position's closing side that closes it: a bracket's stop loss, a reduce-only exit, or
-//!   a plain stop no larger than the position. The app's own definition (`trade_bar::protects`).
+//!   the position's closing side, other than a bracket's entry: a bracket's stop loss, a
+//!   reduce-only exit, or a plain stop of any size (a stop-and-reverse covers the position too;
+//!   counting only stops no larger than it would let one escape by growing). Each covers at
+//!   most the position.
+//! - **Whose commands**: a person's (`Origin::Manual`). Strategies, agents and the API manage
+//!   their own exits (a strategy canceling its stop to exit with a market order must not be
+//!   left with the stop working on a flat contract).
 //! - **Modify**: a new trigger further from profit (lower for a long's sell stop, higher for a
 //!   short's buy stop) is refused; so is a smaller quantity that leaves the position less
-//!   covered by stops at least as tight. Breakeven, trailing and dragging toward profit pass.
+//!   covered by stops at least as tight as this one was. Breakeven, trailing and dragging
+//!   toward profit pass.
 //! - **Cancel**: refused unless other protective stops, at least as tight and not already being
 //!   canceled, cover the whole position (place the tighter stop first, then cancel the old one).
 //!   Cancel All cancels everything else and keeps these stops (`ratchet_keeps`).
@@ -15,6 +21,7 @@
 //! - **Never blocked**: Flatten, Reverse, a strategy stop with flatten, a reset, OCO and flat
 //!   cancels, position-bracket resizes and re-placements, and any `Source::Rule` command: the
 //!   core's own cancels don't come through here. A flat contract has no protective stop.
+//!   Option Stop triggers (decision 0029) are core-held, not orders: not covered (known gap).
 //!
 //! Turning it off is a loosening: it waits for the next trade date (`GuardrailTracker::request`).
 
@@ -23,7 +30,8 @@ use std::collections::BTreeSet;
 use lines_core::{ContractKey, Price, Qty, UtcMillis};
 
 use super::TradingCore;
-use crate::command::{Envelope, Reject, RejectCode, Source};
+use crate::broker::Origin;
+use crate::command::{Envelope, Reject, RejectCode};
 use crate::order::{Order, Role};
 use crate::types::{AccountId, OrderId, OrderKind, Side};
 
@@ -51,9 +59,9 @@ fn tightness(position: i64, trigger: Price) -> i64 {
 
 impl TradingCore {
     /// Whether ratchet-only stops hold for this command: the account's guardrail in force, and
-    /// not the core's own command (or a fired trigger's exit).
+    /// a person's command (not the core's own, a fired trigger's exit, or an automated one).
     fn ratchet_on(&mut self, now: UtcMillis, env: &Envelope, account: &AccountId) -> bool {
-        if env.source == Source::Rule || self.triggers.exempt {
+        if Origin::of(env.source) != Origin::Manual || self.triggers.exempt {
             return false;
         }
         // A new trade date first: a looser setting waiting for it applies.
@@ -70,14 +78,11 @@ impl TradingCore {
             -1 => o.side == Side::Buy,
             _ => false,
         };
-        let closes = o.role == Role::StopLoss
-            || o.reduce_only
-            || (o.role == Role::Single && o.remaining().0 <= position.abs());
-        o.is_open() && !self.exit_held(o) && trigger(o).is_some() && exit && closes
+        o.is_open() && o.role != Role::Entry && !self.exit_held(o) && trigger(o).is_some() && exit
     }
 
     /// What the account's other protective stops at least as tight as `level` cover, less any
-    /// being canceled: each counts its remaining quantity.
+    /// being canceled: each counts its remaining quantity, at most the position.
     fn ratchet_cover(
         &self,
         account: &AccountId,
@@ -90,7 +95,7 @@ impl TradingCore {
             .filter(|o| o.contract == contract && o.id != except)
             .filter(|o| self.ratchet_protects(o, position) && !self.cancel_pending(o.id))
             .filter(|o| trigger(o).is_some_and(|t| tightness(position, t) >= level))
-            .map(|o| o.remaining().0)
+            .map(|o| o.remaining().0.min(position.abs()))
             .sum()
     }
 
@@ -121,17 +126,20 @@ impl TradingCore {
         if let Some(q) = qty
             && q.0 < o.qty.0
         {
-            let mine = q.0 - o.filled.0;
+            // Judged at this stop's old level: the new trigger is at least as tight, so it
+            // still counts there.
+            let pos = position.abs();
             let others = self.ratchet_cover(
                 &o.account,
                 o.contract,
                 position,
                 o.id,
-                tightness(position, new),
+                tightness(position, old),
             );
+            let before = o.remaining().0.min(pos) + others;
+            let after = (q.0 - o.filled.0).min(pos) + others;
             // Already short of the position: it may not get shorter.
-            let before = o.remaining().0 + others;
-            if mine + others < position.abs().min(before) {
+            if after < pos.min(before) {
                 return Err(Reject::new(RejectCode::Guardrail, SHRINK));
             }
         }
