@@ -713,19 +713,24 @@ fn write_qty(out: &mut impl Write, q: Qty, product: Option<&Product>) -> std::fm
     }
 }
 
-/// An order's menu header: `Limit Buy 2 @ 6010.00`, `Market Sell 1`, `Stop-limit Buy 1 @
-/// 6010.00 → 6011.00`.
+/// An order's menu header, in the chart menu's words, and its contract: `▲ Buy limit 2 @
+/// 6010.00 · ESZ6`, `▼ Sell market 1 · ESZ6`.
 pub fn order_title(r: &OrderRow, product: Option<&Product>) -> String {
     let mut s = String::new();
-    let side = match r.side {
-        Side::Buy => "Buy",
-        Side::Sell => "Sell",
-    };
-    let _ = write!(s, "{} {side} ", kind_word(&r.kind));
+    // The chart menu's word order: the side's shape and word, then the type.
+    let _ = write!(
+        s,
+        "{} {} ",
+        order_side_word(r.side),
+        kind_word(&r.kind).to_lowercase()
+    );
     let _ = write_order_qty(&mut s, r, product);
     if r.kind != OrderKind::Market {
         s.push_str(" @ ");
         let _ = write_order_price(&mut s, &r.kind, r.triggered, product);
+    }
+    if let Some(p) = product {
+        let _ = write!(s, " · {}", r.contract.label(p).as_str());
     }
     s
 }
@@ -799,7 +804,7 @@ impl OrderCol {
     ];
 
     /// Width, logical px. Price holds a stop-limit's two prices of a six-digit market
-    /// (`104250.00 → 104260.00`) in the mono digits, so no price is ever cut.
+    /// (`104250.00 → 104260.00`, 21 mono digits) with its padding, so no price is ever cut.
     pub fn width(self) -> f32 {
         match self {
             OrderCol::Symbol => 132.0,
@@ -807,8 +812,8 @@ impl OrderCol {
             OrderCol::Side => 64.0,
             OrderCol::Type => 150.0,
             OrderCol::Qty => 64.0,
-            OrderCol::Price => 176.0,
-            OrderCol::Status => 96.0,
+            OrderCol::Price => 160.0,
+            OrderCol::Status => 88.0,
             OrderCol::Cancel => 64.0,
         }
     }
@@ -832,9 +837,10 @@ impl OrderCol {
     }
 }
 
-/// Which Orders columns go first when the pane is narrow. Symbol, Qty, Price, Status and
-/// Cancel never go: a dropped Side puts its shape in the Qty cell (`▲ 2`).
-const ORDER_DROP: [OrderCol; 3] = [OrderCol::Account, OrderCol::Type, OrderCol::Side];
+/// Which Orders columns go first when the pane is narrow: Account (its kind goes into the
+/// Symbol cell when the listed kinds differ), then Side (its shape goes into the Qty cell,
+/// `▲ 2`), then Type. Symbol, Qty, Price, Status and Cancel never go.
+const ORDER_DROP: [OrderCol; 3] = [OrderCol::Account, OrderCol::Side, OrderCol::Type];
 
 /// The Orders columns a pane `width` px wide shows at UI zoom `zoom` (as [`shown_at`]).
 pub fn order_cols_at(width: f32, zoom: f32) -> Vec<OrderCol> {
@@ -1277,7 +1283,10 @@ mod tests {
         );
         r.side = Side::Buy;
         r.qty = Qty(2);
-        assert_eq!(order_title(&r, Some(&es_p)), "Limit Buy 2 @ 6010.00");
+        assert_eq!(
+            order_title(&r, Some(&es_p)),
+            format!("▲ Buy limit 2 @ 6010.00 · {}", es().label(&es_p).as_str())
+        );
         let role = |r: &OrderRow| {
             let mut s = String::new();
             write_role(&mut s, r).unwrap();
@@ -1312,7 +1321,7 @@ mod tests {
         assert_eq!(kind_word(&sl), "Stop-limit");
         let mut m = an_order_row(2, OrderKind::Market, OrderState::Submitted);
         m.side = Side::Sell;
-        assert_eq!(order_title(&m, Some(&es_p)), "Market Sell 1");
+        assert!(order_title(&m, Some(&es_p)).starts_with("▼ Sell market 1 · "));
         assert_eq!(order_side_word(Side::Buy), "▲ Buy");
         assert_eq!(order_side_word(Side::Sell), "▼ Sell");
     }
@@ -1353,7 +1362,10 @@ mod tests {
         let full: f32 = OrderCol::ALL.iter().map(|c| c.width()).sum();
         assert_eq!(order_cols(full), OrderCol::ALL.to_vec());
         let one = order_cols(full - 1.0);
-        assert!(!one.contains(&OrderCol::Account) && one.contains(&OrderCol::Type));
+        assert!(!one.contains(&OrderCol::Account) && one.contains(&OrderCol::Side));
+        // A 760 px pane keeps the type: a stop never reads as a target.
+        let narrow = order_cols_at(760.0, 1.0);
+        assert!(narrow.contains(&OrderCol::Type) && narrow.contains(&OrderCol::Side));
         let least = vec![
             OrderCol::Symbol,
             OrderCol::Qty,

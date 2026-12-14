@@ -1127,7 +1127,7 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
             "positions-orders-menu",
             false,
             "1400x600",
-            "--theme dark --context-menu order@420,420",
+            "--theme dark --context-menu order@420,384",
         ),
     ] {
         let mut a = vec![

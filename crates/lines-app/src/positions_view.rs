@@ -181,7 +181,7 @@ impl PositionsView {
             self.list = list;
             self.confirm = false;
             self.cancel_confirm = false;
-            self.note = None;
+            // The note stays: a Flatten that couldn't close is still said on either list.
             self.seen_revision = u64::MAX;
         }
         cx.notify();
@@ -262,7 +262,16 @@ impl PositionsView {
         };
         self.rows = model::rows(&st, &self.accounts, self.filter.as_ref());
         self.press_guard.see(&self.rows);
-        self.orders = model::order_rows(&st, &self.accounts, self.filter.as_ref());
+        let orders = model::order_rows(&st, &self.accounts, self.filter.as_ref());
+        // Cancel all's question is about the orders it counted: a list that changed under it
+        // asks again rather than cancel one that came in since.
+        if self.cancel_confirm
+            && (orders.len() != self.orders.len()
+                || orders.iter().zip(&self.orders).any(|(a, b)| a.id != b.id))
+        {
+            self.cancel_confirm = false;
+        }
+        self.orders = orders;
         self.order_guard.see_orders(&self.orders);
         let mut notes = Vec::new();
         let mut watch = Vec::new();
@@ -403,18 +412,10 @@ impl PositionsView {
         model::cancel_off(r).map(str::to_owned)
     }
 
-    /// `ESZ6 · Limit Buy 2 @ 6010.00 · Paper`: what a note names.
+    /// `▲ Buy limit 2 @ 6010.00 · ESZ6 · Paper`: what a note names.
     fn order_label(r: &OrderRow) -> String {
         let product = lines_feed::catalog::get(r.contract.product);
-        let name = product.as_ref().map_or_else(
-            || format!("{:?}", r.contract),
-            |p| r.contract.label(p).as_str().to_owned(),
-        );
-        format!(
-            "{name} {} · {}",
-            model::order_title(r, product.as_ref()),
-            r.name
-        )
+        format!("{} · {}", model::order_title(r, product.as_ref()), r.name)
     }
 
     /// Each order's own cancel, as the DOM sends it; what can't be canceled here is left and
@@ -944,7 +945,9 @@ impl PositionsView {
                         .bg(t.element_selected),
                 ),
             OrderStatus::Pending => chip.border_color(t.control_edge).text_color(t.text_dim),
+            // 2 px, as a dimmed control's dash: it reads as dashed at DPI 1.0.
             OrderStatus::Held => chip
+                .border_2()
                 .border_dashed()
                 .border_color(t.border_disabled)
                 .text_color(t.text_dim),
@@ -979,6 +982,20 @@ impl PositionsView {
             // As the position rows: raised to the panel (the side's up/down is AA there).
             .hover(|s| s.bg(t.panel));
         let side_shown = cols.contains(&OrderCol::Side);
+        // Account dropped while the listed kinds differ: the row's kind stays, by its symbol.
+        let kind_badge =
+            !cols.contains(&OrderCol::Account) && self.orders.iter().any(|o| o.badge != r.badge);
+        let badge = |b: &'static str| {
+            div()
+                .flex_shrink_0()
+                .px_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(t.control_edge)
+                .text_size(crate::zoom::ui(10.0))
+                .text_color(t.text_main)
+                .child(b)
+        };
         for &c in cols {
             if c == OrderCol::Cancel {
                 el = el.child(div().flex_1());
@@ -989,23 +1006,18 @@ impl PositionsView {
                     if let Some(p) = &product {
                         name.push_str(r.contract.label(p).as_str());
                     }
-                    Self::order_cell(c).child(name)
+                    Self::order_cell(c)
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .when(kind_badge, |d| d.child(badge(r.badge)))
+                        .child(div().min_w_0().truncate().child(name))
                 }
                 OrderCol::Account => Self::order_cell(c)
                     .flex()
                     .gap_1()
                     .items_center()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_0p5()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(t.control_edge)
-                            .text_size(crate::zoom::ui(10.0))
-                            .text_color(t.text_main)
-                            .child(r.badge),
-                    )
+                    .child(badge(r.badge))
                     .child(
                         div()
                             .min_w_0()
@@ -1083,7 +1095,8 @@ impl PositionsView {
                                         return;
                                     }
                                     if let Some(why) = this.cancel_reason(&row) {
-                                        this.note = Some(why);
+                                        this.note =
+                                            Some(format!("{}: {why}", Self::order_label(&row)));
                                     } else if !this.order_guard.may_press() {
                                         // Said once; the next press is the trader's own.
                                         this.order_guard.pointer_moved();

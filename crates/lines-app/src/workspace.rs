@@ -1623,23 +1623,29 @@ impl WindowView {
             Command::OpenChain => self.open_panel(PaneKind::Chain, window, cx),
             Command::OpenPositions => self.open_panel(PaneKind::Positions, window, cx),
             Command::PositionsShow(list) => {
-                // The pane wherever it is (a popped-out one switches in its own window), then
-                // focused or opened as Open positions does.
-                let set = |ws: &Self, cx: &mut Context<Self>| {
-                    let found = ws.tabs.iter().find_map(|t| {
-                        t.panes.values().find_map(|s| match &s.handle {
-                            PaneHandle::Positions(p) => Some(p.clone()),
+                // The focused positions pane (its menu's Show ›, or the palette over it).
+                if let Some(PaneHandle::Positions(p)) = self.tab().focused_handle().cloned() {
+                    p.update(cx, |v, cx| v.set_list(list, cx));
+                    return;
+                }
+                // Else the first one anywhere: a popped-out one switches in its own window;
+                // one in a tab is focused (or one opened) as Open positions does.
+                let first = |ws: &Self| {
+                    ws.tabs.iter().find_map(|t| {
+                        t.panes.iter().find_map(|(id, s)| match &s.handle {
+                            PaneHandle::Positions(p) => Some((p.clone(), t.state(*id))),
                             _ => None,
                         })
-                    });
-                    if let Some(p) = &found {
-                        p.update(cx, |v, cx| v.set_list(list, cx));
-                    }
-                    found.is_some()
+                    })
                 };
-                set(self, cx);
+                if let Some((p, PaneState::Detached)) = first(self) {
+                    p.update(cx, |v, cx| v.set_list(list, cx));
+                    return;
+                }
                 self.open_panel(PaneKind::Positions, window, cx);
-                set(self, cx);
+                if let Some(PaneHandle::Positions(p)) = self.tab().focused_handle().cloned() {
+                    p.update(cx, |v, cx| v.set_list(list, cx));
+                }
             }
             Command::StartRecording => self.start_recording(cx),
             Command::StopRecording => self.stop_recording(cx),
@@ -4331,6 +4337,9 @@ impl WindowView {
             && let Some(PaneHandle::Positions(p)) = self.tab().focused_handle().cloned()
         {
             // The first order row's menu, once the list has one.
+            if p.read(cx).list() != crate::wsdoc::PositionsList::Orders {
+                shot_menu_failed("`order` on a positions pane needs its Orders list");
+            }
             let Some(o) = p.read(cx).first_order_object() else {
                 return false;
             };

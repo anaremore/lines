@@ -772,7 +772,8 @@ struct Cli {
     #[arg(long, requires = "screenshot")]
     plugin_typing: Option<String>,
     /// Screenshot: open a context menu, as a right click would: `pane`, `tab`, `order` (the
-    /// focused chart's first working order, a stop if any) or `study:SPEC` (a legend row's, as
+    /// focused chart's first working order, a stop if any; on a focused positions pane showing
+    /// its Orders list, the first order row's) or `study:SPEC` (a legend row's, as
     /// `--legend-hover` names it); `:Label` with that row's submenu
     /// open; `@X,Y` where (logical px): `--context-menu pane:Show@1400,300`.
     #[arg(long, requires = "screenshot", value_parser = pane_menu::parse_shot_menu)]
