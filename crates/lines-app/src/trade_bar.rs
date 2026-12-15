@@ -2136,6 +2136,18 @@ fn gather<V: TradePane>(v: &V, product: &Product, cx: &App) -> Option<BarData> {
     Some(data)
 }
 
+/// A group's badge: its most real member's kind (a group may span paper and venues; never
+/// understated), from one read of the account list.
+pub(crate) fn group_badge(t: &Trading, members: &[AccountId]) -> &'static str {
+    let list = t.account_list();
+    let list = list.read().unwrap_or_else(|e| e.into_inner());
+    crate::footer::group_word(
+        members
+            .iter()
+            .map(|m| list.iter().find(|a| &a.id == m).map(|a| a.badge)),
+    )
+}
+
 /// The header's data for a pane on a group, over the one account's (`gather`): the group's
 /// name and kind; its members' position, P&L, orders and refusals together; a stop only when
 /// every member holding a position has one (else "no stop" is the truth for some member).
@@ -2153,12 +2165,11 @@ fn group_data(
 ) {
     let member_name = |a: &AccountId| t.account(a).map_or_else(|| a.0.clone(), |i| i.name);
     data.account_name = format!("Group: {name} ({})", members.len());
+    data.badge = group_badge(t, members);
     {
         let list = t.account_list();
         let list = list.read().unwrap_or_else(|e| e.into_inner());
         let info = |m: &AccountId| list.iter().find(|a| &a.id == m);
-        // Its most real member's kind: a group may span paper and venues (never understated).
-        data.badge = crate::footer::group_word(members.iter().map(|m| info(m).map(|a| a.badge)));
         data.read_only = None;
         // The first member whose venue needs attention (not connected, stale, disconnected),
         // by name: the group trades on, without that member.
@@ -5783,8 +5794,10 @@ pub fn paper_badge(t: &Theme) -> gpui::Div {
 pub fn chart_account<V: TradePane>(v: &V, cx: &gpui::App) -> Option<(String, bool)> {
     let trading = Trading::try_global(cx)?;
     if let Some((name, members)) = &v.trade_ref().group {
-        // A group holds paper accounts only.
-        return Some((format!("Group: {name} ({}) ▾", members.len()), true));
+        return Some((
+            format!("Group: {name} ({}) ▾", members.len()),
+            group_badge(trading, members) == "PAPER",
+        ));
     }
     let info = v
         .trade_ref()
@@ -6221,8 +6234,9 @@ pub fn chart_chip<V: TradePane>(
     let trading = Trading::try_global(cx)?;
     let pt = v.trade_ref();
     let info = pt.account.as_ref().and_then(|a| trading.account(a))?;
+    let group_word = pt.group.as_ref().map(|(_, m)| group_badge(trading, m));
     if !fits {
-        return Some(account_badge(info.badge, t).into_any_element());
+        return Some(account_badge(group_word.unwrap_or(info.badge), t).into_any_element());
     }
     // Name and badge only: the header's fit model measures exactly these.
     let mut data = empty_data(&info, trading);
@@ -6231,7 +6245,7 @@ pub fn chart_chip<V: TradePane>(
     if let Some((name, members)) = &pt.group {
         // As `chart_account` measures it.
         data.account_name = format!("Group: {name} ({})", members.len());
-        data.badge = "PAPER";
+        data.badge = group_word.unwrap_or("PAPER");
     }
     // Whole or not at all (the header's fit decides): never shrunk and cut.
     Some(
