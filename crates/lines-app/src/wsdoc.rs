@@ -243,6 +243,9 @@ pub struct PaneDoc {
     /// An economic calendar pane's view (version 10). Optional: none is the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<CalendarState>,
+    /// A positions pane's list: positions or working orders. Optional: none is positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions: Option<PositionsState>,
     /// Shown, hidden, hidden by its chart's "chart only", or detached (version 2).
     #[serde(default)]
     pub state: PaneState,
@@ -267,6 +270,7 @@ impl PaneDoc {
             tape: None,
             journal: None,
             calendar: None,
+            positions: None,
             chain_chart: false,
             state: PaneState::Shown,
             window: None,
@@ -702,6 +706,62 @@ impl From<JournalGroup> for String {
             JournalGroup::Trades => "trades",
             JournalGroup::Accounts => "accounts",
             JournalGroup::Tags => "tags",
+        }
+        .to_owned()
+    }
+}
+
+/// A positions pane's view. Optional, with no version bump: an older build ignores it and
+/// shows positions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PositionsState {
+    /// Which list it shows; a value this build doesn't know reads as positions.
+    #[serde(default, skip_serializing_if = "PositionsList::is_positions")]
+    pub list: PositionsList,
+}
+
+/// What a positions pane lists.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "serde_json::Value", into = "String")]
+pub enum PositionsList {
+    /// Every open position.
+    #[default]
+    Positions,
+    /// Every working, pending, held and unresolved order.
+    Orders,
+}
+
+impl PositionsList {
+    pub const ALL: [PositionsList; 2] = [PositionsList::Positions, PositionsList::Orders];
+
+    pub fn is_positions(&self) -> bool {
+        *self == PositionsList::Positions
+    }
+
+    /// Its name in the pane's menu and the palette.
+    pub fn label(self) -> &'static str {
+        match self {
+            PositionsList::Positions => "Positions",
+            PositionsList::Orders => "Working orders",
+        }
+    }
+}
+
+/// Anything else (a newer build's value, `null`, a number) is the positions list.
+impl From<serde_json::Value> for PositionsList {
+    fn from(v: serde_json::Value) -> PositionsList {
+        match v.as_str() {
+            Some("orders") => PositionsList::Orders,
+            _ => PositionsList::Positions,
+        }
+    }
+}
+
+impl From<PositionsList> for String {
+    fn from(l: PositionsList) -> String {
+        match l {
+            PositionsList::Positions => "positions",
+            PositionsList::Orders => "orders",
         }
         .to_owned()
     }
@@ -2084,6 +2144,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A positions pane's list is optional: none (and anything this build can't read) is
+    /// positions, and the positions list writes nothing, so older files and builds agree.
+    #[test]
+    fn a_positions_panes_list_is_optional() {
+        let pane = |extra: &str| -> PaneDoc {
+            serde_json::from_str(&format!(r#"{{"kind": "positions", "link": 0{extra}}}"#)).unwrap()
+        };
+        assert_eq!(pane("").positions, None);
+        let orders = pane(r#", "positions": {"list": "orders"}"#);
+        assert_eq!(
+            orders.positions.as_ref().map(|p| p.list),
+            Some(PositionsList::Orders)
+        );
+        let json = serde_json::to_string(&orders).unwrap();
+        assert!(json.contains(r#""positions":{"list":"orders"}"#), "{json}");
+        for odd in [r#""fills""#, "null", "3"] {
+            let p = pane(&format!(r#", "positions": {{"list": {odd}}}"#));
+            assert_eq!(p.positions.unwrap().list, PositionsList::Positions, "{odd}");
+        }
+        let json = serde_json::to_string(&PositionsState::default()).unwrap();
+        assert_eq!(json, "{}");
     }
 
     /// Version 8: the `positions` pane kind, pinned; a version 7 file reads unchanged.

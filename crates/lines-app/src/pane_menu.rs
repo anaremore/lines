@@ -12,7 +12,7 @@ use crate::commands::{Command, DrawCmd, OrderCmd, StrategyCmd};
 use crate::layout::{LinkGroup, PaneKind, link_letter};
 use crate::menu::MenuItem;
 use crate::pnl::PnlDisplay;
-use crate::wsdoc::JournalGroup;
+use crate::wsdoc::{JournalGroup, PositionsList};
 
 /// The timeframes a chart's Timeframe › lists; "All timeframes…" opens the full list.
 pub const QUICK_TIMEFRAMES: [Timeframe; 9] = [
@@ -95,6 +95,13 @@ pub struct JournalMenu {
     pub presets: [bool; 4],
 }
 
+/// A positions pane's state: which list it shows, and how many orders it lists.
+#[derive(Clone, Copy, Debug)]
+pub struct PositionsMenu {
+    pub list: PositionsList,
+    pub orders: usize,
+}
+
 /// A pane's state, as its menu shows it.
 #[derive(Clone, Debug)]
 pub struct PaneMenu {
@@ -103,6 +110,7 @@ pub struct PaneMenu {
     pub chart: Option<ChartMenu>,
     pub dom: Option<DomMenu>,
     pub journal: Option<JournalMenu>,
+    pub positions: Option<PositionsMenu>,
     /// The app's P&L display (a DOM's menu sets it).
     pub pnl: PnlDisplay,
     /// The linked DOMs / time & sales a toggle acts on: shown, hidden, or none (no row).
@@ -122,6 +130,13 @@ pub enum MenuObject {
     /// A working order's tag: its id, its tag's text and P&L, and whether breakeven would move
     /// it ([`offers_breakeven`]).
     Order { id: u64, title: String, stop: bool },
+    /// An order's row in the positions pane's Orders list: its id, `Limit Buy 2 @ 6010.00`,
+    /// and why it can't be canceled here (`None`: it can).
+    ListedOrder {
+        id: u64,
+        title: String,
+        off: Option<String>,
+    },
     /// A drawing (now the selection): what it is, and whether it has a style to edit (a plugin
     /// tool's levels are styled by kind, in the Studies menu).
     Drawing { title: String, style: bool },
@@ -249,6 +264,17 @@ pub fn object_items(o: &MenuObject) -> Vec<MenuItem> {
             v.push(row("Change size…", Command::Order(OrderCmd::Resize(*id))));
             v.push(MenuItem::sep());
             v.push(row("Cancel order", Command::Order(OrderCmd::Cancel(*id))).destructive());
+            v
+        }
+        MenuObject::ListedOrder { id, title, off } => {
+            let mut v = vec![MenuItem::title(title), MenuItem::sep()];
+            match off {
+                // Said in its place, never a row that does nothing.
+                Some(why) => v.push(MenuItem::title(&format!("Can't cancel here: {why}"))),
+                None => {
+                    v.push(row("Cancel order", Command::Order(OrderCmd::Cancel(*id))).destructive())
+                }
+            }
             v
         }
         MenuObject::Measure { show, pnl } => {
@@ -450,12 +476,34 @@ pub fn items(m: &PaneMenu) -> Vec<MenuItem> {
         v.push(MenuItem::of(Command::ExportJournal, false));
         v.push(MenuItem::sep());
     }
+    if let Some(p) = &m.positions {
+        v.push(positions_show(p));
+        v.push(MenuItem::sep());
+    }
     v.push(pane(m));
     v.push(link(m.link));
     v.push(MenuItem::sep());
     v.push(settings_row(m.kind));
     v.push(row("All commands…", Command::Palette));
     v
+}
+
+/// A positions pane's Show ›: positions or working orders, a check on the one shown.
+pub fn positions_show(p: &PositionsMenu) -> MenuItem {
+    MenuItem::submenu(
+        "Show",
+        p.list.label(),
+        PositionsList::ALL
+            .iter()
+            .map(|&l| {
+                let label = match l {
+                    PositionsList::Orders => format!("{} ({})", l.label(), p.orders),
+                    PositionsList::Positions => l.label().to_owned(),
+                };
+                pick(&label, Command::PositionsShow(l), l == p.list)
+            })
+            .collect(),
+    )
 }
 
 /// The Settings section a pane's "Settings…" opens at: its own kind's settings.
@@ -835,6 +883,10 @@ mod tests {
                 what_if: false,
                 presets: [true, true, false, false],
             }),
+            positions: (kind == PaneKind::Positions).then_some(PositionsMenu {
+                list: PositionsList::Positions,
+                orders: 3,
+            }),
             pnl: PnlDisplay::Both,
             linked_dom: Some(true),
             linked_tape: Some(false),
@@ -1182,6 +1234,53 @@ mod tests {
         });
         assert_eq!(labels(&money)[2], "Ticks (P&L display: currency)");
         assert_eq!(labels(&money)[4], "P&L / contract");
+    }
+
+    #[test]
+    fn a_listed_orders_menu_cancels_it_or_says_why_not() {
+        let v = object_items(&MenuObject::ListedOrder {
+            id: 9,
+            title: "Limit Buy 2 @ 6010.00".into(),
+            off: None,
+        });
+        assert_eq!(labels(&v), ["Limit Buy 2 @ 6010.00", "---", "Cancel order"]);
+        assert!(v[0].header && !v[0].selectable());
+        let last = v.last().unwrap();
+        assert!(last.destructive);
+        assert_eq!(last.cmd, Some(Command::Order(OrderCmd::Cancel(9))));
+        let off = object_items(&MenuObject::ListedOrder {
+            id: 9,
+            title: "Stop Sell 1 @ 6000.00".into(),
+            off: Some("unresolved".into()),
+        });
+        assert!(off.iter().all(|i| i.cmd.is_none()), "nothing to run");
+        assert_eq!(labels(&off)[2], "Can't cancel here: unresolved");
+    }
+
+    /// A positions pane's Show › lists both lists, a check on the one shown, the orders'
+    /// count beside theirs; every row is a palette command.
+    #[test]
+    fn a_positions_pane_shows_positions_or_orders() {
+        let v = items(&pane_of(PaneKind::Positions));
+        let show = v.iter().find(|i| i.label == "Show").expect("Show ›");
+        assert_eq!(show.hint, "Positions");
+        assert_eq!(labels(&show.sub), ["Positions", "Working orders (3)"]);
+        assert!(show.sub[0].checked && !show.sub[1].checked);
+        assert_eq!(
+            show.sub[1].cmd,
+            Some(Command::PositionsShow(PositionsList::Orders))
+        );
+        let palette = crate::commands::palette();
+        for r in &show.sub {
+            assert!(palette.contains(&r.cmd.unwrap()), "{}", r.label);
+        }
+        assert!(
+            !items(&pane_of(PaneKind::Chart)).iter().any(|i| i
+                .sub
+                .iter()
+                .any(|s| matches!(s.cmd, Some(Command::PositionsShow(_))))),
+            "a chart's menu has none"
+        );
     }
 
     #[test]

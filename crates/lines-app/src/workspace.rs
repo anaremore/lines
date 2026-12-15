@@ -731,9 +731,13 @@ fn make_pane(doc: &PaneDoc, cx: &mut App) -> PaneHandle {
                 v
             }))
         }
-        PaneKind::Positions => PaneHandle::Positions(
-            cx.new(|cx| crate::positions_view::PositionsView::new(feed, theme, cx)),
-        ),
+        PaneKind::Positions => PaneHandle::Positions(cx.new(|cx| {
+            let mut v = crate::positions_view::PositionsView::new(feed, theme, cx);
+            if let Some(s) = &doc.positions {
+                v.restore(s);
+            }
+            v
+        })),
         PaneKind::Calendar => PaneHandle::Calendar(cx.new(|cx| {
             let mut v = crate::econ_view::EconView::new(feed, theme, cx);
             if let Some(s) = &doc.calendar {
@@ -1618,6 +1622,35 @@ impl WindowView {
             Command::OpenJournal => self.open_panel(PaneKind::Journal, window, cx),
             Command::OpenChain => self.open_panel(PaneKind::Chain, window, cx),
             Command::OpenPositions => self.open_panel(PaneKind::Positions, window, cx),
+            Command::PositionsShow(list) => {
+                // The focused positions pane (its menu's Show ›, or the palette over it).
+                if let Some(PaneHandle::Positions(p)) = self.tab().focused_handle().cloned() {
+                    p.update(cx, |v, cx| v.set_list(list, cx));
+                    return;
+                }
+                // Else the first one anywhere: a popped-out one switches in its own window;
+                // one in a tab is focused (or one opened) as Open positions does.
+                let first = |ws: &Self| {
+                    ws.tabs.iter().find_map(|t| {
+                        t.panes.iter().find_map(|(id, s)| match &s.handle {
+                            PaneHandle::Positions(p) => Some((p.clone(), t.state(*id))),
+                            _ => None,
+                        })
+                    })
+                };
+                if let Some((p, PaneState::Detached)) = first(self) {
+                    p.update(cx, |v, cx| v.set_list(list, cx));
+                    notice(
+                        format!("{}: shown in the positions pane's own window", list.label()),
+                        cx,
+                    );
+                    return;
+                }
+                self.open_panel(PaneKind::Positions, window, cx);
+                if let Some(PaneHandle::Positions(p)) = self.tab().focused_handle().cloned() {
+                    p.update(cx, |v, cx| v.set_list(list, cx));
+                }
+            }
             Command::StartRecording => self.start_recording(cx),
             Command::StopRecording => self.stop_recording(cx),
             Command::ChainChart => match self.tab().focused_handle().cloned() {
@@ -1910,7 +1943,11 @@ impl WindowView {
             }
             // An order tag's menu: that order, on the focused chart (where it was opened).
             Command::Order(o) => {
-                if let Some(PaneHandle::Chart(chart)) = self.tab().focused_handle().cloned() {
+                // An order row's menu in the positions pane (where it was opened).
+                if let Some(PaneHandle::Positions(p)) = self.tab().focused_handle().cloned() {
+                    p.update(cx, |v, cx| v.order_command(o, cx));
+                } else if let Some(PaneHandle::Chart(chart)) = self.tab().focused_handle().cloned()
+                {
                     // A staged order's Enter and Esc go to the chart: it takes the focus.
                     if matches!(o, crate::commands::OrderCmd::Stage(..)) {
                         let f = chart.read(cx).focus_handle().clone();
@@ -2767,9 +2804,12 @@ impl WindowView {
         let Some(h) = self.tab().focused_handle().cloned() else {
             return;
         };
-        if let PaneHandle::Chart(chart) = &h
-            && let Some(o) = chart.update(cx, |c, _| c.take_menu_object())
-        {
+        let object = match &h {
+            PaneHandle::Chart(chart) => chart.update(cx, |c, _| c.take_menu_object()),
+            PaneHandle::Positions(p) => p.update(cx, |v, _| v.take_menu_object()),
+            _ => None,
+        };
+        if let Some(o) = object {
             self.show_menu(
                 Menu::new(at, crate::pane_menu::object_items(&o)).unselected(),
                 cx,
@@ -2801,7 +2841,7 @@ impl WindowView {
         price: Option<lines_core::Price>,
         cx: &mut Context<Self>,
     ) -> crate::pane_menu::PaneMenu {
-        use crate::pane_menu::{ChartMenu, DomMenu, JournalMenu, PaneMenu};
+        use crate::pane_menu::{ChartMenu, DomMenu, JournalMenu, PaneMenu, PositionsMenu};
         let kind = h.kind();
         let tab = self.tab();
         let leaves = tab.leaves(cx);
@@ -2875,12 +2915,23 @@ impl WindowView {
             }
             _ => None,
         };
+        let positions = match h {
+            PaneHandle::Positions(p) => {
+                let v = p.read(cx);
+                Some(PositionsMenu {
+                    list: v.list(),
+                    orders: v.order_count(),
+                })
+            }
+            _ => None,
+        };
         PaneMenu {
             kind,
             link,
             chart,
             dom,
             journal,
+            positions,
             pnl: pnl_mode(cx),
             linked_dom: tabstate::kind_shown(&leaves, tab.focused, PaneKind::Dom),
             linked_tape: tabstate::kind_shown(&leaves, tab.focused, PaneKind::Tape),
@@ -4286,9 +4337,23 @@ impl WindowView {
             );
             return true;
         }
-        if m.order {
+        if m.order
+            && let Some(PaneHandle::Positions(p)) = self.tab().focused_handle().cloned()
+        {
+            // The first order row's menu, once the list has one.
+            if p.read(cx).list() != crate::wsdoc::PositionsList::Orders {
+                shot_menu_failed("`order` on a positions pane needs its Orders list");
+            }
+            let Some(o) = p.read(cx).first_order_object() else {
+                return false;
+            };
+            self.show_menu(
+                Menu::new(at, crate::pane_menu::object_items(&o)).unselected(),
+                cx,
+            );
+        } else if m.order {
             let Some(PaneHandle::Chart(chart)) = self.tab().focused_handle().cloned() else {
-                shot_menu_failed("`order` needs a focused chart");
+                shot_menu_failed("`order` needs a focused chart or positions pane");
             };
             let mode = pnl_mode(cx);
             let Some(o) = chart.read(cx).first_order_object(mode) else {

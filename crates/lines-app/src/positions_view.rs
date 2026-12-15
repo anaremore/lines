@@ -1,7 +1,10 @@
-//! The Positions pane: every open position on every account (`positions.rs` builds the rows).
-//! A row's Flatten and the header's Flatten all are the DOM's own Flatten for the listed
-//! account and contract, behind the same second-press guard; Flatten all asks first. A
-//! Flatten that can't close is said in the header, as the DOM and the chain say it. A click on
+//! The Positions pane: every open position on every account, or (its header's other tab) every
+//! working, pending, held and unresolved order (`positions.rs` builds the rows). A row's Flatten
+//! and the header's Flatten all are the DOM's own Flatten for the listed account and contract,
+//! behind the same second-press guard; Flatten all asks first. An order row's Cancel (also its
+//! right-click menu's) and the header's Cancel all are the DOM's own cancel for each listed
+//! order, behind the same guards; Cancel all asks first. A Flatten that can't close, or a
+//! cancel the core refuses, is said in the header, as the DOM and the chain say it. A click on
 //! a row switches the pane's link group to it. Built from the trading cache's revisions, never
 //! the market's, and once a second for a P&L going stale.
 
@@ -20,10 +23,10 @@ use lines_trading::{AccountId, CommandId, OrderId, Role, Source};
 use crate::feeds::PaneFeed;
 use crate::pane::{self, FeedChanged, Pane, PaneCommon};
 use crate::pnl;
-use crate::positions::{self as model, Col, Row};
+use crate::positions::{self as model, Col, List, OrderCol, OrderRow, OrderStatus, Row};
 use crate::theme::Theme;
 use crate::trading::{TradeCache, Trading};
-use crate::wsdoc::PaneDoc;
+use crate::wsdoc::{PaneDoc, PositionsState};
 
 const MIN_HIT: f32 = 20.0;
 const ROW_H: f32 = 22.0;
@@ -35,6 +38,9 @@ struct Asked {
     id: CommandId,
     label: String,
     at: Instant,
+    /// A cancel's order: refused because it already ended (an entry's cancel took its held
+    /// exits with it), it isn't said.
+    order: Option<OrderId>,
 }
 
 /// A Flatten's market order, watched until it closes or ends without closing.
@@ -73,6 +79,16 @@ pub struct PositionsView {
     paper: Vec<AccountId>,
     /// A row's Flatten waits for the pointer after the rows move.
     press_guard: model::PressGuard,
+    /// Which list the pane shows (saved with the workspace).
+    list: List,
+    /// Every open and unresolved order of the listed accounts.
+    orders: Vec<OrderRow>,
+    /// Cancel all asked; waiting for the answer.
+    cancel_confirm: bool,
+    /// A row's Cancel waits for the pointer after the order rows move.
+    order_guard: model::PressGuard<OrderId>,
+    /// The order row the last right click was on, for its menu (once).
+    menu_object: Option<crate::pane_menu::MenuObject>,
 }
 
 impl EventEmitter<FeedChanged> for PositionsView {}
@@ -94,7 +110,9 @@ impl Pane for PositionsView {
         &self.focus
     }
 
-    fn save_state(&self, _: &mut PaneDoc) {}
+    fn save_state(&self, doc: &mut PaneDoc) {
+        doc.positions = (!self.list.is_positions()).then_some(PositionsState { list: self.list });
+    }
 
     fn seen_revision(&mut self) -> &mut u64 {
         &mut self.seen_revision
@@ -143,6 +161,66 @@ impl PositionsView {
             read_only: Vec::new(),
             paper: Vec::new(),
             press_guard: model::PressGuard::default(),
+            list: List::Positions,
+            orders: Vec::new(),
+            cancel_confirm: false,
+            order_guard: model::PressGuard::default(),
+            menu_object: None,
+        }
+    }
+
+    /// A saved pane's list.
+    pub fn restore(&mut self, s: &PositionsState) {
+        self.list = s.list;
+    }
+
+    pub fn list(&self) -> List {
+        self.list
+    }
+
+    /// Show positions or working orders (the header's tabs, the pane menu, the palette).
+    pub fn set_list(&mut self, list: List, cx: &mut Context<Self>) {
+        if self.list != list {
+            self.list = list;
+            self.confirm = false;
+            self.cancel_confirm = false;
+            // The note stays: a Flatten that couldn't close is still said on either list.
+            self.seen_revision = u64::MAX;
+        }
+        cx.notify();
+    }
+
+    /// How many orders the Orders tab lists.
+    pub fn order_count(&self) -> usize {
+        self.orders.len()
+    }
+
+    /// The order row the last right click was on, for its menu (once).
+    pub fn take_menu_object(&mut self) -> Option<crate::pane_menu::MenuObject> {
+        self.menu_object.take()
+    }
+
+    /// An order row menu's Cancel (`crate::pane_menu::object_items`).
+    pub fn order_command(&mut self, c: crate::commands::OrderCmd, cx: &mut Context<Self>) {
+        if let crate::commands::OrderCmd::Cancel(id) = c {
+            match self.orders.iter().find(|r| r.id.0 == id).cloned() {
+                Some(r) => self.cancel(std::slice::from_ref(&r), cx),
+                None => self.note = Some("That order is no longer open".to_owned()),
+            }
+            cx.notify();
+        }
+    }
+
+    /// The screenshot's order menu (`--context-menu order`): the first order row's.
+    pub fn first_order_object(&self) -> Option<crate::pane_menu::MenuObject> {
+        self.orders.first().map(|r| self.order_object(r))
+    }
+
+    fn order_object(&self, r: &OrderRow) -> crate::pane_menu::MenuObject {
+        crate::pane_menu::MenuObject::ListedOrder {
+            id: r.id.0,
+            title: Self::order_label(r),
+            off: self.cancel_reason(r),
         }
     }
 
@@ -160,6 +238,7 @@ impl PositionsView {
     fn refresh(&mut self, cx: &gpui::App) -> bool {
         let Some(t) = Trading::try_global(cx) else {
             self.rows.clear();
+            self.orders.clear();
             return true;
         };
         let infos = t.accounts();
@@ -185,11 +264,25 @@ impl PositionsView {
         };
         self.rows = model::rows(&st, &self.accounts, self.filter.as_ref());
         self.press_guard.see(&self.rows);
+        let orders = model::order_rows(&st, &self.accounts, self.filter.as_ref());
+        // Cancel all's question is about the orders it counted: a list that changed under it
+        // asks again rather than cancel one that came in since.
+        if self.cancel_confirm && !model::same_orders(&self.orders, &orders) {
+            self.cancel_confirm = false;
+        }
+        self.orders = orders;
+        self.order_guard.see_orders(&self.orders);
         let mut notes = Vec::new();
         let mut watch = Vec::new();
         self.asked.retain(|a| match st.result(a.id) {
             Some(Err(e)) => {
-                notes.push(format!("{}: {}", a.label, e.message));
+                let ended = a
+                    .order
+                    .and_then(|id| st.order(id))
+                    .is_some_and(|o| o.state.is_terminal());
+                if !ended {
+                    notes.push(format!("{}: {}", a.label, e.message));
+                }
                 false
             }
             Some(Ok(ids)) => {
@@ -311,13 +404,81 @@ impl PositionsView {
                 id,
                 label: Self::label(r),
                 at: Instant::now(),
+                order: None,
+            });
+        }
+    }
+
+    /// Why a row's Cancel can't cancel it here (`None`: it can): a read-only account, or an
+    /// unresolved order (no known state to cancel).
+    fn cancel_reason(&self, r: &OrderRow) -> Option<String> {
+        if let Some((_, why)) = self.read_only.iter().find(|(a, _)| *a == r.account) {
+            return Some(why.clone());
+        }
+        model::cancel_off(r).map(str::to_owned)
+    }
+
+    /// `▲ Buy limit 2 @ 6010.00 · ESZ6 · Paper`: what a note names.
+    fn order_label(r: &OrderRow) -> String {
+        let product = lines_feed::catalog::get(r.contract.product);
+        format!("{} · {}", model::order_title(r, product.as_ref()), r.name)
+    }
+
+    /// Each order's own cancel, as the DOM sends it; what can't be canceled here is left and
+    /// said, and an order that ended since it was drawn sends nothing.
+    fn cancel(&mut self, rows: &[OrderRow], cx: &mut Context<Self>) {
+        let Some(t) = Trading::try_global(cx) else {
+            self.note = Some("trading isn't running".to_owned());
+            return;
+        };
+        let open: Vec<OrderRow> = match t.cache.try_read() {
+            Some(st) => rows
+                .iter()
+                .filter(|r| {
+                    r.status == OrderStatus::Unresolved
+                        || st.order(r.id).is_some_and(|o| o.is_open())
+                })
+                .cloned()
+                .collect(),
+            None => rows.to_vec(),
+        };
+        let (open, off): (Vec<OrderRow>, Vec<OrderRow>) = open
+            .into_iter()
+            .partition(|r| self.cancel_reason(r).is_none());
+        if let Some(r) = off.first() {
+            let why = self.cancel_reason(r).unwrap_or_default();
+            let same = off
+                .iter()
+                .all(|o| self.cancel_reason(o).as_ref() == Some(&why));
+            self.note = Some(match off.len() {
+                1 => format!("{}: {why}", Self::order_label(r)),
+                n if same => format!("{n} orders not canceled: {why}"),
+                n => format!("{n} orders not canceled: each row's Cancel off says why"),
+            });
+        }
+        if open.is_empty() {
+            if off.is_empty() {
+                self.note = Some(match rows {
+                    [r] => format!("{}: no longer open", Self::order_label(r)),
+                    _ => "No working orders to cancel".to_owned(),
+                });
+            }
+            return;
+        }
+        for (r, cmd) in open.iter().zip(model::cancel_all(&open)) {
+            let id = t.submit(Source::Dom, Instant::now(), cmd);
+            self.asked.push(Asked {
+                id,
+                label: Self::order_label(r),
+                at: Instant::now(),
+                order: Some(r.id),
             });
         }
     }
 
     /// The link group goes to the row: a future's contract, an option's underlying.
-    fn switch_to(&mut self, row: &Row, cx: &mut Context<Self>) {
-        let target = model::target_of(row.contract);
+    fn switch_to(&mut self, contract: ContractKey, cx: &mut Context<Self>) {
+        let target = model::target_of(contract);
         match crate::sources::retarget(&self.feed, target, cx) {
             Ok(feed) => {
                 self.set_feed(feed.clone(), cx);
@@ -417,6 +578,133 @@ impl PositionsView {
             .into_any_element()
     }
 
+    /// Cancel all, or its question, as Flatten all: each listed order's own cancel.
+    fn cancel_all(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        if !self.cancel_confirm {
+            return self
+                .button("positions-cancel-all".into(), "Cancel all")
+                .border_color(t.axis_line)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        // A popover open anywhere: this press only closes it.
+                        if crate::popover::press_closes_popover(cx) {
+                            cx.notify();
+                            return;
+                        }
+                        if this.guarded(ev) && !this.orders.is_empty() {
+                            this.cancel_confirm = true;
+                            // The question's buttons appear under the pointer: a double-click's
+                            // second press lands on one, and must not answer it.
+                            crate::popover::mark_moved_under_pointer();
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element();
+        }
+        div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .items_center()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(model::cancel_prompt(count)),
+            )
+            .child(
+                self.button("positions-cancel-yes".into(), "Cancel orders")
+                    .border_color(t.destructive)
+                    .text_color(t.destructive)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if crate::popover::press_closes_popover(cx) {
+                                cx.notify();
+                                return;
+                            }
+                            if ev.click_count > 1 {
+                                this.note =
+                                    Some("Press Cancel orders once to cancel them".to_owned());
+                            } else if this.guarded(ev) {
+                                this.cancel_confirm = false;
+                                let rows = this.orders.clone();
+                                this.cancel(&rows, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                self.button("positions-cancel-no".into(), "Keep")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_confirm = false;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The header's tabs: `Positions 3` and `Orders 4`, the one shown on the selected fill with
+    /// an accent edge.
+    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let tab = |list: List, n: usize| {
+            let on = self.list == list;
+            div()
+                .id(SharedString::from(match list {
+                    List::Positions => "positions-tab-positions",
+                    List::Orders => "positions-tab-orders",
+                }))
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .h(crate::zoom::hit(MIN_HIT))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .cursor_pointer()
+                .map(|d| {
+                    if on {
+                        d.bg(t.element_selected)
+                            .border_color(t.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        d.border_color(t.control_edge)
+                            .hover(|s| s.bg(t.element_hover))
+                    }
+                })
+                .child(model::tab_label(list, n))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if crate::popover::press_closes_popover(cx) {
+                            cx.notify();
+                            return;
+                        }
+                        this.set_list(list, cx);
+                    }),
+                )
+        };
+        div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .flex_shrink_0()
+            .child(tab(List::Positions, self.rows.len()))
+            .child(tab(List::Orders, self.orders.len()))
+    }
+
     /// The account filter: `All accounts ▾`, or one account's name.
     fn filter_chip(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
@@ -465,6 +753,7 @@ impl PositionsView {
                             this.filter = pick.clone();
                             this.filter_open = false;
                             this.confirm = false;
+                            this.cancel_confirm = false;
                             this.seen_revision = u64::MAX;
                             cx.notify();
                         }),
@@ -509,13 +798,34 @@ impl PositionsView {
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        // Flatten all's count: what it can close here (a row whose Flatten is off isn't asked).
-        let count = self
-            .rows
-            .iter()
-            .filter(|r| self.off_reason(r).is_none())
-            .count();
-        let badge = model::header_badge(&self.accounts, &self.rows, self.filter.as_ref());
+        let orders = self.list == List::Orders;
+        // Flatten all's count: what it can close here (a row whose Flatten is off isn't asked);
+        // Cancel all's: what it can cancel here.
+        let count = if orders {
+            self.orders
+                .iter()
+                .filter(|r| self.cancel_reason(r).is_none())
+                .count()
+        } else {
+            self.rows
+                .iter()
+                .filter(|r| self.off_reason(r).is_none())
+                .count()
+        };
+        let badge = if orders {
+            model::header_badge_of(
+                &self.accounts,
+                self.orders.iter().map(|r| r.badge),
+                self.filter.as_ref(),
+            )
+        } else {
+            model::header_badge(&self.accounts, &self.rows, self.filter.as_ref())
+        };
+        let asking = if orders {
+            self.cancel_confirm
+        } else {
+            self.confirm
+        };
         div()
             .flex()
             .flex_row()
@@ -542,7 +852,7 @@ impl PositionsView {
                             .min_w_0()
                             .overflow_hidden()
                             .children(pane::link_chip(self.common.link, &t))
-                            .child(div().flex_shrink_0().child("Positions"))
+                            .child(self.tabs(cx))
                             .children(badge.map(|b| {
                                 div()
                                     .flex_shrink_0()
@@ -558,10 +868,14 @@ impl PositionsView {
                                 div().min_w_0().truncate().text_color(t.text_main).child(n)
                             })),
                     )
-                    // Present while anything it can close is listed, so it never appears under a pointer
-                    // mid-run of presses that had nothing to act on.
-                    .when(count > 0 || self.confirm, |d| {
-                        d.child(self.flatten_all(count, cx))
+                    // Present while anything it can act on is listed, so it never appears under
+                    // a pointer mid-run of presses that had nothing to act on.
+                    .when(count > 0 || asking, |d| {
+                        if orders {
+                            d.child(self.cancel_all(count, cx))
+                        } else {
+                            d.child(self.flatten_all(count, cx))
+                        }
                     }),
             )
     }
@@ -573,11 +887,282 @@ impl PositionsView {
             .px_1()
             .overflow_hidden()
             .whitespace_nowrap();
-        if col.right() {
-            d.flex().justify_end()
-        } else {
-            d
+        if col.right() { Self::number(d) } else { d }
+    }
+
+    /// A number column: right-aligned Plex Mono (docs/design.md §4, §5).
+    fn number(d: gpui::Div) -> gpui::Div {
+        d.flex().justify_end().font_family(crate::fonts::MONO)
+    }
+
+    fn order_cell(col: OrderCol) -> gpui::Div {
+        let d = div()
+            .flex_shrink_0()
+            .w(crate::zoom::ui(col.width()))
+            .px_1()
+            .overflow_hidden()
+            .whitespace_nowrap();
+        if col.right() { Self::number(d) } else { d }
+    }
+
+    fn order_titles(&self, cols: &[OrderCol]) -> impl IntoElement {
+        let t = self.theme;
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .h(crate::zoom::ui(ROW_H))
+            .items_center()
+            .px_1()
+            .text_color(t.text_dim)
+            .border_b_1()
+            .border_color(t.grid);
+        for &c in cols {
+            if c == OrderCol::Cancel {
+                row = row.child(div().flex_1());
+            }
+            row = row.child(
+                Self::order_cell(c)
+                    .font_family(crate::fonts::ui_family())
+                    .child(c.title()),
+            );
         }
+        row
+    }
+
+    /// The state as a word on its own look (docs/design.md §3): working filled, part-filled
+    /// half filled, pending outlined, held dashed, unresolved outlined in the warning color.
+    fn status_chip(&self, s: OrderStatus) -> gpui::Div {
+        let t = self.theme;
+        let chip = div()
+            .relative()
+            .flex()
+            .items_center()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .overflow_hidden();
+        let chip = match s {
+            OrderStatus::Working => chip
+                .bg(t.element_selected)
+                .border_color(t.control_edge)
+                .text_color(t.text_main),
+            OrderStatus::PartFilled => chip
+                .border_color(t.control_edge)
+                .text_color(t.text_main)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(gpui::relative(0.5))
+                        .bg(t.element_selected),
+                ),
+            OrderStatus::Pending => chip.border_color(t.control_edge).text_color(t.text_dim),
+            // 2 px, as a dimmed control's dash: it reads as dashed at DPI 1.0.
+            OrderStatus::Held => chip
+                .border_2()
+                .border_dashed()
+                .border_color(t.border_disabled)
+                .text_color(t.text_dim),
+            OrderStatus::Unresolved => chip.border_color(t.warn).text_color(t.text_main),
+        };
+        chip.child(div().relative().child(s.word()))
+    }
+
+    fn order_row_el(
+        &self,
+        n: usize,
+        cols: &[OrderCol],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let r = self.orders[n].clone();
+        let product = lines_feed::catalog::get(r.contract.product);
+        let side_color = match r.side {
+            lines_trading::Side::Buy => t.up,
+            lines_trading::Side::Sell => t.down,
+        };
+        let mut el = div()
+            .id(SharedString::from(format!("order-{n}")))
+            .flex()
+            .flex_row()
+            .h(crate::zoom::ui(ROW_H))
+            .items_center()
+            .px_1()
+            .border_b_1()
+            .border_color(t.grid)
+            .cursor_pointer()
+            // As the position rows: raised to the panel (the side's up/down is AA there).
+            .hover(|s| s.bg(t.panel));
+        let side_shown = cols.contains(&OrderCol::Side);
+        // Account dropped while the listed kinds differ: the row's kind stays, by its symbol.
+        let kind_badge =
+            !cols.contains(&OrderCol::Account) && self.orders.iter().any(|o| o.badge != r.badge);
+        let badge = |b: &'static str| {
+            div()
+                .flex_shrink_0()
+                .px_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(t.control_edge)
+                .text_size(crate::zoom::ui(10.0))
+                .text_color(t.text_main)
+                .child(b)
+        };
+        for &c in cols {
+            if c == OrderCol::Cancel {
+                el = el.child(div().flex_1());
+            }
+            el = el.child(match c {
+                OrderCol::Symbol => {
+                    let mut name = String::new();
+                    if let Some(p) = &product {
+                        name.push_str(r.contract.label(p).as_str());
+                    }
+                    Self::order_cell(c)
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .when(kind_badge, |d| d.child(badge(r.badge)))
+                        .child(div().min_w_0().truncate().child(name))
+                }
+                OrderCol::Account => Self::order_cell(c)
+                    .flex()
+                    .gap_1()
+                    .items_center()
+                    .child(badge(r.badge))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.text_dim)
+                            .child(r.name.clone()),
+                    ),
+                OrderCol::Side => Self::order_cell(c)
+                    .text_color(side_color)
+                    .child(model::order_side_word(r.side)),
+                OrderCol::Type => {
+                    let mut role = String::new();
+                    let _ = model::write_role(&mut role, &r);
+                    Self::order_cell(c)
+                        .flex()
+                        .gap_1()
+                        .child(model::kind_word(&r.kind))
+                        .when(!role.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.text_dim)
+                                    .child(role),
+                            )
+                        })
+                }
+                OrderCol::Qty => {
+                    let mut q = String::new();
+                    let _ = model::write_order_qty(&mut q, &r, product.as_ref());
+                    Self::order_cell(c)
+                        .gap_1()
+                        // A dropped Side column: its shape stays, in the side's color.
+                        .when(!side_shown, |d| {
+                            d.child(
+                                div()
+                                    .font_family(crate::fonts::ui_family())
+                                    .text_color(side_color)
+                                    .child(model::side_glyph(r.side)),
+                            )
+                        })
+                        .child(q)
+                }
+                OrderCol::Price => {
+                    let mut p = String::new();
+                    let _ =
+                        model::write_order_price(&mut p, &r.kind, r.triggered, product.as_ref());
+                    if p.is_empty() {
+                        Self::order_cell(c)
+                            .font_family(crate::fonts::ui_family())
+                            .text_color(t.text_dim)
+                            .child("at market")
+                    } else {
+                        Self::order_cell(c).child(p)
+                    }
+                }
+                OrderCol::Status => Self::order_cell(c).child(self.status_chip(r.status)),
+                OrderCol::Cancel => {
+                    let row = r.clone();
+                    let off = self.cancel_reason(&r);
+                    let word = if off.is_some() {
+                        "Cancel off"
+                    } else {
+                        "Cancel"
+                    };
+                    Self::order_cell(c).flex().justify_end().child(
+                        self.button(SharedString::from(format!("order-cancel-{n}")), word)
+                            .when(off.is_some(), |b| b.text_color(t.text_dim))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if crate::popover::press_closes_popover(cx) {
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if let Some(why) = this.cancel_reason(&row) {
+                                        this.note =
+                                            Some(format!("{}: {why}", Self::order_label(&row)));
+                                    } else if !this.order_guard.may_press() {
+                                        // Said once; the next press is the trader's own.
+                                        this.order_guard.pointer_moved();
+                                        this.note = Some(ROWS_MOVED.to_owned());
+                                    } else if this.guarded(ev) {
+                                        this.cancel(std::slice::from_ref(&row), cx);
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                }
+            });
+        }
+        let row = r.clone();
+        let menu_row = r.clone();
+        el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.focus.focus(window, cx);
+                if ev.click_count <= 1 {
+                    this.switch_to(row.contract, cx);
+                }
+                cx.notify();
+            }),
+        )
+        // The order's own menu (docs/design.md §6 Menus rule 5); the pane's container opens it.
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _: &MouseDownEvent, _, _| {
+                this.menu_object = Some(this.order_object(&menu_row));
+            }),
+        )
+    }
+
+    /// `4 orders`, under the Symbol column.
+    fn order_total_row(&self, cols: &[OrderCol]) -> impl IntoElement {
+        let t = self.theme;
+        let mut el = div()
+            .flex()
+            .flex_row()
+            .h(crate::zoom::ui(ROW_H))
+            .items_center()
+            .px_1()
+            .border_t_1()
+            .border_color(t.axis_line)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.text_main);
+        if let Some(&c) = cols.first() {
+            el = el.child(Self::order_cell(c).child(model::order_count_words(self.orders.len())));
+        }
+        el
     }
 
     fn titles(&self, cols: &[Col]) -> impl IntoElement {
@@ -595,7 +1180,11 @@ impl PositionsView {
             if c == Col::Flatten {
                 row = row.child(div().flex_1());
             }
-            row = row.child(Self::cell(c).child(c.title()));
+            row = row.child(
+                Self::cell(c)
+                    .font_family(crate::fonts::ui_family())
+                    .child(c.title()),
+            );
         }
         row
     }
@@ -612,7 +1201,10 @@ impl PositionsView {
     ) -> gpui::Div {
         let t = self.theme;
         if money && !priced {
-            return Self::cell(col).text_color(t.text_dim).child("no price");
+            return Self::cell(col)
+                .font_family(crate::fonts::ui_family())
+                .text_color(t.text_dim)
+                .child("no price");
         }
         let mut s = String::new();
         if money {
@@ -628,7 +1220,9 @@ impl PositionsView {
         Self::cell(col)
             .gap_1()
             .text_color(color)
-            .when(stale && money, |d| d.child("stale"))
+            .when(stale && money, |d| {
+                d.child(div().font_family(crate::fonts::ui_family()).child("stale"))
+            })
             .child(s)
     }
 
@@ -772,7 +1366,7 @@ impl PositionsView {
                 this.focus.focus(window, cx);
                 // A double-click's second press does nothing more.
                 if ev.click_count <= 1 {
-                    this.switch_to(&row, cx);
+                    this.switch_to(row.contract, cx);
                 }
                 cx.notify();
             }),
@@ -818,6 +1412,49 @@ impl PositionsView {
     }
 }
 
+impl PositionsView {
+    /// The Orders list: titles, a row per order, the count; or "No working orders".
+    fn orders_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        if self.orders.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(t.text_dim)
+                .child("No working orders")
+                .into_any_element();
+        }
+        // Not measured yet (the first frame): every column, until the width is known.
+        let cols = if self.width > 0.0 {
+            model::order_cols_at(
+                self.width,
+                crate::zoom::get(),
+                model::many_accounts(&self.orders),
+            )
+        } else {
+            OrderCol::ALL.to_vec()
+        };
+        let rows: Vec<_> = (0..self.orders.len())
+            .map(|n| self.order_row_el(n, &cols, cx).into_any_element())
+            .collect();
+        div()
+            .id("orders-table")
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|this, _: &gpui::MouseMoveEvent, _, _| {
+                this.order_guard.pointer_moved();
+            }))
+            .child(self.order_titles(&cols))
+            .children(rows)
+            .child(self.order_total_row(&cols))
+            .into_any_element()
+    }
+}
+
 impl Render for PositionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.refresh(cx) {
@@ -834,6 +1471,10 @@ impl Render for PositionsView {
         if !self.rows.iter().any(|r| self.off_reason(r).is_none()) {
             self.confirm = false;
         }
+        // Nothing left that Cancel all could cancel: its question goes.
+        if !self.orders.iter().any(|r| self.cancel_reason(r).is_none()) {
+            self.cancel_confirm = false;
+        }
         // Not measured yet (the first frame): every column, until the width is known.
         let cols = if self.width > 0.0 {
             // Fitted at the UI zoom (the columns are drawn at it).
@@ -841,7 +1482,9 @@ impl Render for PositionsView {
         } else {
             Col::ALL.to_vec()
         };
-        let body = if self.rows.is_empty() {
+        let body = if self.list == List::Orders {
+            self.orders_body(cx)
+        } else if self.rows.is_empty() {
             div()
                 .flex_1()
                 .flex()
@@ -878,9 +1521,13 @@ impl Render for PositionsView {
                         if (v.width - w).abs() > 0.5 {
                             let before = v.width;
                             v.width = w;
+                            let z = crate::zoom::get();
                             if before <= 0.0
-                                || model::shown_at(before, crate::zoom::get())
-                                    != model::shown_at(w, crate::zoom::get())
+                                || model::shown_at(before, z) != model::shown_at(w, z)
+                                || model::order_cols_at(before, z, true)
+                                    != model::order_cols_at(w, z, true)
+                                || model::order_cols_at(before, z, false)
+                                    != model::order_cols_at(w, z, false)
                             {
                                 // Other columns fit: drawn again with them.
                                 v.seen_revision = u64::MAX;

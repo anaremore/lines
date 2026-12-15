@@ -1,14 +1,19 @@
 //! The Positions pane's content, without GPUI: every open position on every account, what it
-//! is worth now, its exits, which columns fit, and what its Flatten sends. The core decides
-//! everything; the money here is the core's own (`PositionView::unrealised`), so nothing is
-//! computed twice. The last price is read back from that P&L, for display.
+//! is worth now, its exits, which columns fit, and what its Flatten sends; and its other list,
+//! every working, pending, held and unresolved order, with what its Cancel sends. The core
+//! decides everything; the money here is the core's own (`PositionView::unrealised`), so
+//! nothing is computed twice. The last price is read back from that P&L, for display.
 
 use std::fmt::Write;
 
-use lines_core::{ContractKey, Price, Product, UtcMillis};
+use lines_core::{ContractKey, Price, Product, Qty, UtcMillis};
 use lines_trading::trigger::{TriggerKind, TriggerView};
 use lines_trading::types::ContractSpec;
-use lines_trading::{AccountId, Command, Money, Order, OrderId, OrderState, PositionView, Role};
+use lines_trading::{
+    AccountId, Command, Money, Order, OrderId, OrderKind, OrderState, PositionView, Role, Side,
+};
+
+pub use crate::wsdoc::PositionsList as List;
 
 /// One open position, as the pane shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -160,7 +165,16 @@ pub fn header_badge(
     rows: &[Row],
     filter: Option<&AccountId>,
 ) -> Option<String> {
-    let mut kinds: Vec<&str> = rows.iter().map(|r| r.badge).collect();
+    header_badge_of(accounts, rows.iter().map(|r| r.badge), filter)
+}
+
+/// [`header_badge`] from the listed rows' badges (positions' or orders').
+pub fn header_badge_of(
+    accounts: &[Listed],
+    badges: impl Iterator<Item = &'static str>,
+    filter: Option<&AccountId>,
+) -> Option<String> {
+    let mut kinds: Vec<&str> = badges.collect();
     kinds.sort_by_key(|b| rank(b));
     kinds.dedup();
     if !kinds.is_empty() {
@@ -226,22 +240,41 @@ pub fn flatten_outcome(state: &OrderState, open: bool, replaced: bool) -> Option
     }
 }
 
-/// A press on a row's Flatten counts only once the pointer has moved since the rows last
-/// changed: a row that closes or comes in slides the others, and a still pointer would be over
-/// another position than the one it was aimed at.
-#[derive(Clone, Debug, Default)]
-pub struct PressGuard {
-    rows: Vec<(AccountId, ContractKey)>,
+/// A press on a row's Flatten (or Cancel) counts only once the pointer has moved since the
+/// rows last changed: a row that closes or comes in slides the others, and a still pointer
+/// would be over another position (or order) than the one it was aimed at.
+#[derive(Clone, Debug)]
+pub struct PressGuard<K = (AccountId, ContractKey)> {
+    rows: Vec<K>,
     changed: bool,
+}
+
+impl<K> Default for PressGuard<K> {
+    fn default() -> Self {
+        PressGuard {
+            rows: Vec::new(),
+            changed: false,
+        }
+    }
 }
 
 impl PressGuard {
     /// The rows as they stand, each render.
     pub fn see(&mut self, rows: &[Row]) {
-        let now: Vec<_> = rows
-            .iter()
-            .map(|r| (r.account.clone(), r.contract))
-            .collect();
+        self.see_keys(rows.iter().map(|r| (r.account.clone(), r.contract)));
+    }
+}
+
+impl PressGuard<OrderId> {
+    /// The order rows as they stand, each render.
+    pub fn see_orders(&mut self, rows: &[OrderRow]) {
+        self.see_keys(rows.iter().map(|r| r.id));
+    }
+}
+
+impl<K: PartialEq> PressGuard<K> {
+    fn see_keys(&mut self, now: impl Iterator<Item = K>) {
+        let now: Vec<K> = now.collect();
         if now != self.rows {
             self.rows = now;
             self.changed = true;
@@ -442,6 +475,403 @@ pub fn shown(width: f32) -> Vec<Col> {
     let mut cols = Col::ALL.to_vec();
     let total = |cols: &[Col]| cols.iter().map(|c| c.width()).sum::<f32>();
     for d in DROP {
+        if total(&cols) <= width {
+            break;
+        }
+        cols.retain(|c| *c != d);
+    }
+    cols
+}
+
+// ---- working orders ----------------------------------------------------------------------
+
+/// An order's state, as the Orders list says it (docs/design.md §3: a word and a look each,
+/// never borrowed from another).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OrderStatus {
+    /// Sent, not acknowledged.
+    Pending,
+    /// Acknowledged but not active: a bracket exit waiting for its entry to fill.
+    Held,
+    Working,
+    /// Part of it has filled; the rest works.
+    PartFilled,
+    /// Sent with no known outcome (the app stopped or reconnected before the broker answered):
+    /// never shown as working, and never cancelled from here.
+    Unresolved,
+}
+
+impl OrderStatus {
+    /// The status of an order the list shows; `None` for a finished one.
+    pub fn of(o: &Order) -> Option<OrderStatus> {
+        let s = match o.state {
+            OrderState::Submitted => OrderStatus::Pending,
+            OrderState::Acked => OrderStatus::Held,
+            OrderState::Working => OrderStatus::Working,
+            OrderState::PartiallyFilled => OrderStatus::PartFilled,
+            OrderState::Unresolved => OrderStatus::Unresolved,
+            OrderState::Filled | OrderState::Cancelled | OrderState::Rejected { .. } => {
+                return None;
+            }
+        };
+        // A bracket exit with nothing left to close is inactive at the broker (as the DOM
+        // draws it): held.
+        Some(if o.remaining().0 == 0 && s != OrderStatus::Unresolved {
+            OrderStatus::Held
+        } else {
+            s
+        })
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            OrderStatus::Pending => "Pending",
+            OrderStatus::Held => "Held",
+            OrderStatus::Working => "Working",
+            OrderStatus::PartFilled => "Part-filled",
+            OrderStatus::Unresolved => "Unresolved",
+        }
+    }
+}
+
+/// One open order, as the Orders list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderRow {
+    pub id: OrderId,
+    pub account: AccountId,
+    pub name: String,
+    pub badge: &'static str,
+    pub contract: ContractKey,
+    pub side: Side,
+    pub kind: OrderKind,
+    pub role: Role,
+    pub reduce_only: bool,
+    /// One leg of a one-cancels-other pair.
+    pub oco: bool,
+    /// A stop-limit that has triggered (rests at its limit).
+    pub triggered: bool,
+    pub qty: Qty,
+    pub filled: Qty,
+    pub status: OrderStatus,
+}
+
+/// The Orders list from the trading state: every open and unresolved order of the listed
+/// accounts (one, with a filter), the most real accounts first, then by contract, then in the
+/// order they were sent.
+pub fn order_rows(
+    st: &crate::trading::TradeState,
+    accounts: &[Listed],
+    filter: Option<&AccountId>,
+) -> Vec<OrderRow> {
+    let mut out = Vec::new();
+    let listed = |a: &AccountId| {
+        if filter.is_some_and(|f| f != a) {
+            return None;
+        }
+        accounts
+            .iter()
+            .filter(|(x, _, _)| x == a)
+            .min_by_key(|(_, b, _)| rank(b))
+    };
+    for o in st.all_open_orders().chain(st.all_unresolved_orders()) {
+        if let Some((_, badge, name)) = listed(&o.account)
+            && let Some(r) = order_row(o, badge, name.as_str())
+        {
+            out.push(r);
+        }
+    }
+    out.sort_by(|a, b| {
+        rank(a.badge)
+            .cmp(&rank(b.badge))
+            .then(a.account.0.cmp(&b.account.0))
+            .then(a.contract.cmp(&b.contract))
+            .then(a.id.0.cmp(&b.id.0))
+    });
+    out.dedup_by_key(|r| r.id);
+    out
+}
+
+/// One order's row; `None` for a finished one.
+pub fn order_row(o: &Order, badge: &'static str, name: &str) -> Option<OrderRow> {
+    Some(OrderRow {
+        id: o.id,
+        account: o.account.clone(),
+        name: name.to_owned(),
+        badge,
+        contract: o.contract,
+        side: o.side,
+        kind: o.kind,
+        role: o.role,
+        reduce_only: o.reduce_only,
+        oco: o.oco.is_some(),
+        triggered: o.triggered,
+        qty: o.qty,
+        filled: o.filled,
+        status: OrderStatus::of(o)?,
+    })
+}
+
+/// `▲ Buy`, `▼ Sell`: the side in a shape and a word, never color alone.
+pub fn order_side_word(side: Side) -> &'static str {
+    match side {
+        Side::Buy => "▲ Buy",
+        Side::Sell => "▼ Sell",
+    }
+}
+
+/// The side's shape alone, for a Qty cell standing in for a dropped Side column.
+pub fn side_glyph(side: Side) -> &'static str {
+    match side {
+        Side::Buy => "▲",
+        Side::Sell => "▼",
+    }
+}
+
+/// `Market`, `Limit`, `Stop`, `Stop-limit`.
+pub fn kind_word(kind: &OrderKind) -> &'static str {
+    match kind {
+        OrderKind::Market => "Market",
+        OrderKind::Limit { .. } => "Limit",
+        OrderKind::Stop { .. } => "Stop",
+        OrderKind::StopLimit { .. } => "Stop-limit",
+    }
+}
+
+/// What the order is for, beside its type: a bracket's `Entry`, `Target` or `Stop loss`, a
+/// Flatten's order, a reduce-only `Exit`; and `OCO` on one leg of a pair. Empty for a plain
+/// order.
+pub fn write_role(out: &mut impl Write, r: &OrderRow) -> std::fmt::Result {
+    let role = match r.role {
+        Role::Entry => Some("Entry"),
+        Role::TakeProfit => Some("Target"),
+        Role::StopLoss => Some("Stop loss"),
+        Role::Flatten => Some("Flatten"),
+        Role::Single if r.reduce_only => Some("Exit"),
+        Role::Single => None,
+    };
+    let mut sep = "";
+    if let Some(w) = role {
+        out.write_str(w)?;
+        sep = " · ";
+    }
+    if r.oco {
+        write!(out, "{sep}OCO")?;
+    }
+    Ok(())
+}
+
+fn write_price(out: &mut impl Write, p: Price, product: Option<&Product>) -> std::fmt::Result {
+    match product {
+        Some(pr) => pr.price.write(p, out),
+        None => write!(out, "{}", p.0),
+    }
+}
+
+/// The order's price in the instrument's format: a limit's price, a stop's trigger, a
+/// stop-limit's trigger → limit (a triggered one rests at its limit: `→ 6011.00`); a market
+/// order has none.
+pub fn write_order_price(
+    out: &mut impl Write,
+    kind: &OrderKind,
+    triggered: bool,
+    product: Option<&Product>,
+) -> std::fmt::Result {
+    match *kind {
+        OrderKind::Market => Ok(()),
+        OrderKind::Limit { price } => write_price(out, price, product),
+        OrderKind::Stop { trigger } => write_price(out, trigger, product),
+        OrderKind::StopLimit { trigger, limit } => {
+            if !triggered {
+                write_price(out, trigger, product)?;
+                out.write_str(" ")?;
+            }
+            out.write_str("→ ")?;
+            write_price(out, limit, product)
+        }
+    }
+}
+
+/// What is left of it, and of how many once part has filled: `2`, `1/3`.
+pub fn write_order_qty(
+    out: &mut impl Write,
+    r: &OrderRow,
+    product: Option<&Product>,
+) -> std::fmt::Result {
+    let left = Qty((r.qty.0 - r.filled.0).max(0));
+    write_qty(out, left, product)?;
+    if r.filled.0 > 0 {
+        out.write_str("/")?;
+        write_qty(out, r.qty, product)?;
+    }
+    Ok(())
+}
+
+fn write_qty(out: &mut impl Write, q: Qty, product: Option<&Product>) -> std::fmt::Result {
+    match product {
+        Some(p) => p.qty.write(q, out),
+        None => write!(out, "{}", q.0),
+    }
+}
+
+/// An order's menu header, in the chart menu's words, and its contract: `▲ Buy limit 2 @
+/// 6010.00 · ESZ6`, `▼ Sell market 1 · ESZ6`.
+pub fn order_title(r: &OrderRow, product: Option<&Product>) -> String {
+    let mut s = String::new();
+    // The chart menu's word order: the side's shape and word, then the type.
+    let _ = write!(
+        s,
+        "{} {} ",
+        order_side_word(r.side),
+        kind_word(&r.kind).to_lowercase()
+    );
+    let _ = write_order_qty(&mut s, r, product);
+    if r.kind != OrderKind::Market {
+        s.push_str(" @ ");
+        let _ = write_order_price(&mut s, &r.kind, r.triggered, product);
+    }
+    if let Some(p) = product {
+        let _ = write!(s, " · {}", r.contract.label(p).as_str());
+    }
+    s
+}
+
+/// Why this list can't cancel the order (`None`: it can): an unresolved one has no known
+/// state to cancel.
+pub fn cancel_off(r: &OrderRow) -> Option<&'static str> {
+    (r.status == OrderStatus::Unresolved).then_some("no answer from the broker yet; check it there")
+}
+
+/// A row's Cancel: the DOM's and the chart's own cancel for that order.
+pub fn cancel(r: &OrderRow) -> Command {
+    Command::CancelOrder {
+        account: r.account.clone(),
+        order: r.id,
+    }
+}
+
+/// Cancel all: each listed order's own cancel, nothing else (an order sent since isn't
+/// touched).
+pub fn cancel_all(rows: &[OrderRow]) -> Vec<Command> {
+    rows.iter().map(cancel).collect()
+}
+
+/// Whether the rows list more than one account (the Orders columns keep Account then).
+pub fn many_accounts(rows: &[OrderRow]) -> bool {
+    rows.windows(2)
+        .any(|w| w[0].account != w[1].account || w[0].badge != w[1].badge)
+}
+
+/// Whether Cancel all's question still stands: it is about the orders it counted, so a list
+/// that changed under it (one came in, ended or moved) drops it rather than cancel one sent
+/// since.
+pub fn same_orders(asked: &[OrderRow], now: &[OrderRow]) -> bool {
+    asked.len() == now.len() && asked.iter().zip(now).all(|(a, b)| a.id == b.id)
+}
+
+/// `3 orders`, `1 order`.
+pub fn order_count_words(n: usize) -> String {
+    if n == 1 {
+        "1 order".to_owned()
+    } else {
+        format!("{n} orders")
+    }
+}
+
+/// Cancel all's question: `Cancel 3 orders?`.
+pub fn cancel_prompt(n: usize) -> String {
+    format!("Cancel {}?", order_count_words(n))
+}
+
+/// The header's tab for a list: `Positions 3`, `Orders 4`.
+pub fn tab_label(list: List, n: usize) -> String {
+    match list {
+        List::Positions => format!("Positions {n}"),
+        List::Orders => format!("Orders {n}"),
+    }
+}
+
+/// The Orders list's columns, left to right.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OrderCol {
+    Symbol,
+    Account,
+    Side,
+    Type,
+    Qty,
+    Price,
+    Status,
+    Cancel,
+}
+
+impl OrderCol {
+    pub const ALL: [OrderCol; 8] = [
+        OrderCol::Symbol,
+        OrderCol::Account,
+        OrderCol::Side,
+        OrderCol::Type,
+        OrderCol::Qty,
+        OrderCol::Price,
+        OrderCol::Status,
+        OrderCol::Cancel,
+    ];
+
+    /// Width, logical px. Price holds a stop-limit's two prices of a six-digit market
+    /// (`104250.00 → 104260.00`, 21 mono digits) with its padding, so no price is ever cut.
+    pub fn width(self) -> f32 {
+        match self {
+            OrderCol::Symbol => 132.0,
+            OrderCol::Account => 112.0,
+            OrderCol::Side => 64.0,
+            OrderCol::Type => 128.0,
+            OrderCol::Qty => 64.0,
+            OrderCol::Price => 160.0,
+            OrderCol::Status => 84.0,
+            OrderCol::Cancel => 64.0,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            OrderCol::Symbol => "Symbol",
+            OrderCol::Account => "Account",
+            OrderCol::Side => "Side",
+            OrderCol::Type => "Type",
+            OrderCol::Qty => "Qty",
+            OrderCol::Price => "Price",
+            OrderCol::Status => "Status",
+            OrderCol::Cancel => "",
+        }
+    }
+
+    /// Numbers sit right.
+    pub fn right(self) -> bool {
+        matches!(self, OrderCol::Qty | OrderCol::Price)
+    }
+}
+
+/// Which Orders columns go first when the pane is narrow. With one account listed, Account
+/// (the filter and the header name it); with several, Side first (its shape goes into the Qty
+/// cell, `▲ 2`), so each row keeps its account. Then the other of the two, then Type (when
+/// Account is gone and the listed kinds differ, the kind goes into the Symbol cell). Symbol,
+/// Qty, Price, Status and Cancel never go.
+fn order_drop(many_accounts: bool) -> [OrderCol; 3] {
+    if many_accounts {
+        [OrderCol::Side, OrderCol::Account, OrderCol::Type]
+    } else {
+        [OrderCol::Account, OrderCol::Side, OrderCol::Type]
+    }
+}
+
+/// The Orders columns a pane `width` px wide shows at UI zoom `zoom` (as [`shown_at`]), with
+/// orders of one account listed or of several.
+pub fn order_cols_at(width: f32, zoom: f32, many_accounts: bool) -> Vec<OrderCol> {
+    order_cols((width - 16.0) / zoom.max(0.01), many_accounts)
+}
+
+pub fn order_cols(width: f32, many_accounts: bool) -> Vec<OrderCol> {
+    let mut cols = OrderCol::ALL.to_vec();
+    let total = |cols: &[OrderCol]| cols.iter().map(|c| c.width()).sum::<f32>();
+    for d in order_drop(many_accounts) {
         if total(&cols) <= width {
             break;
         }
@@ -828,5 +1258,193 @@ mod tests {
             header_badge(&clash, &[], a1.as_ref()).as_deref(),
             Some("LIVE")
         );
+    }
+    fn an_order_row(id: u64, kind: OrderKind, state: OrderState) -> OrderRow {
+        let mut o = order(Role::Single, 600_000);
+        o.id = OrderId(id);
+        o.kind = kind;
+        o.state = state;
+        order_row(&o, "PAPER", "Paper").unwrap()
+    }
+
+    /// Each open state reads as its own word; finished orders aren't listed; a bracket exit
+    /// with nothing left to close reads held, as the DOM draws it.
+    #[test]
+    fn order_states_read_as_distinct_words() {
+        let mut o = order(Role::TakeProfit, 600_000);
+        let word = |o: &Order| OrderStatus::of(o).map(OrderStatus::word);
+        for (state, w) in [
+            (OrderState::Submitted, Some("Pending")),
+            (OrderState::Acked, Some("Held")),
+            (OrderState::Working, Some("Working")),
+            (OrderState::PartiallyFilled, Some("Part-filled")),
+            (OrderState::Unresolved, Some("Unresolved")),
+            (OrderState::Filled, None),
+            (OrderState::Cancelled, None),
+            (OrderState::Rejected { reason: "x".into() }, None),
+        ] {
+            o.state = state;
+            assert_eq!(word(&o), w);
+        }
+        o.state = OrderState::Working;
+        o.filled = o.qty;
+        assert_eq!(word(&o), Some("Held"), "nothing left to close");
+    }
+
+    /// Type, role, side, quantity and price as the list and the menu header write them.
+    #[test]
+    fn an_order_reads_by_type_role_side_qty_and_price() {
+        let es_p = catalog::get(catalog::ES).unwrap();
+        let mut r = an_order_row(
+            1,
+            OrderKind::Limit {
+                price: Price(601_000),
+            },
+            OrderState::Working,
+        );
+        r.side = Side::Buy;
+        r.qty = Qty(2);
+        assert_eq!(
+            order_title(&r, Some(&es_p)),
+            format!("▲ Buy limit 2 @ 6010.00 · {}", es().label(&es_p).as_str())
+        );
+        let role = |r: &OrderRow| {
+            let mut s = String::new();
+            write_role(&mut s, r).unwrap();
+            s
+        };
+        assert_eq!(role(&r), "");
+        r.role = Role::TakeProfit;
+        r.oco = true;
+        assert_eq!(role(&r), "Target · OCO");
+        r.role = Role::Single;
+        r.reduce_only = true;
+        r.oco = false;
+        assert_eq!(role(&r), "Exit");
+        // Part filled: what is left of how many.
+        r.qty = Qty(3);
+        r.filled = Qty(1);
+        let mut q = String::new();
+        write_order_qty(&mut q, &r, Some(&es_p)).unwrap();
+        assert_eq!(q, "2/3");
+        let price = |k: &OrderKind, trig: bool| {
+            let mut s = String::new();
+            write_order_price(&mut s, k, trig, Some(&es_p)).unwrap();
+            s
+        };
+        let sl = OrderKind::StopLimit {
+            trigger: Price(601_000),
+            limit: Price(601_100),
+        };
+        assert_eq!(price(&sl, false), "6010.00 → 6011.00");
+        assert_eq!(price(&sl, true), "→ 6011.00");
+        assert_eq!(price(&OrderKind::Market, false), "");
+        assert_eq!(kind_word(&sl), "Stop-limit");
+        let mut m = an_order_row(2, OrderKind::Market, OrderState::Submitted);
+        m.side = Side::Sell;
+        assert!(order_title(&m, Some(&es_p)).starts_with("▼ Sell market 1 · "));
+        assert_eq!(order_side_word(Side::Buy), "▲ Buy");
+        assert_eq!(order_side_word(Side::Sell), "▼ Sell");
+    }
+
+    /// A row's Cancel and Cancel all are each listed order's own cancel; an unresolved order
+    /// can't be canceled here and says why.
+    #[test]
+    fn cancel_and_cancel_all_cover_what_is_listed() {
+        let a = an_order_row(
+            5,
+            OrderKind::Stop {
+                trigger: Price(599_000),
+            },
+            OrderState::Working,
+        );
+        let b = an_order_row(6, OrderKind::Market, OrderState::Unresolved);
+        assert_eq!(
+            cancel(&a),
+            Command::CancelOrder {
+                account: AccountId::new("paper"),
+                order: OrderId(5),
+            }
+        );
+        assert_eq!(cancel_all(std::slice::from_ref(&a)), vec![cancel(&a)]);
+        assert!(cancel_all(&[]).is_empty());
+        assert_eq!(cancel_off(&a), None);
+        assert!(cancel_off(&b).is_some());
+        assert_eq!(cancel_prompt(1), "Cancel 1 order?");
+        assert_eq!(cancel_prompt(4), "Cancel 4 orders?");
+        assert_eq!(tab_label(List::Orders, 4), "Orders 4");
+        assert_eq!(tab_label(List::Positions, 0), "Positions 0");
+    }
+
+    /// A narrow pane drops Account then Side (one account), or Side then Account (several),
+    /// then Type; Symbol, Qty, Price, Status and Cancel stay. Fitted at the UI zoom.
+    #[test]
+    fn narrow_panes_drop_order_columns_least_needed_first() {
+        let full: f32 = OrderCol::ALL.iter().map(|c| c.width()).sum();
+        for many in [false, true] {
+            assert_eq!(order_cols(full, many), OrderCol::ALL.to_vec());
+        }
+        let one = order_cols(full - 1.0, false);
+        assert!(!one.contains(&OrderCol::Account) && one.contains(&OrderCol::Side));
+        let several = order_cols(full - 1.0, true);
+        assert!(several.contains(&OrderCol::Account) && !several.contains(&OrderCol::Side));
+        // A 760 px pane keeps the type (a stop never reads as a target), and with several
+        // accounts listed, each row's account.
+        let narrow = order_cols_at(760.0, 1.0, false);
+        assert!(narrow.contains(&OrderCol::Type) && narrow.contains(&OrderCol::Side));
+        let narrow = order_cols_at(760.0, 1.0, true);
+        assert!(narrow.contains(&OrderCol::Type) && narrow.contains(&OrderCol::Account));
+        let least = vec![
+            OrderCol::Symbol,
+            OrderCol::Qty,
+            OrderCol::Price,
+            OrderCol::Status,
+            OrderCol::Cancel,
+        ];
+        assert_eq!(order_cols(100.0, false), least);
+        assert_eq!(order_cols(100.0, true), least);
+        assert_eq!(order_cols_at(1000.0, 1.5, true), order_cols(656.0, true));
+        let drawn: f32 = order_cols_at(1000.0, 1.5, false)
+            .iter()
+            .map(|c| c.width() * 1.5)
+            .sum();
+        assert!(drawn <= 1000.0 - 16.0 + 0.01, "{drawn}");
+    }
+
+    /// Cancel all's question holds only while the same orders are listed; several accounts
+    /// (or kinds) listed keep the Account column.
+    #[test]
+    fn cancel_alls_question_is_about_the_orders_it_counted() {
+        let w = |id| an_order_row(id, OrderKind::Market, OrderState::Working);
+        let asked = [w(1), w(2)];
+        assert!(same_orders(&asked, &[w(1), w(2)]));
+        assert!(!same_orders(&asked, &[w(1), w(2), w(3)]), "one came in");
+        assert!(!same_orders(&asked, &[w(1)]), "one ended");
+        assert!(
+            !same_orders(&asked, &[w(1), w(3)]),
+            "one ended, one came in"
+        );
+        assert!(!many_accounts(&asked));
+        let mut other = w(3);
+        other.account = AccountId::new("sim12");
+        assert!(many_accounts(&[w(1), other]));
+    }
+
+    /// Order rows that move under a still pointer hold a press until it moves.
+    #[test]
+    fn an_order_press_waits_for_the_pointer_after_the_rows_move() {
+        let mut g = PressGuard::<OrderId>::default();
+        let rows = [
+            an_order_row(1, OrderKind::Market, OrderState::Working),
+            an_order_row(2, OrderKind::Market, OrderState::Working),
+        ];
+        g.see_orders(&rows);
+        g.pointer_moved();
+        g.see_orders(&rows);
+        assert!(g.may_press());
+        g.see_orders(&rows[1..]);
+        assert!(!g.may_press());
+        g.pointer_moved();
+        assert!(g.may_press());
     }
 }
