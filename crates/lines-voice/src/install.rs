@@ -236,6 +236,8 @@ pub enum InstallError {
     Busy,
     #[error("disk: {0}")]
     Disk(String),
+    #[error("{0} is not a plain path inside the voice folder")]
+    UnsafeDestination(String),
 }
 
 impl InstallError {
@@ -407,7 +409,7 @@ fn copy_verified(
 ) -> Result<(), InstallError> {
     let mut file = create_part(part).map_err(|err| InstallError::disk(&err))?;
     let mut hasher = Sha256::new();
-    let mut limited = reader.take(size + 1);
+    let mut limited = reader.take(size.saturating_add(1));
     let mut buffer = vec![0_u8; CHUNK_BYTES];
     let mut written: u64 = 0;
     loop {
@@ -518,11 +520,31 @@ fn manifest_json(pins: &VoicePins) -> serde_json::Value {
     })
 }
 
-/// Whether `layout` already holds exactly what `pins` describes: a matching manifest and every
-/// file at its pinned length. Digests are checked at install time, not here.
+/// `manifest.json` larger than this is not one the installer wrote.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// `dest` joined to the voice directory, if it is a plain relative path (only normal
+/// components: no root, drive prefix, `.` or `..`), so a pin can never write or read outside it.
+fn dest_path(root: &Path, dest: &str) -> Option<PathBuf> {
+    let relative = Path::new(dest);
+    let mut components = relative.components().peekable();
+    (components.peek().is_some()
+        && components.all(|c| matches!(c, std::path::Component::Normal(_))))
+    .then(|| root.join(relative))
+}
+
+/// Whether `layout` already holds exactly what `pins` describes: a matching manifest (a regular
+/// file of sane size, not a link) and every file at its pinned length. Digests are checked at
+/// install time, not here.
 #[must_use]
 pub fn is_installed(layout: &VoiceLayout, pins: &VoicePins) -> bool {
-    let Ok(text) = std::fs::read_to_string(layout.manifest()) else {
+    let manifest = layout.manifest();
+    if !std::fs::symlink_metadata(&manifest)
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_MANIFEST_BYTES)
+    {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
         return false;
     };
     let Ok(found) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -544,7 +566,7 @@ pub fn has_pinned_sizes(layout: &VoiceLayout, pins: &VoicePins) -> bool {
         && pins
             .stt
             .iter()
-            .all(|f| size_ok(&layout.root().join(&f.dest), f.size))
+            .all(|f| dest_path(layout.root(), &f.dest).is_some_and(|path| size_ok(&path, f.size)))
 }
 
 /// Voice directories with an install running in this process.
@@ -587,6 +609,12 @@ pub fn install_voice_pack(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&InstallProgress),
 ) -> Result<VoiceLayout, InstallError> {
+    if let Some(bad) = std::iter::once(&pins.runtime.archive)
+        .chain(&pins.stt)
+        .find(|file| dest_path(voice_dir, &file.dest).is_none())
+    {
+        return Err(InstallError::UnsafeDestination(bad.dest.clone()));
+    }
     // Keyed on the canonical path, so `C:\Data\voice` and `c:\data\voice` are one folder.
     create_private_dir(voice_dir).map_err(|err| InstallError::disk(&err))?;
     let key = std::fs::canonicalize(voice_dir).unwrap_or_else(|_| voice_dir.to_path_buf());
@@ -641,7 +669,9 @@ pub fn install_voice_pack(
             let _ = std::fs::remove_file(&part);
             ready.push((library, layout.ort_dylib()));
         } else {
-            ready.push((part, layout.root().join(&file.dest)));
+            let dest = dest_path(layout.root(), &file.dest)
+                .ok_or_else(|| InstallError::UnsafeDestination(file.dest.clone()))?;
+            ready.push((part, dest));
         }
     }
     if cancel.load(Ordering::Acquire) {
@@ -926,6 +956,77 @@ mod tests {
             .0
             .expect("again");
         assert_eq!(source.opened.lock().expect("lock").len(), opened);
+    }
+
+    #[test]
+    fn a_destination_outside_the_voice_folder_is_refused_before_anything_downloads() {
+        for bad in [
+            "../evil.dll",
+            "stt/../../evil",
+            "./stt/x",
+            "",
+            "/etc/passwd",
+            "C:\\Windows\\evil.dll",
+            "\\\\server\\share\\x",
+        ] {
+            // Drive and UNC prefixes are only paths on Windows.
+            if bad.contains(['\\', ':']) && !cfg!(windows) {
+                continue;
+            }
+            let dir = tempfile::tempdir().expect("dir");
+            let (mut pins, source) = fixture();
+            pins.stt[0].dest = bad.to_owned();
+            let (result, _) = run(dir.path(), &pins, &source, &AtomicBool::new(false));
+            assert_eq!(
+                result.expect_err("refused"),
+                InstallError::UnsafeDestination(bad.to_owned()),
+                "{bad:?}"
+            );
+            assert!(source.opened.lock().expect("lock").is_empty(), "{bad:?}");
+            assert!(!has_pinned_sizes(&VoiceLayout::new(dir.path()), &pins));
+        }
+        assert_eq!(
+            dest_path(Path::new("v"), "stt/vocab.txt"),
+            Some(Path::new("v").join("stt/vocab.txt"))
+        );
+    }
+
+    #[test]
+    fn a_manifest_that_is_not_a_small_regular_file_is_not_an_install() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (pins, source) = fixture();
+        let layout = run(dir.path(), &pins, &source, &AtomicBool::new(false))
+            .0
+            .expect("installed");
+        assert!(is_installed(&layout, &pins));
+        let text = std::fs::read(layout.manifest()).expect("manifest");
+        let mut padded = text.clone();
+        padded.resize(usize::try_from(MAX_MANIFEST_BYTES).expect("fits") + 1, b' ');
+        std::fs::write(layout.manifest(), &padded).expect("write");
+        assert!(!is_installed(&layout, &pins), "oversized manifest");
+        std::fs::remove_file(layout.manifest()).expect("rm");
+        std::fs::create_dir(layout.manifest()).expect("mkdir");
+        assert!(!is_installed(&layout, &pins), "a directory");
+        std::fs::remove_dir(layout.manifest()).expect("rmdir");
+        std::fs::write(layout.manifest(), &text).expect("write");
+        assert!(is_installed(&layout, &pins));
+    }
+
+    #[test]
+    fn copy_verified_takes_the_largest_size_without_overflow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data = b"abc";
+        let mut reader: &[u8] = data;
+        let result = copy_verified(
+            &mut reader,
+            u64::MAX,
+            &sha(data),
+            &dir.path().join("x.part"),
+            "x",
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(result, Err(InstallError::SizeMismatch("x".to_owned())));
     }
 
     #[test]

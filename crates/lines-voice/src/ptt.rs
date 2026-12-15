@@ -282,18 +282,33 @@ pub fn downmix_to_mono_f32<T: Copy>(
     to_f32: impl Fn(T) -> f32,
     producer: &mut Producer<f32>,
 ) {
+    // A driver can hand over NaN or infinities: each becomes silence before it is summed, so one
+    // bad channel never poisons the frame.
+    let finite = |s: T| {
+        let v = to_f32(s);
+        if v.is_finite() { v } else { 0.0 }
+    };
     let ch = channels.max(1);
     if ch == 1 {
         for &sample in interleaved {
-            let _ = producer.push(to_f32(sample));
+            let _ = producer.push(finite(sample));
         }
         return;
     }
     let inv = 1.0 / ch as f32;
     for frame in interleaved.chunks_exact(ch) {
-        let sum: f32 = frame.iter().map(|&s| to_f32(s)).sum();
+        let sum: f32 = frame.iter().map(|&s| finite(s)).sum();
         let _ = producer.push(sum * inv);
     }
+}
+
+/// Ring buffer slots for a device rate: two seconds of headroom for the drain thread, kept
+/// between 16 384 slots and two seconds at 768 kHz whatever rate a driver reports.
+#[must_use]
+pub fn ring_capacity(source_rate: u32) -> usize {
+    (source_rate as usize)
+        .saturating_mul(2)
+        .clamp(16_384, 1_536_000)
 }
 
 /// Peak normalization target: about -6 dBFS.
@@ -475,6 +490,9 @@ pub struct PttRecorder {
     started: AtomicU64,
     /// Bumped by every cancel request, at the moment it is made.
     cancels: AtomicU64,
+    /// Tests only: runs inside `request_cancel`, between its two atomic steps.
+    #[cfg(test)]
+    cancel_race_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl PttRecorder {
@@ -506,9 +524,11 @@ impl PttRecorder {
                 let _ = finished.join.join();
             }
         }
-        // A cancel requested while the microphone is still opening must win.
-        let cancel_generation = self.cancels.load(Ordering::Acquire);
-        let id = self.started.fetch_add(1, Ordering::AcqRel) + 1;
+        // A cancel requested while the microphone is still opening must win. Sequentially
+        // consistent with `request_cancel`: either that cancel's id read sees this start (and
+        // `cancel_through` stops it), or this start's later `cancelled_since` sees the cancel.
+        let cancel_generation = self.cancels.load(Ordering::SeqCst);
+        let id = self.started.fetch_add(1, Ordering::SeqCst) + 1;
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
         let (init_tx, init_rx) = mpsc::sync_channel(1);
@@ -595,11 +615,17 @@ impl PttRecorder {
     /// [`Self::cancel_through`], which may run later: a recording started after this call is
     /// never cancelled by it.
     pub fn request_cancel(&self) -> u64 {
-        // Id first: a start racing this call either is covered by `through` or reads the bumped
-        // generation and is refused (or marked stale), never cancelled later by surprise.
-        let through = self.started.load(Ordering::Acquire);
-        self.cancels.fetch_add(1, Ordering::AcqRel);
-        through
+        // Generation first, then the id, both sequentially consistent with `start_with` (which
+        // reads the generation, then takes its id, then checks the generation again once the
+        // microphone is open). A racing start either sees the bumped generation after opening and
+        // is refused, or took its id before this read and is covered by `through`: a stale
+        // recording can never be left with the microphone open.
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(hook) = self.cancel_race_hook.lock().ok().and_then(|mut h| h.take()) {
+            hook();
+        }
+        self.started.load(Ordering::SeqCst)
     }
 
     /// Cancels the recording if its id is at most `through`, closing the microphone and wiping
@@ -628,14 +654,14 @@ impl PttRecorder {
     /// The current cancel generation.
     #[must_use]
     pub fn cancel_generation(&self) -> u64 {
-        self.cancels.load(Ordering::Acquire)
+        self.cancels.load(Ordering::SeqCst)
     }
 
     /// Whether a cancel happened after `cancel_generation` was read: audio taken under it must be
     /// dropped, never transcribed.
     #[must_use]
     pub fn cancelled_since(&self, cancel_generation: u64) -> bool {
-        self.cancels.load(Ordering::Acquire) != cancel_generation
+        self.cancels.load(Ordering::SeqCst) != cancel_generation
     }
 
     /// Whether recording `id` is still in progress and nothing was cancelled since.
@@ -719,8 +745,7 @@ fn run_capture_thread(mut ctx: CaptureCtx) -> Result<Zeroizing<Vec<u8>>, String>
     let config: StreamConfig = supported.into();
     let source_rate = config.sample_rate.0;
     let channels = usize::from(config.channels);
-    // Two seconds of headroom for the drain thread.
-    let (mut producer, consumer) = RingBuffer::<f32>::new((source_rate as usize * 2).max(16_384));
+    let (mut producer, consumer) = RingBuffer::<f32>::new(ring_capacity(source_rate));
     let error_stop = Arc::clone(&ctx.stop);
     let device_failed = Arc::new(AtomicBool::new(false));
     let failed = Arc::clone(&device_failed);
@@ -1012,6 +1037,32 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_samples_become_silence_per_channel() {
+        let (mut producer, mut consumer) = RingBuffer::<f32>::new(16);
+        downmix_to_mono_f32(
+            &[f32::NAN, 0.5, f32::INFINITY, f32::NEG_INFINITY, 0.25, 0.25],
+            2,
+            |s| s,
+            &mut producer,
+        );
+        downmix_to_mono_f32(&[f32::NAN, 0.5], 1, |s| s, &mut producer);
+        let mut got = Vec::new();
+        while let Ok(v) = consumer.pop() {
+            got.push(v);
+        }
+        assert_eq!(got, [0.25, 0.0, 0.25, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn the_ring_buffer_size_is_bounded_whatever_rate_the_driver_reports() {
+        assert_eq!(ring_capacity(0), 16_384);
+        assert_eq!(ring_capacity(1), 16_384);
+        assert_eq!(ring_capacity(48_000), 96_000);
+        assert_eq!(ring_capacity(768_000), 1_536_000);
+        assert_eq!(ring_capacity(u32::MAX), 1_536_000);
+    }
+
+    #[test]
     fn a_full_ring_buffer_drops_rather_than_blocks() {
         let (mut producer, consumer) = RingBuffer::<f32>::new(4);
         downmix_to_mono_f32(&[0.1_f32; 10], 1, |s| s, &mut producer);
@@ -1235,6 +1286,125 @@ mod tests {
         );
         assert!(recorder.stop().expect("stop").is_none());
         assert!(recorder.snapshot(0).is_none());
+    }
+
+    /// `start_with` and `cancel` race on two threads, hundreds of times. Whatever the
+    /// interleaving, no recording is left with its microphone open under a cancel generation that
+    /// a finished `cancel` has made stale.
+    #[test]
+    fn a_racing_cancel_never_leaves_a_stale_microphone_open() {
+        for _ in 0..400 {
+            let recorder = Arc::new(PttRecorder::new());
+            let opened = Arc::new(AtomicU64::new(0));
+            let released = Arc::new(AtomicU64::new(0));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let starter = {
+                let recorder = Arc::clone(&recorder);
+                let opened = Arc::clone(&opened);
+                let released = Arc::clone(&released);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    recorder.start_with(
+                        CaptureOptions::default(),
+                        Box::new(move |ctx: CaptureCtx| {
+                            opened.fetch_add(1, Ordering::SeqCst);
+                            let _ = ctx.init.send(Ok(()));
+                            while !ctx.stop.load(Ordering::Acquire) {
+                                std::hint::spin_loop();
+                            }
+                            released.fetch_add(1, Ordering::SeqCst);
+                            Ok(Zeroizing::new(vec![1_u8; 2]))
+                        }),
+                    )
+                })
+            };
+            let canceller = {
+                let recorder = Arc::clone(&recorder);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    recorder.cancel();
+                })
+            };
+            canceller.join().expect("cancel");
+            let started = starter.join().expect("start");
+            let still_open = {
+                let guard = recorder.active.lock().expect("lock");
+                guard.as_ref().map(|active| active.cancel_generation)
+            };
+            match started {
+                Ok(_) => {
+                    let generation = still_open.unwrap_or_else(|| {
+                        // The cancel stopped it after it started: the microphone was released.
+                        assert_eq!(released.load(Ordering::SeqCst), 1, "stopped and released");
+                        recorder.cancel_generation()
+                    });
+                    assert!(
+                        !recorder.cancelled_since(generation),
+                        "a recording made stale by a finished cancel still holds the microphone"
+                    );
+                }
+                Err(VoiceError::Cancelled) => {
+                    assert!(still_open.is_none());
+                    assert_eq!(
+                        released.load(Ordering::SeqCst),
+                        1,
+                        "the microphone was released"
+                    );
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+            drop(recorder.stop());
+            assert_eq!(
+                opened.load(Ordering::SeqCst),
+                released.load(Ordering::SeqCst),
+                "every opened microphone is closed"
+            );
+        }
+    }
+
+    /// The worst interleaving, forced: a whole `start_with` runs between the two atomic steps of
+    /// `request_cancel`. The finished cancel must still leave no stale recording holding the
+    /// microphone.
+    #[test]
+    fn a_start_inside_a_cancel_never_leaves_a_stale_microphone_open() {
+        let recorder = Arc::new(PttRecorder::new());
+        let released = Arc::new(AtomicBool::new(false));
+        let (result_tx, result_rx) = mpsc::channel();
+        {
+            let recorder_in = Arc::clone(&recorder);
+            let released_in = Arc::clone(&released);
+            *recorder.cancel_race_hook.lock().expect("hook") = Some(Box::new(move || {
+                let starter = thread::spawn(move || {
+                    recorder_in.start_with(
+                        CaptureOptions::default(),
+                        Box::new(move |ctx: CaptureCtx| {
+                            let _ = ctx.init.send(Ok(()));
+                            while !ctx.stop.load(Ordering::Acquire) {
+                                std::hint::spin_loop();
+                            }
+                            released_in.store(true, Ordering::Release);
+                            Ok(Zeroizing::new(vec![1_u8; 2]))
+                        }),
+                    )
+                });
+                let _ = result_tx.send(starter.join().expect("start"));
+            }));
+        }
+        recorder.cancel();
+        let started = result_rx.recv().expect("the start ran");
+        let stale_open = recorder
+            .active
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .is_some_and(|active| recorder.cancelled_since(active.cancel_generation));
+        assert!(!stale_open, "a stale recording holds the microphone");
+        if started.is_ok() && !recorder.is_recording() {
+            assert!(released.load(Ordering::Acquire), "stopped and released");
+        }
+        drop(recorder.stop());
     }
 
     #[test]

@@ -34,20 +34,13 @@ pub trait VoiceEngine: Send {
 
 /// Environment variable naming a voice directory to use first.
 pub const VOICE_DIR_ENV: &str = "LINES_VOICE_DIR";
-/// The application folder of the shared user-local voice directory that may already hold a
-/// Parakeet install on this machine. Only read, never written.
-const SHARED_VOICE_APP_DIR: &str = "centerpiece";
-
 /// Finds a complete voice directory (Parakeet files and the ONNX Runtime library), in order:
 ///
-/// 1. `LINES_VOICE_DIR`, when set and non-empty;
-/// 2. `<lines_data_dir>/voice`, where [`crate::install`] puts the pack;
-/// 3. a shared user-local voice directory already installed on this machine, read-only:
-///    `%LOCALAPPDATA%\centerpiece\voice` (Windows),
-///    `~/Library/Application Support/centerpiece/voice` (macOS),
-///    `$XDG_DATA_HOME/centerpiece/voice` or `~/.local/share/centerpiece/voice` (Linux).
+/// 1. `LINES_VOICE_DIR`, when set and non-empty (a voice directory installed elsewhere on this
+///    machine is used only through this variable);
+/// 2. `<lines_data_dir>/voice`, where [`crate::install`] puts the pack.
 ///
-/// A candidate missing any file is skipped. The two installed locations (2 and 3) must also hold
+/// A candidate missing any file is skipped. The installed location (2) must also hold
 /// a `manifest.json` written by a finished install, and every file must have its pinned length,
 /// so a half-finished install or a different runtime build is never loaded. The variable is the
 /// user's explicit choice and only needs every file. Nothing is created or written.
@@ -56,7 +49,6 @@ pub fn discover_voice_dir(lines_data_dir: Option<&Path>) -> Option<PathBuf> {
     discover_in(
         std::env::var_os(VOICE_DIR_ENV).map(PathBuf::from),
         lines_data_dir,
-        shared_voice_dir(),
         crate::install::VoicePins::official().as_ref(),
     )
 }
@@ -64,7 +56,6 @@ pub fn discover_voice_dir(lines_data_dir: Option<&Path>) -> Option<PathBuf> {
 fn discover_in(
     from_env: Option<PathBuf>,
     lines_data_dir: Option<&Path>,
-    shared: Option<PathBuf>,
     pins: Option<&crate::install::VoicePins>,
 ) -> Option<PathBuf> {
     if let Some(dir) = from_env.filter(|dir| !dir.as_os_str().is_empty())
@@ -72,34 +63,12 @@ fn discover_in(
     {
         return Some(dir);
     }
-    [lines_data_dir.map(|dir| dir.join("voice")), shared]
-        .into_iter()
-        .flatten()
-        .find(|dir| {
-            let layout = VoiceLayout::new(dir);
-            layout.is_complete()
-                && std::fs::symlink_metadata(layout.manifest()).is_ok_and(|m| m.is_file())
-                && pins.is_none_or(|pins| crate::install::has_pinned_sizes(&layout, pins))
-        })
-}
-
-/// The shared user-local voice directory for this OS, if its root is known.
-fn shared_voice_dir() -> Option<PathBuf> {
-    let non_empty = |name: &str| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let data_root = if cfg!(windows) {
-        non_empty("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        non_empty("HOME").map(|home| home.join("Library").join("Application Support"))
-    } else {
-        non_empty("XDG_DATA_HOME")
-            .filter(|dir| dir.is_absolute())
-            .or_else(|| non_empty("HOME").map(|home| home.join(".local").join("share")))
-    };
-    data_root.map(|root| root.join(SHARED_VOICE_APP_DIR).join("voice"))
+    lines_data_dir.map(|dir| dir.join("voice")).filter(|dir| {
+        let layout = VoiceLayout::new(dir);
+        layout.is_complete()
+            && std::fs::symlink_metadata(layout.manifest()).is_ok_and(|m| m.is_file())
+            && pins.is_none_or(|pins| crate::install::has_pinned_sizes(&layout, pins))
+    })
 }
 
 #[cfg(test)]
@@ -120,54 +89,28 @@ mod tests {
     }
 
     #[test]
-    fn discovery_prefers_the_variable_then_the_data_dir_then_the_shared_dir() {
+    fn discovery_prefers_the_variable_then_the_data_dir() {
         let root = tempfile::tempdir().expect("dir");
         let env_dir = root.path().join("env");
         let data_dir = root.path().join("data");
-        let shared = root.path().join("shared");
-        assert_eq!(discover_in(None, None, None, None), None);
+        assert_eq!(discover_in(None, None, None), None);
         assert_eq!(
-            discover_in(
-                Some(env_dir.clone()),
-                Some(&data_dir),
-                Some(shared.clone()),
-                None
-            ),
+            discover_in(Some(env_dir.clone()), Some(&data_dir), None),
             None,
             "nothing is complete"
         );
-        complete(&shared);
-        assert_eq!(
-            discover_in(
-                Some(env_dir.clone()),
-                Some(&data_dir),
-                Some(shared.clone()),
-                None
-            ),
-            Some(shared.clone())
-        );
         complete(&data_dir.join("voice"));
         assert_eq!(
-            discover_in(
-                Some(env_dir.clone()),
-                Some(&data_dir),
-                Some(shared.clone()),
-                None
-            ),
+            discover_in(Some(env_dir.clone()), Some(&data_dir), None),
             Some(data_dir.join("voice"))
         );
         complete(&env_dir);
         assert_eq!(
-            discover_in(
-                Some(env_dir.clone()),
-                Some(&data_dir),
-                Some(shared.clone()),
-                None
-            ),
+            discover_in(Some(env_dir.clone()), Some(&data_dir), None),
             Some(env_dir)
         );
         assert_eq!(
-            discover_in(Some(PathBuf::new()), Some(&data_dir), Some(shared), None),
+            discover_in(Some(PathBuf::new()), Some(&data_dir), None),
             Some(data_dir.join("voice")),
             "an empty variable is ignored"
         );
@@ -202,31 +145,24 @@ mod tests {
                 .collect(),
         };
         assert_eq!(
-            discover_in(None, Some(&data_dir), None, Some(&pins(1))),
+            discover_in(None, Some(&data_dir), Some(&pins(1))),
             Some(voice.clone())
         );
         assert_eq!(
-            discover_in(None, Some(&data_dir), None, Some(&pins(2))),
+            discover_in(None, Some(&data_dir), Some(&pins(2))),
             None,
             "wrong lengths"
         );
         // The variable is trusted with any lengths.
         assert_eq!(
-            discover_in(Some(voice.clone()), None, None, Some(&pins(2))),
+            discover_in(Some(voice.clone()), None, Some(&pins(2))),
             Some(voice.clone())
         );
         std::fs::remove_file(VoiceLayout::new(&voice).manifest()).expect("rm");
         assert_eq!(
-            discover_in(None, Some(&data_dir), None, None),
+            discover_in(None, Some(&data_dir), None),
             None,
             "no manifest: an unfinished install"
         );
-    }
-
-    #[test]
-    fn the_shared_dir_ends_in_the_app_voice_folder() {
-        if let Some(dir) = shared_voice_dir() {
-            assert!(dir.ends_with(Path::new(SHARED_VOICE_APP_DIR).join("voice")));
-        }
     }
 }

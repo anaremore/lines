@@ -165,9 +165,18 @@ pub fn tidy_trading_command(raw: &str) -> Option<String> {
     }
     let mut words = replace_symbols(words);
     fix_order_verb(&mut words);
+    let quarter_tick_index = words
+        .iter()
+        .any(|w| w.symbol && QUARTER_TICK_INDEX_SYMBOLS.contains(&w.text.as_str()));
     let mut out = replace_numbers(&words);
-    split_run_together_prices(&mut out);
-    let joined = out.join(" ");
+    if quarter_tick_index {
+        split_run_together_prices(&mut out);
+    }
+    let joined = out
+        .iter()
+        .map(|o| o.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     joined.chars().any(char::is_alphanumeric).then_some(joined)
 }
 
@@ -178,6 +187,9 @@ struct Word {
     lower: String,
     /// A ticker produced by [`replace_symbols`]: never read as a number word.
     symbol: bool,
+    /// Digits written with grouping commas (`$102,550`): a formatted number, never a
+    /// run-together price.
+    grouped: bool,
 }
 
 impl Word {
@@ -187,6 +199,26 @@ impl Word {
             text,
             lower,
             symbol: false,
+            grouped: false,
+        }
+    }
+}
+
+/// One word of the normalized command.
+#[derive(Debug, Clone)]
+struct Out {
+    text: String,
+    /// Six (or any number of) digits exactly as the speech engine wrote them, with no grouping
+    /// comma and not built from spoken number words: the only kind of token
+    /// [`split_run_together_prices`] may read as a run-together price.
+    raw_digits: bool,
+}
+
+impl Out {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            raw_digits: false,
         }
     }
 }
@@ -209,7 +241,11 @@ fn split_command_token(token: &str) -> Vec<Word> {
         return Vec::new();
     }
     if trimmed.chars().any(|c| c.is_ascii_digit()) {
-        return vec![Word::new(strip_digit_grouping(trimmed))];
+        let digits = strip_digit_grouping(trimmed);
+        let grouped = digits.len() != trimmed.len();
+        let mut word = Word::new(digits);
+        word.grouped = grouped;
+        return vec![word];
     }
     if is_dotted_letters(trimmed) {
         return vec![Word::new(trimmed.replace('.', ""))];
@@ -294,6 +330,7 @@ fn symbol_word(symbol: &str) -> Word {
         text: symbol.to_owned(),
         lower: symbol.to_lowercase(),
         symbol: true,
+        grouped: false,
     }
 }
 
@@ -413,24 +450,55 @@ fn fix_order_verb(words: &mut [Word]) {
 /// Words after which a number is a price.
 const PRICE_WORDS: [&str; 7] = ["at", "@", "limit", "stop", "price", "target", "to"];
 
+/// Tickers quoted in four integer digits with quarter-point ticks (`6048.25`): the only ones whose
+/// run-together six digits ([`split_run_together_prices`]) are read as a price.
+const QUARTER_TICK_INDEX_SYMBOLS: [&str; 2] = ["ES", "MES"];
+
+/// Sizing and clause words that make a bare `quarter` / `half` after a number something other
+/// than a fraction of a price (`half position`, `half now`).
+const NOT_A_FRACTION_FOLLOWERS: [&str; 12] = [
+    "position",
+    "positions",
+    "size",
+    "lot",
+    "lots",
+    "contract",
+    "contracts",
+    "off",
+    "now",
+    "here",
+    "share",
+    "shares",
+];
+
 /// Speech engines that format numbers themselves write `sixty forty eight fifty` as `604850`.
-/// After a price word, six digits ending in a quarter (`25`, `50`, `75`) become `6048.50`.
-/// Endings of `00` are left alone: `604800` is as likely a real number.
-fn split_run_together_prices(out: &mut [String]) {
+/// Called only when the command names an ES or MES contract
+/// ([`QUARTER_TICK_INDEX_SYMBOLS`]): after a price word, six raw digits starting `2`..`9` and
+/// ending in a quarter (`25`, `50`, `75`) become `6048.50`. Endings of `00` are left alone
+/// (`604800` is as likely a real number), and so is every number written with grouping commas
+/// (`$102,550`) or built from spoken words: a six-digit price of another instrument is never
+/// divided by 100.
+fn split_run_together_prices(out: &mut [Out]) {
     for i in 1..out.len() {
-        if !PRICE_WORDS.contains(&out[i - 1].to_lowercase().as_str()) {
+        if !PRICE_WORDS.contains(&out[i - 1].text.to_lowercase().as_str()) || !out[i].raw_digits {
             continue;
         }
-        let token = &out[i];
+        let token = &out[i].text;
         let digits = token.strip_prefix('$').unwrap_or(token);
         if digits.len() == 6
             && digits.chars().all(|c| c.is_ascii_digit())
+            && matches!(digits.as_bytes()[0], b'2'..=b'9')
             && matches!(&digits[4..], "25" | "50" | "75")
         {
             let dollar = if token.starts_with('$') { "$" } else { "" };
-            out[i] = format!("{dollar}{}.{}", &digits[..4], &digits[4..]);
+            out[i] = Out::new(format!("{dollar}{}.{}", &digits[..4], &digits[4..]));
         }
     }
+}
+
+fn is_price_word(out: &[Out]) -> bool {
+    out.last()
+        .is_some_and(|prev| PRICE_WORDS.contains(&prev.text.to_lowercase().as_str()))
 }
 
 fn is_plain_integer(text: &str) -> bool {
@@ -438,8 +506,8 @@ fn is_plain_integer(text: &str) -> bool {
     !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
-fn replace_numbers(words: &[Word]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(words.len());
+fn replace_numbers(words: &[Word]) -> Vec<Out> {
+    let mut out: Vec<Out> = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
         let word = &words[i];
@@ -449,25 +517,28 @@ fn replace_numbers(words: &[Word]) -> Vec<String> {
                 .get(i + 1)
                 .and_then(|next| word_num_in_run(next, &words[i + 2..], false, false))
                 .is_some();
+        let price = is_price_word(&out);
         if word_num(word).is_none() && !starts_point {
             // Digits already: a spoken decimal or fraction may follow (`6048 point five`).
             if is_plain_integer(&word.text) {
-                let (suffix, used) = decimal_suffix(&words[i + 1..]);
-                out.push(format!("{}{suffix}", word.text));
+                let (suffix, used) = decimal_suffix(&words[i + 1..], price);
+                out.push(Out {
+                    raw_digits: suffix.is_empty() && !word.grouped,
+                    text: format!("{}{suffix}", word.text),
+                });
                 i += 1 + used;
             } else {
-                out.push(word.text.clone());
+                out.push(Out::new(word.text.clone()));
                 i += 1;
             }
             continue;
         }
         // Collect the run of number words (with `and` only right after a scale word).
+        // `ends[k]` is the word index just past `ints[k]`.
         let start = i;
-        let price = out
-            .last()
-            .is_some_and(|prev| PRICE_WORDS.contains(&prev.to_lowercase().as_str()));
         let mut end = i;
         let mut ints: Vec<NumWord> = Vec::new();
+        let mut ends: Vec<usize> = Vec::new();
         if !starts_point {
             while end < words.len() {
                 let w = &words[end];
@@ -481,6 +552,7 @@ fn replace_numbers(words: &[Word]) -> Vec<String> {
                 {
                     ints.push(n);
                     end += 1;
+                    ends.push(end);
                 } else if w.lower == "and"
                     && matches!(ints.last(), Some(NumWord::Scale(_)))
                     && words.get(end + 1).and_then(word_num).is_some()
@@ -491,14 +563,27 @@ fn replace_numbers(words: &[Word]) -> Vec<String> {
                 }
             }
         }
-        let Some(integer) = (if ints.is_empty() {
-            Some(String::new())
+        let integer = if ints.is_empty() {
+            String::new()
+        } else if let Some(integer) = spoken_integer(&ints, price) {
+            integer
         } else {
-            spoken_integer(&ints, price)
-        }) else {
-            // Not a number we can read: keep the words as spoken.
-            out.extend(words[start..end].iter().map(|w| w.text.clone()));
-            i = end;
+            // Not one number: a stutter or a correction (`five hundred five hundred`,
+            // `two thousand five million`). Read the longest leading number that the next word
+            // does not extend, and start again after it, so a repeat never merges into one
+            // inflated quantity. With none, keep the words as spoken.
+            if let Some((k, head)) = (1..ints.len()).rev().find_map(|k| {
+                if matches!(ints[k], NumWord::Scale(_)) {
+                    return None;
+                }
+                spoken_integer(&ints[..k], price).map(|head| (k, head))
+            }) {
+                out.push(Out::new(head));
+                i = ends[k - 1];
+            } else {
+                out.extend(words[start..end].iter().map(|w| Out::new(w.text.clone())));
+                i = end;
+            }
             continue;
         };
         // `X Y Z` price idiom: the last pair is already the decimal part.
@@ -513,26 +598,29 @@ fn replace_numbers(words: &[Word]) -> Vec<String> {
                 && let Some(head) = spoken_integer(&ints[..ints.len() - 1], price)
                 && !head.contains('.')
             {
-                out.push(format!("{head}.75"));
+                out.push(Out::new(format!("{head}.75")));
                 i = end + 1;
                 continue;
             }
-            decimal_suffix(&words[end..])
+            decimal_suffix(&words[end..], price)
         };
         if integer.is_empty() && suffix.is_empty() {
-            out.push(word.text.clone());
+            out.push(Out::new(word.text.clone()));
             i += 1;
             continue;
         }
-        out.push(format!("{integer}{suffix}"));
+        out.push(Out::new(format!("{integer}{suffix}")));
         i = end + used;
     }
     out
 }
 
-/// A spoken decimal or fraction right after a number: `point two five` → `.25`, `quarter` /
-/// `and a quarter` → `.25`, `half` / `and a half` → `.50`. Returns the suffix and the words used.
-fn decimal_suffix(rest: &[Word]) -> (String, usize) {
+/// A spoken decimal or fraction right after a number: `point two five` → `.25`,
+/// `and a quarter` → `.25`, `and a half` → `.50`. A bare `quarter` / `half` is a fraction only
+/// after a price word (`price`) and not before a sizing or clause word: `at 6048 quarter` →
+/// `6048.25`, but `sell 10 half now` and `at 7700 half position` keep their words. Returns the
+/// suffix and the words used.
+fn decimal_suffix(rest: &[Word], price: bool) -> (String, usize) {
     let lower = |k: usize| rest.get(k).map(|w| w.lower.as_str());
     if lower(0) == Some("point") {
         let mut digits = String::new();
@@ -572,6 +660,10 @@ fn decimal_suffix(rest: &[Word]) -> (String, usize) {
     if matches!(lower(k), Some("a" | "an")) {
         k += 1;
     }
+    let bare = k == 0;
+    if bare && (!price || lower(1).is_some_and(|next| NOT_A_FRACTION_FOLLOWERS.contains(&next))) {
+        return (String::new(), 0);
+    }
     match lower(k) {
         Some("quarter") => (".25".to_owned(), k + 1),
         Some("half") => (".50".to_owned(), k + 1),
@@ -582,7 +674,9 @@ fn decimal_suffix(rest: &[Word]) -> (String, usize) {
 /// The digits for a run of integer number words, or `None` if the run is not a number.
 ///
 /// With a scale word it must be a well-formed cardinal (`seventy seven hundred` → `7700`,
-/// `two thousand and five` → `2005`). Without one, after a price word ([`PRICE_WORDS`]), it is
+/// `two thousand and five` → `2005`); after a price word ([`PRICE_WORDS`]) the spoken thousands
+/// shorthand of five-digit futures prices is read too (`twenty one five hundred` → `21500`,
+/// `forty two five hundred fifty` → `42550`). Without a scale word, after a price word, it is
 /// read the way prices are spoken: two-digit
 /// groups side by side (`sixty forty eight` → `6048`, `one twenty five` → `125`, `five five five`
 /// → `555`), and with three or more two-digit groups the last is the decimal part
@@ -590,7 +684,9 @@ fn decimal_suffix(rest: &[Word]) -> (String, usize) {
 /// (`buy ten ten` → `buy 10 10`).
 fn spoken_integer(words: &[NumWord], price: bool) -> Option<String> {
     if words.iter().any(|w| matches!(w, NumWord::Scale(_))) {
-        return cardinal(words).map(|v| v.to_string());
+        return cardinal(words)
+            .or_else(|| price.then(|| thousands_shorthand(words)).flatten())
+            .map(|v| v.to_string());
     }
     // (value, width, open: a `Tens` still waiting for its ones)
     let mut groups: Vec<(u64, usize, bool)> = Vec::new();
@@ -645,7 +741,26 @@ fn spoken_integer(words: &[NumWord], price: bool) -> Option<String> {
     Some(joined(&groups))
 }
 
-/// A well-formed English cardinal with scale words.
+/// The spoken thousands shorthand of a five-digit price: a two-digit group `10`..`99`, then
+/// `<1..9> hundred [<1..99>]` (`twenty one five hundred` → `21500`, `forty two five hundred
+/// fifty` → `42550`).
+fn thousands_shorthand(words: &[NumWord]) -> Option<u64> {
+    let (prefix, rest) = match words {
+        [NumWord::Tens(t), NumWord::Ones(d), rest @ ..] if *d > 0 => (t + d, rest),
+        [NumWord::Tens(t) | NumWord::Teen(t), rest @ ..] => (*t, rest),
+        _ => return None,
+    };
+    if !matches!(rest, [NumWord::Ones(1..=9), NumWord::Scale(100), ..]) {
+        return None;
+    }
+    let tail = cardinal(rest).filter(|v| *v < 1_000)?;
+    prefix.checked_mul(1_000)?.checked_add(tail)
+}
+
+/// A well-formed English cardinal with scale words. `hundred` multiplies only `1`..`99` once per
+/// group, and the big scales only descend (`million` then `thousand`), so a repeated or stuttered
+/// scale (`five hundred five hundred`, `one thousand one thousand`, `two thousand five million`)
+/// is not a number.
 fn cardinal(words: &[NumWord]) -> Option<u64> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Last {
@@ -659,6 +774,8 @@ fn cardinal(words: &[NumWord]) -> Option<u64> {
     let mut total: u64 = 0;
     let mut current: u64 = 0;
     let mut last = Last::None;
+    let mut seen_hundred = false;
+    let mut last_big_scale = u64::MAX;
     for &w in words {
         last = match (w, last) {
             (NumWord::Ones(d), Last::None | Last::Tens | Last::Hundred | Last::Big) => {
@@ -673,15 +790,20 @@ fn cardinal(words: &[NumWord]) -> Option<u64> {
                 current += v;
                 Last::Tens
             }
-            (NumWord::Scale(100), Last::Ones | Last::Teen | Last::Tens) if current > 0 => {
-                current = current.checked_mul(100)?;
+            (NumWord::Scale(100), Last::Ones | Last::Teen | Last::Tens)
+                if !seen_hundred && current > 0 && current < 100 =>
+            {
+                current *= 100;
+                seen_hundred = true;
                 Last::Hundred
             }
             (NumWord::Scale(scale), Last::Ones | Last::Teen | Last::Tens | Last::Hundred)
-                if scale > 100 && current > 0 =>
+                if scale > 100 && scale < last_big_scale && current > 0 =>
             {
                 total = total.checked_add(current.checked_mul(scale)?)?;
                 current = 0;
+                seen_hundred = false;
+                last_big_scale = scale;
                 Last::Big
             }
             _ => return None,
@@ -914,7 +1036,7 @@ mod tests {
         // What Parakeet wrote for a synthesized "Buy ten micro E S at sixty forty eight fifty."
         assert_eq!(cmd("By 10 micro ES at 604850."), "Buy 10 MES at 6048.50");
         assert_eq!(cmd("cell two m n q at 2150075"), "sell 2 MNQ at 2150075");
-        assert_eq!(cmd("stop at $604825"), "stop at $6048.25");
+        assert_eq!(cmd("stop MES at $604825"), "stop MES at $6048.25");
         assert_eq!(cmd("at 604800"), "at 604800");
         assert_eq!(cmd("stand by 10 minutes"), "stand by 10 minutes");
         assert_eq!(cmd("by the close"), "by the close");
@@ -934,5 +1056,95 @@ mod tests {
         assert_eq!(cmd("buy two and sell three"), "buy 2 and sell 3");
         // Not a well-formed cardinal: kept as spoken.
         assert_eq!(cmd("hundred hundred"), "hundred hundred");
+    }
+
+    #[test]
+    fn six_digit_prices_of_other_instruments_are_never_divided() {
+        for (raw, want) in [
+            ("Buy 1 BTC at $102,550", "Buy 1 BTC at $102550"),
+            ("Buy 1 BTC at 102550", "Buy 1 BTC at 102550"),
+            ("Sell 1 MBT limit 100025", "Sell 1 MBT limit 100025"),
+            (
+                "Buy 1 BTC at one hundred two thousand five hundred fifty",
+                "Buy 1 BTC at 102550",
+            ),
+            ("stop at 102550", "stop at 102550"),
+            // No ES or MES named: context-free digits are kept.
+            ("stop at $604825", "stop at $604825"),
+            ("buy 2 NQ at 215025", "buy 2 NQ at 215025"),
+            // Even with ES named: grouping commas, spoken words and a leading `1` are kept.
+            ("Buy 1 ES at $604,850", "Buy 1 ES at $604850"),
+            (
+                "Buy 1 ES at six hundred four thousand eight hundred fifty",
+                "Buy 1 ES at 604850",
+            ),
+            (
+                "Buy 1 ES at six zero four eight five zero",
+                "Buy 1 ES at 604850",
+            ),
+            ("Buy 1 ES at 102550", "Buy 1 ES at 102550"),
+            ("Buy 1 MES at 100025", "Buy 1 MES at 100025"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+        // The engine-formatted ES price still splits.
+        assert_eq!(cmd("By 10 micro ES at 604850."), "Buy 10 MES at 6048.50");
+        assert_eq!(cmd("sell 1 ES limit 604875"), "sell 1 ES limit 6048.75");
+    }
+
+    #[test]
+    fn stuttered_scale_words_never_inflate_a_quantity() {
+        for (raw, want) in [
+            ("buy five hundred five hundred", "buy 500 500"),
+            ("buy one hundred one hundred", "buy 100 100"),
+            ("buy one thousand one thousand", "buy 1000 1000"),
+            ("buy two thousand five million", "buy 2000 5000000"),
+            ("buy five hundred five hundred MES", "buy 500 500 MES"),
+            // Well-formed cardinals still read.
+            ("buy one hundred thousand", "buy 100000"),
+            (
+                "buy one million two hundred thousand five hundred",
+                "buy 1200500",
+            ),
+            ("buy twenty five hundred", "buy 2500"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn bare_half_and_quarter_are_fractions_only_in_a_price() {
+        for (raw, want) in [
+            ("sell 10 half now", "sell 10 half now"),
+            ("buy ten half size", "buy 10 half size"),
+            (
+                "take profit at 7700 half position",
+                "take profit at 7700 half position",
+            ),
+            ("sell ten quarter", "sell 10 quarter"),
+            ("Buy 10 MES at 6048 quarter", "Buy 10 MES at 6048.25"),
+            ("Buy 10 MES at 6048 half", "Buy 10 MES at 6048.50"),
+            ("at sixty forty eight half", "at 6048.50"),
+            ("at sixty forty eight quarter off", "at 6048 quarter off"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn five_digit_prices_in_thousands_shorthand() {
+        for (raw, want) in [
+            ("Buy 2 MNQ at twenty one five hundred", "Buy 2 MNQ at 21500"),
+            (
+                "Sell 1 MYM at forty two five hundred fifty",
+                "Sell 1 MYM at 42550",
+            ),
+            ("Sell 1 MYM at nineteen five hundred", "Sell 1 MYM at 19500"),
+            ("limit at forty two five hundred and five", "limit at 42505"),
+            // Outside a price the shorthand is never read: no merged quantity.
+            ("buy twenty one five hundred", "buy 21 500"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
     }
 }

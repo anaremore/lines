@@ -134,7 +134,7 @@ impl EndpointerConfig {
 /// Samples at 16 kHz in `ms` milliseconds.
 #[must_use]
 pub const fn ms_to_samples(ms: u64) -> usize {
-    (ms * SAMPLE_RATE_HZ as u64 / 1_000) as usize
+    (ms.saturating_mul(SAMPLE_RATE_HZ as u64) / 1_000) as usize
 }
 
 /// Streaming endpointer with an adaptive noise floor.

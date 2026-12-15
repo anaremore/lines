@@ -8,7 +8,7 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, PoisonError},
 };
 
 use ort::{
@@ -32,32 +32,41 @@ const MAX_VOCAB: usize = 65_536;
 /// Shortest input passed to the model (a quarter second); shorter input is padded with silence.
 const MIN_SAMPLES: usize = 4_000;
 
-/// The ONNX Runtime library this process loaded, or why it could not.
-static RUNTIME: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+/// The ONNX Runtime library this process loaded, once one has loaded.
+static RUNTIME: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Loads ONNX Runtime from `dylib`, once per process. Later calls return the first outcome: a
-/// process can only ever load one runtime library.
+/// Loads ONNX Runtime from `dylib`, once per process. Once a library has loaded, later calls
+/// succeed at once (a process can only ever load one runtime library). A failure is not
+/// remembered: a call made before the voice pack was installed fails, and the next call, after
+/// the install, loads the library without a restart.
 pub fn init_runtime(dylib: &Path) -> VoiceResult<()> {
-    let outcome = RUNTIME.get_or_init(|| {
-        let Some(path) = dylib.to_str() else {
-            return Err("the runtime library path is not UTF-8".to_owned());
-        };
-        if !std::fs::symlink_metadata(dylib).is_ok_and(|meta| meta.is_file()) {
-            return Err("the runtime library is missing".to_owned());
+    let mut loaded = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+    if loaded.is_some() {
+        return Ok(());
+    }
+    let Some(path) = dylib.to_str() else {
+        return Err(VoiceError::Runtime(
+            "the runtime library path is not UTF-8".to_owned(),
+        ));
+    };
+    if !std::fs::symlink_metadata(dylib).is_ok_and(|meta| meta.is_file()) {
+        return Err(VoiceError::Runtime(
+            "the runtime library is missing".to_owned(),
+        ));
+    }
+    // ort panics if the library cannot be loaded; keep that inside this crate.
+    match catch_unwind(AssertUnwindSafe(|| {
+        ort::init_from(path).with_name("lines-voice").commit()
+    })) {
+        Ok(Ok(_)) => {
+            *loaded = Some(dylib.to_path_buf());
+            Ok(())
         }
-        // ort panics if the library cannot be loaded; keep that inside this crate.
-        match catch_unwind(AssertUnwindSafe(|| {
-            ort::init_from(path).with_name("lines-voice").commit()
-        })) {
-            Ok(Ok(_)) => Ok(dylib.to_path_buf()),
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => Err("the runtime library could not be loaded".to_owned()),
-        }
-    });
-    outcome
-        .as_ref()
-        .map(|_| ())
-        .map_err(|err| VoiceError::Runtime(err.clone()))
+        Ok(Err(err)) => Err(VoiceError::Runtime(err.to_string())),
+        Err(_) => Err(VoiceError::Runtime(
+            "the runtime library could not be loaded".to_owned(),
+        )),
+    }
 }
 
 fn build_session(model: &Path) -> VoiceResult<Session> {
@@ -175,7 +184,13 @@ impl ParakeetStt {
             .try_extract_tensor::<f32>()
             .map_err(VoiceError::transcription)?;
         // [1, D, T]
-        let [_, dim, frames] = dims3(shape)?;
+        let [batch, dim, frames] = dims3(shape)?;
+        if batch != 1 || dim.checked_mul(frames).is_none_or(|n| n > data.len()) {
+            return Err(VoiceError::transcription(format!(
+                "unexpected encoder output shape [{batch}, {dim}, {frames}] for {} values",
+                data.len()
+            )));
+        }
         let (_, lens) = outputs["encoded_lengths"]
             .try_extract_tensor::<i64>()
             .map_err(VoiceError::transcription)?;

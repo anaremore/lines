@@ -3,9 +3,12 @@
 //!
 //! Each request gets a monotonic id. [`VoiceWorker::cancel`] cancels every request made so far: a
 //! queued one is skipped, a running one has its result replaced by [`VoiceError::Cancelled`].
-//! Requests made after the cancel are untouched.
+//! Requests made after the cancel are untouched. Dropping the worker cancels everything and
+//! closes its queue, so the thread answers what is left with [`VoiceError::Cancelled`] and exits.
+//! A panic in the engine is caught and answered as an error; the engine is not used again.
 
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -44,7 +47,8 @@ struct Job {
     reply: Box<dyn FnOnce(Transcription) + Send + 'static>,
 }
 
-/// A speech engine on its own thread.
+/// A speech engine on its own thread. Dropping it stops the thread once its current request is
+/// done.
 pub struct VoiceWorker {
     jobs: mpsc::Sender<Job>,
     next_id: AtomicU64,
@@ -117,8 +121,18 @@ impl VoiceWorker {
     }
 }
 
+impl Drop for VoiceWorker {
+    fn drop(&mut self) {
+        // Everything queued is answered as cancelled; then `jobs` drops, the queue closes and the
+        // thread returns (after the request it is running, if any).
+        self.cancel();
+    }
+}
+
 fn serve(make_engine: EngineFactory, inbox: &mpsc::Receiver<Job>, cancelled: &AtomicU64) {
-    let mut engine = make_engine().map_err(|err| err.to_string());
+    let mut engine = catch_unwind(AssertUnwindSafe(make_engine))
+        .unwrap_or_else(|_| Err(VoiceError::Runtime("the speech engine panicked".to_owned())))
+        .map_err(|err| err.to_string());
     if let Err(err) = &engine {
         tracing::warn!(error = %err, "speech engine unavailable");
     }
@@ -128,7 +142,18 @@ fn serve(make_engine: EngineFactory, inbox: &mpsc::Receiver<Job>, cancelled: &At
             Err(VoiceError::Cancelled)
         } else {
             match engine.as_mut() {
-                Ok(engine) => engine.transcribe(&job.pcm),
+                Ok(running) => {
+                    match catch_unwind(AssertUnwindSafe(|| running.transcribe(&job.pcm))) {
+                        Ok(result) => result,
+                        Err(_) => {
+                            // Its state is unknown after a panic: never run it again.
+                            let message = "the speech engine panicked".to_owned();
+                            tracing::warn!("speech engine panicked; it is stopped");
+                            engine = Err(message.clone());
+                            Err(VoiceError::Runtime(message))
+                        }
+                    }
+                }
                 Err(err) => Err(VoiceError::Runtime(err.clone())),
             }
         };
@@ -152,6 +177,28 @@ mod tests {
     struct FakeEngine {
         gate: Option<(SyncSender<()>, Receiver<()>)>,
         thread: Option<SyncSender<String>>,
+    }
+
+    /// Panics on one-sample input; reports when it is dropped.
+    struct PanickyEngine {
+        dropped: SyncSender<()>,
+    }
+
+    impl VoiceEngine for PanickyEngine {
+        fn name(&self) -> &str {
+            "panicky"
+        }
+
+        fn transcribe(&mut self, pcm: &[f32]) -> VoiceResult<String> {
+            assert!(pcm.len() != 1, "engine bug");
+            Ok(format!("{} samples", pcm.len()))
+        }
+    }
+
+    impl Drop for PanickyEngine {
+        fn drop(&mut self) {
+            let _ = self.dropped.try_send(());
+        }
     }
 
     impl VoiceEngine for FakeEngine {
@@ -257,5 +304,61 @@ mod tests {
             newer.answer.recv().expect("answer").result.expect("ok"),
             "3 samples"
         );
+    }
+
+    #[test]
+    fn dropping_the_worker_cancels_and_stops_its_thread() {
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        let worker = VoiceWorker::spawn(Box::new(move || {
+            Ok(Box::new(PanickyEngine {
+                dropped: dropped_tx,
+            }) as Box<dyn VoiceEngine>)
+        }))
+        .expect("spawn");
+        let ticket = worker.transcribe_async(pcm(2));
+        drop(worker);
+        // The thread returned (its engine dropped) and the request still got an answer.
+        dropped_rx.recv().expect("the thread exited");
+        let answer = ticket.answer.recv().expect("answered");
+        assert!(matches!(answer.result, Ok(_) | Err(VoiceError::Cancelled)));
+    }
+
+    #[test]
+    fn an_engine_panic_is_an_error_and_the_engine_is_not_used_again() {
+        let (dropped_tx, _dropped_rx) = mpsc::sync_channel(1);
+        let worker = VoiceWorker::spawn(Box::new(move || {
+            Ok(Box::new(PanickyEngine {
+                dropped: dropped_tx,
+            }) as Box<dyn VoiceEngine>)
+        }))
+        .expect("spawn");
+        let panicked = worker
+            .transcribe_async(pcm(1))
+            .answer
+            .recv()
+            .expect("answer");
+        assert!(
+            matches!(panicked.result, Err(VoiceError::Runtime(ref m)) if m.contains("panicked"))
+        );
+        let after = worker
+            .transcribe_async(pcm(2))
+            .answer
+            .recv()
+            .expect("answer");
+        assert!(matches!(after.result, Err(VoiceError::Runtime(ref m)) if m.contains("panicked")));
+    }
+
+    #[test]
+    fn a_panicking_engine_factory_is_an_error() {
+        let worker = VoiceWorker::spawn(Box::new(|| -> VoiceResult<Box<dyn VoiceEngine>> {
+            panic!("factory bug")
+        }))
+        .expect("spawn");
+        let answer = worker
+            .transcribe_async(pcm(1))
+            .answer
+            .recv()
+            .expect("answer");
+        assert!(matches!(answer.result, Err(VoiceError::Runtime(ref m)) if m.contains("panicked")));
     }
 }
