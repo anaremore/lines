@@ -152,18 +152,52 @@ pub fn swap(exe: &Path, new: &Path) -> std::io::Result<()> {
     swap_bytes(exe, &std::fs::read(new)?)
 }
 
-/// Put `data` (the bytes just verified, never re-read from disk) in place of `exe`, keeping
-/// the old one as [`previous_exe`].
-pub fn swap_bytes(exe: &Path, data: &[u8]) -> std::io::Result<()> {
-    let prev = previous_exe(exe);
-    if prev.exists() {
-        std::fs::remove_file(&prev)?;
+/// Remove `path`, clearing a Windows read-only attribute first so a kept `.previous` or `.failed`
+/// copy of a read-only executable never blocks a later update or rollback.
+fn remove_file_writable(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Ok(m) = std::fs::metadata(path)
+        && m.permissions().readonly()
+    {
+        let mut p = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        let _ = std::fs::set_permissions(path, p);
     }
-    std::fs::rename(exe, &prev)?;
-    if let Err(e) = std::fs::write(exe, data) {
+    std::fs::remove_file(path)
+}
+
+/// Put `data` (the bytes just verified, never re-read from disk) in place of `exe`, keeping
+/// the old one as [`previous_exe`]. The new file is staged beside `exe` with the old one's
+/// permissions (`fs::write` creates a file with default ones, which on macOS and Linux would drop
+/// the executable bit) before `exe` moves aside.
+pub fn swap_bytes(exe: &Path, data: &[u8]) -> std::io::Result<()> {
+    let perms = std::fs::metadata(exe)?.permissions();
+    let staged = sibling(exe, "updating");
+    if staged.exists() {
+        remove_file_writable(&staged)?;
+    }
+    if let Err(e) =
+        std::fs::write(&staged, data).and_then(|()| std::fs::set_permissions(&staged, perms))
+    {
+        let _ = remove_file_writable(&staged);
+        return Err(e);
+    }
+    let prev = previous_exe(exe);
+    if prev.exists()
+        && let Err(e) = remove_file_writable(&prev)
+    {
+        let _ = remove_file_writable(&staged);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(exe, &prev) {
+        let _ = remove_file_writable(&staged);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&staged, exe) {
         // Put the running version back where it was.
-        let _ = std::fs::remove_file(exe);
         let _ = std::fs::rename(&prev, exe);
+        let _ = remove_file_writable(&staged);
         return Err(e);
     }
     Ok(())
@@ -180,7 +214,7 @@ pub fn roll_back_exe(exe: &Path) -> std::io::Result<()> {
     }
     let failed = sibling(exe, "failed");
     if failed.exists() {
-        std::fs::remove_file(&failed)?;
+        remove_file_writable(&failed)?;
     }
     std::fs::rename(exe, &failed)?;
     if let Err(e) = std::fs::rename(&prev, exe) {
@@ -356,6 +390,98 @@ mod tests {
         assert_eq!(read(&exe), "v0.3.11");
         assert_eq!(read(&d.join("lines.failed.exe")), "v0.3.12");
         assert!(roll_back_exe(&exe).is_err(), "nothing kept to roll back to");
+    }
+
+    /// The verified bytes land unchanged, and a second swap replaces the kept previous one.
+    #[test]
+    fn swap_bytes_writes_the_verified_bytes() {
+        let d = dir("swapbytes");
+        let exe = d.join("lines");
+        let v1: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        std::fs::write(&exe, b"v0.3.11").unwrap();
+        swap_bytes(&exe, &v1).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), v1);
+        assert_eq!(read(&previous_exe(&exe)), "v0.3.11");
+        assert_eq!(previous_exe(&exe).file_name().unwrap(), "lines.previous");
+        swap_bytes(&exe, b"v0.3.13").unwrap();
+        assert_eq!(read(&exe), "v0.3.13");
+        assert_eq!(std::fs::read(previous_exe(&exe)).unwrap(), v1);
+    }
+
+    /// A read-only executable stays read-only across repeated updates and rollbacks: the new file
+    /// takes the old one's permissions, and replacing `.previous` or `.failed` clears Windows'
+    /// read-only bit before removing the older backup.
+    #[test]
+    fn the_swap_keeps_the_permissions() {
+        struct ClearReadonly(Vec<PathBuf>);
+        impl Drop for ClearReadonly {
+            fn drop(&mut self) {
+                for f in &self.0 {
+                    if let Ok(m) = std::fs::metadata(f)
+                        && m.permissions().readonly()
+                    {
+                        let mut p = m.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        p.set_readonly(false);
+                        let _ = std::fs::set_permissions(f, p);
+                    }
+                }
+            }
+        }
+
+        let d = dir("swapperms");
+        let exe = d.join("lines.exe");
+        let _guard = ClearReadonly(vec![
+            exe.clone(),
+            previous_exe(&exe),
+            sibling(&exe, "failed"),
+            sibling(&exe, "updating"),
+        ]);
+        write(&exe, "v0.3.11");
+        let mut p = std::fs::metadata(&exe).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&exe, p).unwrap();
+
+        swap_bytes(&exe, b"v0.3.12").unwrap();
+        assert_eq!(read(&exe), "v0.3.12");
+        assert!(std::fs::metadata(&exe).unwrap().permissions().readonly());
+        assert!(
+            std::fs::metadata(previous_exe(&exe))
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        // Second consecutive swap must replace the read-only `.previous` file cleanly.
+        swap_bytes(&exe, b"v0.3.13").unwrap();
+        assert_eq!(read(&exe), "v0.3.13");
+        assert_eq!(read(&previous_exe(&exe)), "v0.3.12");
+        assert!(std::fs::metadata(&exe).unwrap().permissions().readonly());
+
+        // Two consecutive rollbacks (separated by a swap) must replace `.failed` cleanly too.
+        roll_back_exe(&exe).unwrap();
+        assert_eq!(read(&exe), "v0.3.12");
+        swap_bytes(&exe, b"v0.3.14").unwrap();
+        roll_back_exe(&exe).unwrap();
+        assert_eq!(read(&exe), "v0.3.12");
+        assert_eq!(read(&sibling(&exe, "failed")), "v0.3.14");
+    }
+
+    /// On macOS and Linux the new binary keeps the executable bit (and any other mode bits).
+    #[cfg(unix)]
+    #[test]
+    fn the_swap_keeps_the_unix_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("swapmode");
+        let exe = d.join("lines");
+        for mode in [0o755, 0o750] {
+            write(&exe, "old");
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(mode)).unwrap();
+            swap_bytes(&exe, b"new").unwrap();
+            assert_eq!(read(&exe), "new");
+            let got = std::fs::metadata(&exe).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(got, mode, "{got:o} != {mode:o}");
+        }
     }
 
     /// A swap whose copy fails leaves the running version in place.

@@ -85,6 +85,9 @@ cargo run --release -p lines-app -- --bench 20 --bench-hide-doms # same with the
 # The bench draws demand-driven (only when a view notified) and prints frames/s, paints/s per pane kind and process CPU.
 lines --source mock --headless 3 --record recordings/idle.lfr   # then: nothing may repaint once the replay has finished (exit 3)
 cargo run --release -p lines-app -- --source replay --replay recordings/idle.lfr --speed 0 --layout trading --bench 10 --bench-expect-idle
+cargo run --release -p lines-app -- --bench 20 --bench-json bench.json --bench-max-p99-ms 8 # JSON report; exit 4 if p99 > 8 ms
+# --bench-json: schema 1, integers only (frame_us p50/p95/p99/max/mean, rss bytes or null, paints incl. hidden_tab, checks, exit_code).
+# Exit codes: 0 ok, 1 couldn't run, 2 hidden pane/tab painted, 3 not idle, 4 over the p99 budget (3 > 2 > 4 when several fail).
 # Compare benchmarks A/B by alternating binaries in one session: other threads' builds load the CPU.
 cargo run -p lines-app -- --source kraken --instrument BTC/USD.KR                      # live BTC/USD.KR (or ETH/USD.KR, BTC-PERP.KR, ETH-PERP.KR)
 cargo run -p lines-app -- --source kraken --headless 60          # prints book checksums ok / mismatches / resyncs
