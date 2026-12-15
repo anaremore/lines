@@ -9,19 +9,26 @@
 //! - [`series`]: the base series each feed's indicators start from: stitched bars and exact
 //!   per-bucket trade sums, with exact vs approximate (bar-derived) buckets.
 //! - [`vwap`]: VWAP with ETH/RTH/weekly/monthly/anchored resets and ±1/2/3σ bands.
-//! - [`render`]: allocation-free chart geometry for a VWAP.
+//! - [`ma`]: moving averages (EMA, SMA, WMA) over the chart's own bars.
+//! - [`session_levels`]: prior day, overnight, opens and opening range levels from the
+//!   sessions calendar.
+//! - [`render`]: allocation-free chart geometry for a VWAP and a moving average.
 //! - [`IndicatorConfig`]: the serialisable per-chart configuration (persisted with the
 //!   workspace).
 
 pub mod delta;
 pub mod graph;
+pub mod ma;
 pub mod render;
 pub mod series;
+pub mod session_levels;
 pub mod vwap;
 
 pub use delta::{CumDelta, DeltaPoint, DeltaReset, DeltaSpec};
 pub use graph::{FeedId, Graph, GraphError, Indicator, Output, SeriesKey, SeriesType, Spec};
+pub use ma::{MaKind, MaSource, MaSpec};
 pub use series::{DeltaSums, Input, MarketSeries, Sums};
+pub use session_levels::{LevelGroup, LevelKind, SessionLevelsSpec};
 pub use vwap::{Bands, Point, Reset, Vwap, VwapSpec};
 
 use serde::{Deserialize, Serialize};
@@ -78,6 +85,31 @@ pub enum IndicatorConfig {
         #[serde(flatten, default)]
         display: Display,
         /// User styles of its bars, up/buy and down/sell bars and average line. Optional.
+        #[serde(default, skip_serializing_if = "PartStyles::is_empty")]
+        style: PartStyles,
+    },
+    /// A moving average of the chart's own bars (roadmap 10a), drawn as a line in the plot like
+    /// a VWAP; several per chart. Needs no engine node.
+    Ma {
+        #[serde(flatten)]
+        spec: MaSpec,
+        /// Index into the theme's study colors (as a VWAP's).
+        #[serde(default)]
+        color: u8,
+        #[serde(flatten, default)]
+        display: Display,
+        /// User styles of its line. Optional.
+        #[serde(default, skip_serializing_if = "PartStyles::is_empty")]
+        style: PartStyles,
+    },
+    /// Auto session levels (roadmap 10a): prior day, overnight, opens and opening range, from
+    /// the sessions calendar and the store's base bars; one per chart. Needs no engine node.
+    SessionLevels {
+        #[serde(flatten)]
+        spec: SessionLevelsSpec,
+        #[serde(flatten, default)]
+        display: Display,
+        /// User styles of each group's lines (`prior`, `overnight`, `open`, `range`). Optional.
         #[serde(default, skip_serializing_if = "PartStyles::is_empty")]
         style: PartStyles,
     },
@@ -194,6 +226,8 @@ impl IndicatorConfig {
             IndicatorConfig::Vwap { display, .. }
             | IndicatorConfig::CumDelta { display, .. }
             | IndicatorConfig::Volume { display, .. }
+            | IndicatorConfig::Ma { display, .. }
+            | IndicatorConfig::SessionLevels { display, .. }
             | IndicatorConfig::External { display, .. } => display,
         }
     }
@@ -203,6 +237,8 @@ impl IndicatorConfig {
             IndicatorConfig::Vwap { display, .. }
             | IndicatorConfig::CumDelta { display, .. }
             | IndicatorConfig::Volume { display, .. }
+            | IndicatorConfig::Ma { display, .. }
+            | IndicatorConfig::SessionLevels { display, .. }
             | IndicatorConfig::External { display, .. } => display,
         }
     }
@@ -213,6 +249,8 @@ impl IndicatorConfig {
             IndicatorConfig::Vwap { style, .. }
             | IndicatorConfig::CumDelta { style, .. }
             | IndicatorConfig::Volume { style, .. }
+            | IndicatorConfig::Ma { style, .. }
+            | IndicatorConfig::SessionLevels { style, .. }
             | IndicatorConfig::External { style, .. } => style,
         }
     }
@@ -222,18 +260,22 @@ impl IndicatorConfig {
             IndicatorConfig::Vwap { style, .. }
             | IndicatorConfig::CumDelta { style, .. }
             | IndicatorConfig::Volume { style, .. }
+            | IndicatorConfig::Ma { style, .. }
+            | IndicatorConfig::SessionLevels { style, .. }
             | IndicatorConfig::External { style, .. } => style,
         }
     }
 
     /// The same study but for its styles (a restyle needs no new engine node): its `style`
-    /// and, for a VWAP, its line's palette `color` and `display.width` (the style editor
-    /// writes the line's color and width there).
+    /// and, for a VWAP or a moving average, its line's palette `color` and `display.width`
+    /// (the style editor writes the line's color and width there).
     pub fn same_but_style(&self, other: &IndicatorConfig) -> bool {
         fn unstyled(c: &IndicatorConfig) -> IndicatorConfig {
             let mut c = c.clone();
             c.style_mut().clear();
-            if let IndicatorConfig::Vwap { color, display, .. } = &mut c {
+            if let IndicatorConfig::Vwap { color, display, .. }
+            | IndicatorConfig::Ma { color, display, .. } = &mut c
+            {
                 *color = 0;
                 display.width = Display::default().width;
             }
@@ -246,7 +288,9 @@ impl IndicatorConfig {
     /// which is all the chart's lower-pane stack needs (`lines-app` `subpane`).
     pub fn in_subpane(&self) -> bool {
         match self {
-            IndicatorConfig::Vwap { .. } => false,
+            IndicatorConfig::Vwap { .. }
+            | IndicatorConfig::Ma { .. }
+            | IndicatorConfig::SessionLevels { .. } => false,
             IndicatorConfig::CumDelta { .. } => true,
             IndicatorConfig::Volume { spec, .. } => !spec.overlay,
             IndicatorConfig::External { .. } => true,
@@ -254,7 +298,8 @@ impl IndicatorConfig {
     }
 
     /// The graph spec for a chart of bar period `period_ms`; `None` for a study drawn from
-    /// the chart's own bars (Volume), which holds no engine node.
+    /// the chart's own bars or the store's (Volume, moving averages, session levels), which
+    /// holds no engine node.
     pub fn spec(&self, period_ms: i64) -> Option<Spec> {
         match self {
             IndicatorConfig::Vwap { spec, .. } => Some(Spec::Vwap {
@@ -265,7 +310,10 @@ impl IndicatorConfig {
                 period_ms,
                 delta: *spec,
             }),
-            IndicatorConfig::Volume { .. } | IndicatorConfig::External { .. } => None,
+            IndicatorConfig::Volume { .. }
+            | IndicatorConfig::External { .. }
+            | IndicatorConfig::Ma { .. }
+            | IndicatorConfig::SessionLevels { .. } => None,
         }
     }
 }
@@ -427,6 +475,52 @@ mod tests {
         let json = serde_json::to_string(&new).unwrap();
         assert_eq!(json, r#"{"kind":"volume","overlay":true}"#);
         assert_eq!(serde_json::from_str::<IndicatorConfig>(&json).unwrap(), new);
+    }
+
+    /// A moving average and session levels: optional fields, no engine node, drawn in the
+    /// plot; an MA's color and width are styles.
+    #[test]
+    fn moving_averages_and_session_levels_round_trip() {
+        let ma = IndicatorConfig::Ma {
+            spec: MaSpec::default(),
+            color: 0,
+            display: Default::default(),
+            style: Default::default(),
+        };
+        let json = serde_json::to_string(&ma).unwrap();
+        assert_eq!(json, r#"{"kind":"ma","ma":"ema","length":20,"color":0}"#);
+        assert_eq!(serde_json::from_str::<IndicatorConfig>(&json).unwrap(), ma);
+        let bare: IndicatorConfig = serde_json::from_str(r#"{"kind":"ma"}"#).unwrap();
+        assert_eq!(bare, ma);
+        assert!(!ma.in_subpane() && ma.spec(60_000).is_none());
+        let mut restyled = ma.clone();
+        if let IndicatorConfig::Ma { color, display, .. } = &mut restyled {
+            *color = 3;
+            display.width = 4;
+        }
+        assert!(ma.same_but_style(&restyled));
+        let sma = IndicatorConfig::Ma {
+            spec: MaSpec {
+                kind: MaKind::Sma,
+                ..MaSpec::default()
+            },
+            color: 0,
+            display: Default::default(),
+            style: Default::default(),
+        };
+        assert!(!ma.same_but_style(&sma));
+        let levels = IndicatorConfig::SessionLevels {
+            spec: SessionLevelsSpec::default(),
+            display: Default::default(),
+            style: Default::default(),
+        };
+        let json = serde_json::to_string(&levels).unwrap();
+        assert_eq!(json, r#"{"kind":"session_levels"}"#);
+        assert_eq!(
+            serde_json::from_str::<IndicatorConfig>(&json).unwrap(),
+            levels
+        );
+        assert!(!levels.in_subpane() && levels.spec(60_000).is_none());
     }
 
     /// Styles are an optional nested field: a config without them writes none and loads as

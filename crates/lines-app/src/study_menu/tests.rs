@@ -354,6 +354,12 @@ fn menu_lists_studies_catalog_and_templates() {
             "+ VWAP · week",
             "+ VWAP · month",
             "+ VWAP · from a bar…",
+            "+ Moving average · EMA 9",
+            "+ Moving average · EMA 20",
+            "+ Moving average · SMA 50",
+            "+ Moving average · SMA 200",
+            "+ Moving average · WMA 20",
+            "+ Session levels · prior day, overnight, opens, opening range",
             "+ Volume",
             "+ Cumulative delta · ETH",
             "+ Cumulative delta · RTH",
@@ -1591,4 +1597,223 @@ fn only_plain_left_and_right_step_a_number() {
         m.key(&items, "right", None),
         Some(MenuCmd::Plugin(PluginCmd::Set { .. }))
     ));
+}
+
+/// Moving averages (roadmap 10a): several per chart from the Add catalog, each its own color;
+/// the editor's average, length (presets and a typed one), source, color, width and label;
+/// hide, style, move and remove as any line study.
+#[test]
+fn moving_averages_add_edit_and_remove() {
+    let src = sources();
+    let mut set = StudySet::default();
+    let m = StudyMenu::default();
+    let items = m.items(&input(&set, &src, &[]));
+    let l = labels(&items);
+    for want in [
+        "+ Moving average · EMA 9",
+        "+ Moving average · EMA 20",
+        "+ Moving average · SMA 50",
+        "+ Moving average · SMA 200",
+        "+ Moving average · WMA 20",
+    ] {
+        assert!(l.contains(&want.to_owned()), "{want}: {l:?}");
+    }
+    set.apply(&StudyAction::AddVwap(Reset::Eth));
+    set.apply(&StudyAction::AddMa(MaSpec::default()));
+    set.apply(&StudyAction::AddMa(MaSpec {
+        kind: MaKind::Sma,
+        length: 200,
+        source: MaSource::Close,
+    }));
+    let colors: Vec<u8> = set
+        .indicators
+        .iter()
+        .filter_map(|c| match c {
+            IndicatorConfig::Vwap { color, .. } | IndicatorConfig::Ma { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors, vec![0, 1, 2], "each line its own color");
+    let mut m = StudyMenu {
+        editing: Some(StudyRef::Ma(1)),
+        ..StudyMenu::default()
+    };
+    let l = labels(&m.items(&input(&set, &src, &[])));
+    for want in [
+        "EMA 20",
+        "SMA 200",
+        "  Average: EMA ▾",
+        "  Length: 20 ▾",
+        "  Source: Close ▾",
+        "  Color: 2 *",
+        "  Width: Normal *",
+        "  Label: Show in legend *",
+        "  Style: Style…",
+    ] {
+        assert!(l.contains(&want.to_owned()), "{want}: {l:?}");
+    }
+    // A typed length (Custom…), kept in range; then the presets list it, in force.
+    assert_eq!(
+        CustomTo::MaLength(1).cmd("37"),
+        Some(MenuCmd::Set(StudyAction::SetMaLength(1, 37)))
+    );
+    assert_eq!(CustomTo::MaLength(1).cmd("0"), None);
+    assert_eq!(CustomTo::MaLength(1).cmd("501"), None);
+    set.apply(&StudyAction::SetMaLength(1, 37));
+    let l = labels(&m.items(&input(&set, &src, &[])));
+    assert!(l.contains(&"  Length: 37 ▾".to_owned()), "{l:?}");
+    set.apply(&StudyAction::SetMa(
+        1,
+        MaSpec {
+            kind: MaKind::Wma,
+            length: 9,
+            source: MaSource::Hlc3,
+        },
+    ));
+    let l = labels(&m.items(&input(&set, &src, &[])));
+    assert!(l.contains(&"WMA 9 HLC3".to_owned()), "{l:?}");
+    // Color and width as a VWAP's; a style is kept on the config.
+    set.apply(&StudyAction::SetColor(1, 3));
+    set.apply(&StudyAction::SetWidth(1, 4));
+    let IndicatorConfig::Ma { color, display, .. } = &set.indicators[1] else {
+        panic!("ma")
+    };
+    assert_eq!((*color, display.width), (3, 4));
+    let mut looks = study_style::vwap_looks(&set.indicators[1]).to_vec();
+    looks.truncate(1);
+    if let crate::style_editor::PartStyle::Line(l) = &mut looks[0].style {
+        l.line = lines_core::style::LineType::Dashed;
+    }
+    set.apply(&StudyAction::SetStyle(StudyRef::Ma(1), looks));
+    assert_eq!(set.indicators[1].style()["line"]["line"], "dashed");
+    // Hide, move and remove.
+    set.apply(&StudyAction::ToggleHidden(StudyRef::Ma(1)));
+    assert!(set.is_hidden(&StudyRef::Ma(1)));
+    assert!(set.can_move(&StudyRef::Ma(1), true));
+    set.apply(&StudyAction::Move(StudyRef::Ma(1), true));
+    assert!(matches!(set.indicators[0], IndicatorConfig::Ma { .. }));
+    assert!(set.names(&StudyRef::Ma(0)) && !set.names(&StudyRef::Ma(1)));
+    set.apply(&StudyAction::Remove(StudyRef::Ma(0)));
+    assert_eq!(set.indicators.len(), 2);
+    assert_eq!(
+        short_name(&set, &StudyRef::Ma(1), &|_| None),
+        "SMA 200",
+        "named by its own spec"
+    );
+    m.editing = None;
+    // A copy to another chart: the same average once, a free color there.
+    let copy = set.copy_of(&StudyRef::Ma(1)).unwrap();
+    let mut other = StudySet::default();
+    other.apply(&StudyAction::AddVwap(Reset::Eth));
+    assert!(other.add_copy(&copy));
+    assert!(!other.add_copy(&copy), "never doubled");
+    let IndicatorConfig::Ma { color, .. } = &other.indicators[1] else {
+        panic!("ma")
+    };
+    assert_eq!(*color, 2, "its color, free there");
+}
+
+/// Session levels: one per chart, every group on; the editor's group switches (Overnight only
+/// with RTH), the opening range's length, the label and the chart's label placement.
+#[test]
+fn session_levels_add_edit_and_remove() {
+    let src = sources();
+    let mut set = StudySet::default();
+    let m = StudyMenu::default();
+    let l = labels(&m.items(&input(&set, &src, &[])));
+    let entry = "+ Session levels · prior day, overnight, opens, opening range";
+    assert!(l.contains(&entry.to_owned()), "{l:?}");
+    set.apply(&StudyAction::AddSessionLevels);
+    set.apply(&StudyAction::AddSessionLevels);
+    assert_eq!(set.indicators.len(), 1, "one per chart");
+    let l = labels(&m.items(&input(&set, &src, &[])));
+    assert!(!l.contains(&entry.to_owned()), "not offered twice");
+    assert!(l.contains(&"Session levels · OR 15m".to_owned()), "{l:?}");
+    let m = StudyMenu {
+        editing: Some(StudyRef::Session(0)),
+        ..StudyMenu::default()
+    };
+    let items = m.items(&input(&set, &src, &[]));
+    let l = labels(&items);
+    for want in [
+        "  Show: All ▾",
+        "  Range: 15 min ▾",
+        "  Label: Show in legend *",
+        "  Level labels: Axis *",
+        "  Style: Style…",
+    ] {
+        assert!(l.contains(&want.to_owned()), "{want}: {l:?}");
+    }
+    let Some(Item::Drop { options, .. }) = items
+        .iter()
+        .find(|i| matches!(i, Item::Drop { group: "Show", .. }))
+    else {
+        panic!("Show")
+    };
+    let names: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(names, ["Prior day", "Overnight", "Opens", "Opening range"]);
+    // Overnight turned off through its own option.
+    let MenuCmd::Set(a) = options[1].cmd.clone() else {
+        panic!("set")
+    };
+    set.apply(&a);
+    let IndicatorConfig::SessionLevels { spec, .. } = set.indicators[0] else {
+        panic!("levels")
+    };
+    assert!(!spec.overnight && spec.prior && spec.open && spec.range);
+    // Without RTH there is no overnight to show.
+    let no_rth = MenuInput {
+        has_rth: false,
+        ..input(&set, &src, &[])
+    };
+    let Some(Item::Drop { options, .. }) = m
+        .items(&no_rth)
+        .into_iter()
+        .find(|i| matches!(i, Item::Drop { group: "Show", .. }))
+    else {
+        panic!("Show")
+    };
+    assert!(options.iter().all(|o| o.label != "Overnight"));
+    // The range's length; with the range off it isn't offered.
+    set.apply(&StudyAction::SetSessionLevels(
+        0,
+        SessionLevelsSpec {
+            range_min: 5,
+            ..spec
+        },
+    ));
+    let l = labels(&m.items(&input(&set, &src, &[])));
+    assert!(l.contains(&"  Range: 5 min ▾".to_owned()), "{l:?}");
+    set.apply(&StudyAction::SetSessionLevels(
+        0,
+        SessionLevelsSpec {
+            range: false,
+            ..spec
+        },
+    ));
+    let l = labels(&m.items(&input(&set, &src, &[])));
+    assert!(!l.iter().any(|x| x.starts_with("  Range")), "{l:?}");
+    // Styles per group, hidden, re-added shows it, removed.
+    let looks = study_style::read(set.indicators[0].style(), &study_style::SESSION).to_vec();
+    let mut restyled = looks.clone();
+    if let crate::style_editor::PartStyle::Line(l) = &mut restyled[study_style::SESSION_OPEN].style
+    {
+        l.width = 3;
+    }
+    set.apply(&StudyAction::SetStyle(StudyRef::Session(0), restyled));
+    assert_eq!(set.indicators[0].style()["open"]["width"], 3);
+    assert!(
+        set.indicators[0].style().get("prior").is_none(),
+        "only what changed"
+    );
+    set.apply(&StudyAction::ToggleHidden(StudyRef::Session(0)));
+    assert!(set.is_hidden(&StudyRef::Session(0)));
+    set.apply(&StudyAction::AddSessionLevels);
+    assert!(!set.is_hidden(&StudyRef::Session(0)) && set.indicators.len() == 1);
+    assert_eq!(
+        short_name(&set, &StudyRef::Session(0), &|_| None),
+        "Session levels"
+    );
+    set.apply(&StudyAction::Remove(StudyRef::Session(0)));
+    assert!(set.indicators.is_empty());
 }

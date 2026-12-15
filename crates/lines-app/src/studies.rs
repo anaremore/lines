@@ -1,7 +1,10 @@
 //! A chart pane's indicators (roadmap 5c): VWAPs from the shared indicator engine, drawn in the
 //! plot, cumulative delta (roadmap 10e) drawn as candles in a lower pane below it, and Volume
 //! (from the chart's own bars, no engine node) in a lower pane or along the plot's bottom, with a
-//! legend.
+//! legend. Moving averages (roadmap 10a, from the chart's own bars, no engine node) draw through
+//! the VWAP's line, tags and legend path ([`plot_line`]); session levels (from the store's base
+//! bars and the sessions calendar) draw as horizontal lines with their own tags, placed where
+//! the chart's study labels go and clear of every other tag.
 //!
 //! Lower panes (`crate::subpane`): every shown study whose config says `in_subpane` gets one,
 //! in the studies' order; the chart asks for pane `k`'s scale, paint, title and newest value
@@ -33,7 +36,8 @@ use lines_core::volume::{VolumeBar, VolumeFrame, VolumeOptions};
 use lines_core::{BarsView, Product, Viewport};
 use lines_feed::indicators::{FeedInfo, IndicatorHandle, engine};
 use lines_indicators::render::{Column, DeltaCandle, build_columns, build_delta_candles};
-use lines_indicators::{Bands, IndicatorConfig, Reset};
+use lines_indicators::session_levels::{LevelKind, Levels};
+use lines_indicators::{Bands, Display, IndicatorConfig, Reset, SessionLevelsSpec};
 
 use crate::series_pane::{ExtFrame, ExtStatus};
 use crate::study_menu::StudyRef;
@@ -75,6 +79,15 @@ struct Study {
     /// looked up again only when the registered sources change: never every frame).
     ext_gen: u64,
     ext: ExtFrame,
+    /// Session levels: this trade date's levels, what they were computed from (recomputed
+    /// only when that changes), and this frame's rows on the plot.
+    levels: Levels,
+    levels_key: Option<LevelsKey>,
+    level_rows: [Option<LevelRow>; 9],
+    /// Session levels: the product has RTH (names the session's open "ETH Open", else "Open").
+    has_rth: bool,
+    /// A moving average has fewer bars than its length (the legend says so).
+    short: bool,
     error: Option<String>,
     /// The band fill as drawn under the candles (`Theme::under_candles`) for (theme, fill as
     /// styled, nested bands): computed when one of them changes, not every frame.
@@ -85,6 +98,97 @@ struct Study {
 }
 
 type OverlayCap = (&'static str, [Hsla; 3], [Hsla; 3]);
+
+/// What a study's session levels were computed from: the product (its calendar), the base
+/// bars' count, first time and newest bar, and the options.
+type LevelsKey = (
+    Option<lines_core::ProductId>,
+    usize,
+    i64,
+    Option<lines_core::Bar>,
+    SessionLevelsSpec,
+);
+
+/// A session level on this frame's plot: which, its y and where its line starts (plot px),
+/// its price and whether it is partial.
+#[derive(Copy, Clone, Debug)]
+struct LevelRow {
+    kind: LevelKind,
+    y: f32,
+    x0: f32,
+    price: lines_core::Price,
+    partial: bool,
+}
+
+/// The look index of a session level's group (`study_style::SESSION`).
+fn level_part(k: LevelKind) -> usize {
+    use lines_indicators::LevelGroup as G;
+    match k.group() {
+        G::Prior => study_style::SESSION_PRIOR,
+        G::Overnight => study_style::SESSION_OVERNIGHT,
+        G::Open => study_style::SESSION_OPEN,
+        G::Range => study_style::SESSION_RANGE,
+    }
+}
+
+/// A session level line's color as drawn (its group's look; a study color by default).
+fn level_color(theme: &Theme, looks: &[Look], k: LevelKind) -> LineColor {
+    let l = looks[level_part(k)].line();
+    theme.part_color(l.color, theme.text_main, l.opacity)
+}
+
+/// A session level tag's words: the names of the levels in `mask` (bits by `LevelKind`
+/// index) that meet at one price, then the price, and "partial" when any is (never a partial
+/// level read as complete): "PDH = ONH 6012.25 · partial".
+fn write_levels<W: std::fmt::Write>(
+    mask: u16,
+    rth: bool,
+    partial: bool,
+    price: lines_core::Price,
+    fmt: &lines_core::PriceFormat,
+    out: &mut W,
+) {
+    for (n, k) in LevelKind::ALL
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, k)| k)
+        .enumerate()
+    {
+        if n > 0 {
+            let _ = out.write_str(" = ");
+        }
+        let _ = out.write_str(k.label(rth));
+    }
+    let _ = out.write_char(' ');
+    let _ = fmt.write(price, out);
+    if partial {
+        let _ = out.write_str(" · partial");
+    }
+}
+
+/// A study drawn as a line in the plot through the VWAP's path (a VWAP or a moving average):
+/// its bands (none for a moving average) and display.
+fn plot_line(c: &IndicatorConfig) -> Option<(Bands, &Display)> {
+    match c {
+        IndicatorConfig::Vwap { spec, display, .. } => Some((spec.bands, display)),
+        IndicatorConfig::Ma { display, .. } => Some((Bands(0), display)),
+        _ => None,
+    }
+}
+
+/// A plot line's name in its tags: a VWAP's session ("ETH"), a moving average's "EMA 20".
+fn write_line_name<W: std::fmt::Write>(c: &IndicatorConfig, out: &mut W) {
+    match c {
+        IndicatorConfig::Vwap { spec, .. } => {
+            let _ = out.write_str(spec.reset.label());
+        }
+        IndicatorConfig::Ma { spec, .. } => {
+            let _ = spec.write_name(out);
+        }
+        _ => {}
+    }
+}
 
 /// How opaque Volume's overlay bars are (of their pane color) before the under-candles hold.
 const OVERLAY_ALPHA: f32 = 0.35;
@@ -173,6 +277,10 @@ struct AxisMark {
     key: (usize, Tag, i64),
     color: Hsla,
     at: [f32; 4],
+    /// For a tag at its line's price: where its leader starts (plot x, the plot's or the
+    /// label column's right edge) and the line's y. A tag stacked off that price draws a
+    /// short elbow back to it, as the levels layer's tags do.
+    lead: Option<(f32, f32)>,
 }
 
 /// Whether a marker box `[y, y + h)` stays clear of every blocked span (the last-price tag,
@@ -183,7 +291,7 @@ fn clear_of(blocked: &[(f32, f32)], y: f32, h: f32) -> bool {
 
 /// Tags one frame moves out of the plot, at most: off-scale markers to the price axis, and
 /// end tags to the axis or the label column (later ones are dropped).
-const MAX_AXIS_MARKS: usize = 12;
+const MAX_AXIS_MARKS: usize = 24;
 
 /// Where this frame's VWAP tags may go outside the plot, from the chart's study label
 /// placement ([`crate::levels_layer::LabelPlace`]).
@@ -241,13 +349,35 @@ fn taken_tops(marks: &[Option<AxisMark>]) -> ([f32; MAX_AXIS_MARKS], usize) {
 
 /// The nearest free row for a tag `h` tall that wants top `want` on a plot `ph` tall: its own,
 /// else a row up or down, at most two rows away, clear of `blocked` and of `taken` (tops of
-/// tags already there, each `h` tall). `None`: none is free (the tag isn't drawn).
+/// tags already there, each `h` tall), and never across a blocked row (the last-price tag
+/// among them): a price below the last price keeps its tag below that price's tag, so the
+/// tags' order never says the wrong side. `None`: none is free (the tag isn't drawn).
 fn free_row(want: f32, h: f32, ph: f32, blocked: &[(f32, f32)], taken: &[f32]) -> Option<f32> {
     let top = |y: f32| y.clamp(0.0, (ph - h).max(0.0));
+    let mid = want + h * 0.5;
+    let same_side = |y: f32| {
+        blocked.iter().all(|&(t, b)| {
+            let c = (t + b) * 0.5;
+            (mid - c) * (y + h * 0.5 - c) >= 0.0
+        })
+    };
     [0.0f32, -1.0, 1.0, -2.0, 2.0]
         .iter()
         .map(|k| top(want + k * (h + crate::zoom::f(1.0))))
-        .find(|&y| clear_of(blocked, y, h) && taken.iter().all(|&t| y + h <= t || y >= t + h))
+        .find(|&y| {
+            clear_of(blocked, y, h)
+                && same_side(y)
+                && taken.iter().all(|&t| y + h <= t || y >= t + h)
+        })
+}
+
+/// Where a tag's leader starts under `place` (plot x): the label column's right edge for a tag
+/// in the price axis, the plot's edge for one in the column.
+fn lead_x(room: &TagRoom<'_>, place: crate::levels_layer::LabelPlace, pw: f32) -> f32 {
+    match place {
+        crate::levels_layer::LabelPlace::Axis => pw + room.column,
+        _ => pw,
+    }
 }
 
 /// Where an off-scale marker `w` wide goes when the strip right of the newest bar (clear from
@@ -276,6 +406,9 @@ enum Tag {
     /// An off-scale line's band edge at the end, right of the newest bar: "ETH −1σ 6002.25"
     /// (`+k` / `-k`: the ±kσ edge).
     Band(i8),
+    /// Session levels meeting at one price (bits by `LevelKind` index; bit 15: the product
+    /// has RTH), partial or not: "PDH = ONH 6012.25 · partial".
+    Level(u16, bool),
 }
 
 const MAX_TAGS: usize = 256;
@@ -328,8 +461,8 @@ fn write_names<W: std::fmt::Write>(list: &[Study], mask: u8, out: &mut W) {
         if n > 0 {
             let _ = out.write_str(" = ");
         }
-        if let Some(IndicatorConfig::Vwap { spec, .. }) = list.get(k).map(|s| &s.config) {
-            let _ = out.write_str(spec.reset.label());
+        if let Some(s) = list.get(k) {
+            write_line_name(&s.config, out);
         }
     }
 }
@@ -427,16 +560,17 @@ fn write_when<W: std::fmt::Write>(
     let _ = zone.write_label(from, out);
 }
 
-/// A VWAP's off-scale marker: "ETH 6009.50 ▲" (direction by the arrow, not color).
+/// A line's off-scale marker: "ETH 6009.50 ▲", "EMA 20 6009.50 ▲" (direction by the arrow,
+/// not color).
 fn write_edge<W: std::fmt::Write>(
-    reset: Reset,
+    c: &IndicatorConfig,
     band: i8,
     price: lines_core::Price,
     fmt: &lines_core::PriceFormat,
     above: bool,
     out: &mut W,
 ) {
-    let _ = out.write_str(reset.label());
+    write_line_name(c, out);
     if band != 0 {
         write_band(band, out);
     }
@@ -643,7 +777,12 @@ fn bands_label(b: Bands) -> &'static str {
 /// A study's looks from its configuration.
 fn looks(c: &IndicatorConfig) -> Vec<Look> {
     match c {
-        IndicatorConfig::Vwap { .. } => study_style::vwap_looks(c).to_vec(),
+        IndicatorConfig::Vwap { .. } | IndicatorConfig::Ma { .. } => {
+            study_style::vwap_looks(c).to_vec()
+        }
+        IndicatorConfig::SessionLevels { style, .. } => {
+            study_style::read(style, &study_style::SESSION).to_vec()
+        }
         IndicatorConfig::CumDelta { style, .. } => {
             study_style::read(style, &study_style::DELTA).to_vec()
         }
@@ -713,9 +852,10 @@ pub enum LowerTitle {
 /// makes the opaque color its legend shows and its bands follow).
 fn vwap_line(c: &IndicatorConfig, looks: &[Look]) -> (u8, Color) {
     let index = match c {
-        IndicatorConfig::Vwap { color, .. } => *color,
+        IndicatorConfig::Vwap { color, .. } | IndicatorConfig::Ma { color, .. } => *color,
         IndicatorConfig::CumDelta { .. }
         | IndicatorConfig::Volume { .. }
+        | IndicatorConfig::SessionLevels { .. }
         | IndicatorConfig::External { .. } => 0,
     };
     (index, looks[study_style::VWAP_LINE].color())
@@ -744,6 +884,11 @@ impl Studies {
                     off_scale: false,
                     vol: VolumeFrame::default(),
                     ext: ExtFrame::default(),
+                    levels: Levels::default(),
+                    levels_key: None,
+                    level_rows: [None; 9],
+                    has_rth: false,
+                    short: false,
                     error: None,
                     fill_cap: Cell::new(None),
                     overlay_cap: Cell::new(None),
@@ -828,10 +973,13 @@ impl Studies {
 
     /// Under the store lock, after the viewport update: build this frame's columns.
     /// `bars`: the chart's bars (its timeframe's); the engine's points are per 1-minute bar.
+    /// `base`: the store's base (1-minute) bars, which session levels are computed from.
     /// `fp`: the store's per-minute footprints (Volume's buy/sell split on time bars).
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         bars: BarsView<'_>,
+        base: &[lines_core::Bar],
         fp: &Footprint,
         levels: &crate::levels_layer::LevelsLayer,
         vp: &Viewport,
@@ -851,7 +999,7 @@ impl Studies {
         if self
             .list
             .iter()
-            .any(|s| matches!(&s.config, IndicatorConfig::Vwap { display, .. } if !display.hidden))
+            .any(|s| plot_line(&s.config).is_some_and(|(_, d)| !d.hidden))
         {
             if self.bar_boxes.capacity() < max_columns {
                 self.bar_boxes.reserve(max_columns);
@@ -892,6 +1040,73 @@ impl Studies {
                 let axis = lines_core::drawings::TimeAxis::new(bars);
                 s.ext
                     .build(def, levels.source_view(&spec.source), &axis, vp);
+                continue;
+            }
+            if let IndicatorConfig::Ma { spec, display, .. } = &s.config {
+                // A hidden moving average does no work (its buffer included).
+                if display.hidden {
+                    continue;
+                }
+                if s.columns.capacity() < max_columns {
+                    // Only when the plot grows wider than ever before (as the candle scene).
+                    s.columns.reserve(max_columns - s.columns.len());
+                }
+                let last =
+                    lines_indicators::render::build_ma_columns(spec, bars, vp, &mut s.columns);
+                // The value at the newest bar, as a VWAP's (panned back, its off-scale
+                // marker and end tag still know where the line is now).
+                let newest = bars.bars.last().map(|b| b.time);
+                let last = match last {
+                    Some((t, v)) if Some(t) == newest => Some((t, v)),
+                    _ => newest.zip(lines_indicators::ma::newest(spec, bars.bars)),
+                };
+                s.newest_time = last.map(|(t, _)| t);
+                s.newest_vwap = last.map(|(_, v)| v);
+                s.short = bars.len() < spec.period();
+                continue;
+            }
+            if let IndicatorConfig::SessionLevels { spec, display, .. } = &s.config {
+                if display.hidden {
+                    continue;
+                }
+                let feed = self.feed.map(|f| f.product);
+                let cal = feed.and_then(lines_feed::catalog::sessions);
+                s.has_rth = cal.is_some_and(|c| c.has_rth());
+                // Recomputed only when the product, the base bars or the options changed.
+                let key = (
+                    feed,
+                    base.len(),
+                    base.first().map_or(0, |b| b.time.0),
+                    base.last().copied(),
+                    *spec,
+                );
+                if s.levels_key != Some(key) {
+                    s.levels = cal.map_or_else(Levels::default, |c| {
+                        lines_indicators::session_levels::compute(c, base, spec)
+                    });
+                    s.levels_key = Some(key);
+                }
+                s.level_rows = [None; 9];
+                let half = (vp.bar_px * 0.5) as f32;
+                for (row, l) in s.level_rows.iter_mut().zip(s.levels.iter()) {
+                    // Its line starts at the bar holding its window's start (the plot's left
+                    // edge when that is before the first bar shown): on hour, day and week
+                    // bars the start falls inside a bar, never past the newest.
+                    let i = bars
+                        .bars
+                        .partition_point(|b| b.time <= l.since)
+                        .saturating_sub(1);
+                    if bars.is_empty() {
+                        continue;
+                    }
+                    *row = Some(LevelRow {
+                        kind: l.kind,
+                        y: vp.price_to_y(l.price.0 as f64) as f32,
+                        x0: vp.index_to_x(i as f64) as f32 - half,
+                        price: l.price,
+                        partial: l.partial,
+                    });
+                }
                 continue;
             }
             if let IndicatorConfig::Volume { spec, display, .. } = &s.config {
@@ -940,7 +1155,10 @@ impl Studies {
                     s.newest = out.candles.last().map(|p| p.close);
                     s.approx = s.candles.iter().any(|c| c.approx);
                 }
-                IndicatorConfig::Volume { .. } | IndicatorConfig::External { .. } => {} // above
+                IndicatorConfig::Volume { .. }
+                | IndicatorConfig::External { .. }
+                | IndicatorConfig::Ma { .. }
+                | IndicatorConfig::SessionLevels { .. } => {} // above
             }
             if s.error.is_none()
                 && let Some(e) = &out.error
@@ -981,6 +1199,7 @@ impl Studies {
     ) -> bool {
         self.axis_marks = [None; MAX_AXIS_MARKS];
         self.paint_layer(origin, theme, window, false);
+        self.paint_levels(origin, vp, theme, window);
         labels && self.paint_tags(origin, vp, theme, fmt, label_px, room, covers, window, cx)
     }
 
@@ -1001,6 +1220,27 @@ impl Studies {
                 continue;
             };
             let [x, y, w, h] = m.at;
+            // Stacked off its line's price: a 1 px elbow from that price to the tag.
+            if let Some((lx, ly)) = m.lead
+                && (ly - (y + h * 0.5)).abs() > 0.5
+                && x - lx >= crate::zoom::f(3.0)
+            {
+                let (ox, oy) = origin;
+                let hair = 1.0;
+                let stub = ((x - lx) * 0.5).floor();
+                let mid = y + h * 0.5;
+                let (a, b) = (ly.min(mid), ly.max(mid));
+                for [qx, qy, qw, qh] in [
+                    [lx, ly - hair * 0.5, stub + hair, hair],
+                    [lx + stub, a - hair * 0.5, hair, b - a + hair],
+                    [lx + stub, mid - hair * 0.5, x - lx - stub, hair],
+                ] {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox + qx), px(oy + qy)), size(px(qw), px(qh))),
+                        m.color,
+                    ));
+                }
+            }
             let (x, y) = (origin.0 + x, origin.1 + y);
             window.paint_quad(fill(
                 Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
@@ -1103,7 +1343,7 @@ impl Studies {
         let tags = &mut self.tags;
         let boxes = &self.bar_boxes;
         for (k, s) in self.list.iter().enumerate().take(8) {
-            let IndicatorConfig::Vwap { spec, display, .. } = &s.config else {
+            let Some((bands, display)) = plot_line(&s.config) else {
                 continue;
             };
             if display.hidden {
@@ -1185,7 +1425,7 @@ impl Studies {
                 if !fill_shows || (off && line_above == side) {
                     continue;
                 }
-                let edge = (1..=3u8).filter(|&b| spec.bands.has(b)).find(|&b| {
+                let edge = (1..=3u8).filter(|&b| bands.has(b)).find(|&b| {
                     let i = usize::from(b - 1);
                     let y = if side { last.up[i] } else { last.down[i] };
                     let (lo, hi) = (last.up[i].min(last.down[i]), last.up[i].max(last.down[i]));
@@ -1207,7 +1447,7 @@ impl Studies {
                     words,
                     label_px,
                     window,
-                    |o| write_edge(spec.reset, band, lines_core::Price(v), fmt, above, o),
+                    |o| write_edge(&s.config, band, lines_core::Price(v), fmt, above, o),
                 );
                 let row = &mut edge_rows[usize::from(!above)];
                 let w = f32::from(line.width) + pad * 2.0 + bars_w(1);
@@ -1233,6 +1473,7 @@ impl Studies {
                             key: (k, Tag::Edge(above, band), v),
                             color: colors[k],
                             at: [x, ty, w, h],
+                            lead: None,
                         });
                         n_axis += 1;
                         continue;
@@ -1258,6 +1499,7 @@ impl Studies {
                             key: (k, Tag::Edge(above, band), v),
                             color: colors[k],
                             at: [x, ty, w, h],
+                            lead: None,
                         });
                         n_axis += 1;
                     }
@@ -1282,7 +1524,7 @@ impl Studies {
                 // study's color in view is never read as its VWAP).
                 if at_newest {
                     for b in 1..=3u8 {
-                        if !spec.bands.has(b) {
+                        if !bands.has(b) {
                             continue;
                         }
                         let i = usize::from(b - 1);
@@ -1375,6 +1617,10 @@ impl Studies {
             }
         }
         let mut next_top = f32::MIN;
+        // The tops of the tags drawn on the chart right of the newest bar (session level tags
+        // keep clear of them).
+        let mut chart_taken = [0.0f32; MAX_ENDS + 9];
+        let mut n_chart = 0;
         for &(mask, y, x_end, v, band) in &groups[..n_groups] {
             let first = mask.trailing_zeros() as usize;
             let list = &self.list;
@@ -1415,6 +1661,7 @@ impl Studies {
                     key: (first, tag, v),
                     color: colors[first],
                     at: [x, ty, w, h],
+                    lead: Some((lead_x(&room, place, pw), y)),
                 });
                 n_axis += 1;
                 continue;
@@ -1432,6 +1679,10 @@ impl Studies {
             if covered(covers, ox + x, oy + ty, w, h) {
                 continue;
             }
+            if n_chart < chart_taken.len() {
+                chart_taken[n_chart] = ty;
+                n_chart += 1;
+            }
             let mut cs = [Hsla::default(); 8];
             for (i, k) in mask_iter(mask).enumerate() {
                 cs[i] = colors[k];
@@ -1440,6 +1691,37 @@ impl Studies {
             let o = point(px(ox + x + bars_w(n) + pad), px(oy + ty));
             let _ = line.paint(o, line_h, TextAlign::Left, None, window, cx);
             crate::layout_rec::line(window, &line, o, line_h, "");
+        }
+        // Session levels' tags: where the chart's study labels go, clear of every tag there.
+        let ctx = LevelTagCtx {
+            origin,
+            room: &room,
+            place,
+            label_px,
+            fmt,
+            covers,
+        };
+        let newest_right = self.newest_right.filter(|_| self.newest_on_plot);
+        for (k, s) in self.list.iter().enumerate() {
+            let IndicatorConfig::SessionLevels { display, .. } = &s.config else {
+                continue;
+            };
+            if display.hidden {
+                continue;
+            }
+            paint_level_tags(
+                k,
+                s,
+                &ctx,
+                vp,
+                theme,
+                newest_right,
+                tags,
+                (&mut axis_marks, &mut n_axis),
+                (&mut chart_taken, &mut n_chart),
+                window,
+                cx,
+            );
         }
         self.axis_marks = axis_marks;
         // A line whose end tags changed (off the plot or back, an edge in or out): so does
@@ -1490,7 +1772,7 @@ impl Studies {
         // (studies, value, band): lines merged by value, band edges one each.
         let mut groups: Vec<(u8, i64, i8)> = Vec::new();
         for (k, s) in self.list.iter().enumerate().take(8) {
-            let IndicatorConfig::Vwap { spec, display, .. } = &s.config else {
+            let Some((bands, display)) = plot_line(&s.config) else {
                 continue;
             };
             if display.hidden {
@@ -1514,7 +1796,7 @@ impl Studies {
                     None => groups.push((1 << k, v, 0)),
                 }
             }
-            for b in (1..=3u8).filter(|&b| spec.bands.has(b)) {
+            for b in (1..=3u8).filter(|&b| bands.has(b)) {
                 let d = sd * f64::from(b);
                 for (v, band) in [(v + d, b as i8), (v - d, -(b as i8))] {
                     if wants(band) {
@@ -1533,6 +1815,39 @@ impl Studies {
             let _ = fmt.write(lines_core::Price(v), &mut texts);
             texts.push('\n');
         }
+        // Session levels' tags want the same room (one color bar each, as `groups`' entries
+        // with one study): measured as they read, merged by price.
+        if self.newest_on_plot {
+            for s in &self.list {
+                let IndicatorConfig::SessionLevels { display, .. } = &s.config else {
+                    continue;
+                };
+                if display.hidden {
+                    continue;
+                }
+                let mut seen: Vec<(lines_core::Price, u16, bool)> = Vec::new();
+                for r in s.level_rows.iter().flatten() {
+                    let bit = 1u16
+                        << LevelKind::ALL
+                            .iter()
+                            .position(|k| *k == r.kind)
+                            .unwrap_or(0);
+                    match seen.iter_mut().find(|e| e.0 == r.price) {
+                        Some(e) => {
+                            e.1 |= bit;
+                            e.2 |= r.partial;
+                        }
+                        None => seen.push((r.price, bit, r.partial)),
+                    }
+                }
+                for (price, mask, partial) in seen {
+                    write_levels(mask, s.has_rth, partial, price, fmt, &mut texts);
+                    texts.push('\n');
+                    groups.push((1, price.0, 0));
+                }
+            }
+        }
+
         let zoom = crate::zoom::generation();
         if texts == self.end_texts && zoom == self.end_zoom {
             return;
@@ -1621,7 +1936,7 @@ impl Studies {
         let (ox, oy) = (origin.0, origin.1);
         let at = |x: f32, y: f32| point(px(ox + x), px(oy + y));
         for s in &self.list {
-            let IndicatorConfig::Vwap { spec, display, .. } = &s.config else {
+            let Some((band_set, display)) = plot_line(&s.config) else {
                 continue; // sub-pane studies paint in `paint_subpane`
             };
             if display.hidden {
@@ -1644,7 +1959,7 @@ impl Studies {
                     base.opacity(study_style::VWAP_FILL_ALPHA),
                     fill.opacity(),
                 ),
-                band_layers(spec.bands),
+                band_layers(band_set),
             );
             let band_px = study_style::vwap_px(band_line.width);
             let band_color = edge_color(
@@ -1684,7 +1999,7 @@ impl Studies {
                 let col = |i: usize| &pts[i.min(pts.len() - 1)];
                 // Bands: widest first, translucent, nested.
                 for k in (1..=3u8).rev() {
-                    if !spec.bands.has(k) || (!back && !bands.shown) {
+                    if !band_set.has(k) || (!back && !bands.shown) {
                         continue;
                     }
                     let kk = k as usize - 1;
@@ -1747,6 +2062,42 @@ impl Studies {
                 }
                 b.paint(window, line, "VWAP");
                 start = end;
+            }
+        }
+    }
+
+    /// Session levels' lines over the candles: each from the first bar of its window to the
+    /// plot's right edge, in its group's look (a line type per group, so groups differ by more
+    /// than color; the tags name them).
+    fn paint_levels(&self, origin: (f32, f32), vp: &Viewport, theme: &Theme, window: &mut Window) {
+        let (ox, oy) = origin;
+        let (pw, ph) = (vp.width as f32, vp.height as f32);
+        for s in &self.list {
+            let IndicatorConfig::SessionLevels { display, .. } = &s.config else {
+                continue;
+            };
+            if display.hidden {
+                continue;
+            }
+            for r in s.level_rows.iter().flatten() {
+                if !(0.0..=ph).contains(&r.y) || r.x0 >= pw {
+                    continue;
+                }
+                let look = s.looks[level_part(r.kind)].line();
+                let w = f32::from(look.width.clamp(1, 4));
+                let c = level_color(theme, &s.looks, r.kind);
+                let d = dash(look.line, w);
+                // On whole device pixels, so a level is crisp at every DPI: an odd number of
+                // device pixels wide is centered on a pixel's middle, an even one on its edge.
+                let scale = window.scale_factor();
+                let dev = (w * scale).round().max(1.0);
+                let half = if dev as i32 % 2 == 1 { 0.5 } else { 0.0 };
+                let y = (((oy + r.y) * scale).floor() + half) / scale;
+                let w = dev / scale;
+                let mut b = crate::eyedropper::Stroke::new(stroke(px(w), &d), w);
+                b.move_to(point(px(ox + r.x0.max(0.0)), px(y)));
+                b.line_to(point(px(ox + pw), px(y)));
+                b.paint(window, c, "Session level");
             }
         }
     }
@@ -1823,7 +2174,9 @@ impl Studies {
                     styles,
                 }
             }),
-            IndicatorConfig::Vwap { .. } => None,
+            IndicatorConfig::Vwap { .. }
+            | IndicatorConfig::Ma { .. }
+            | IndicatorConfig::SessionLevels { .. } => None,
         }
     }
 
@@ -1984,12 +2337,7 @@ impl Studies {
         let no_rth = lines_feed::catalog::sessions(product.id).is_some_and(|c| !c.has_rth());
         let mut rows = Vec::new();
         for (i, s) in self.list.iter().enumerate().filter(|(_, s)| listed(s)) {
-            let r = match &s.config {
-                IndicatorConfig::Vwap { .. } => StudyRef::Vwap(i),
-                IndicatorConfig::CumDelta { .. } => StudyRef::Delta(i),
-                IndicatorConfig::Volume { .. } => StudyRef::Volume(i),
-                IndicatorConfig::External { .. } => StudyRef::External(i),
-            };
+            let r = crate::study_menu::study_ref(i, &s.config);
             // Hidden: listed, dimmed, one click from coming back (it does no work meanwhile).
             if s.config.display().hidden {
                 let name = match &s.config {
@@ -2000,6 +2348,8 @@ impl Studies {
                         format!("Cumulative delta · {}", spec.reset.label())
                     }
                     IndicatorConfig::Volume { .. } => "Volume".to_owned(),
+                    IndicatorConfig::Ma { spec, .. } => spec.name(),
+                    IndicatorConfig::SessionLevels { .. } => "Session levels".to_owned(),
                     c @ IndicatorConfig::External { spec, .. } => {
                         ext_def(c).map_or_else(|| spec.study.clone(), |d| d.name.to_owned())
                     }
@@ -2007,7 +2357,9 @@ impl Studies {
                 // Its swatch's place stays, so the row keeps its shape when hidden: a dashed line
                 // in dim text, the dimmed state (docs/design.md: never a hand fade).
                 let swatch = match &s.config {
-                    IndicatorConfig::Vwap { .. } => {
+                    IndicatorConfig::Vwap { .. }
+                    | IndicatorConfig::Ma { .. }
+                    | IndicatorConfig::SessionLevels { .. } => {
                         Some(vwap_swatch((theme.text_dim, LineType::Dashed), None))
                     }
                     c @ IndicatorConfig::Volume { .. } if !c.in_subpane() => {
@@ -2046,6 +2398,113 @@ impl Studies {
                         .child(div().text_color(theme.text_main).child(name)),
                     false,
                 ));
+                continue;
+            }
+            if let IndicatorConfig::Ma { spec, .. } = &s.config {
+                // A moving average: its line's swatch and its name in the line's color (where
+                // that is AA on the legend box), and when the chart has too few bars for it.
+                let (index, line_c) = vwap_line(&s.config, &s.looks);
+                let c = theme.study_line(index, line_c);
+                let look = s.looks[study_style::VWAP_LINE].line();
+                let drawn = theme.part_color(Color::Own, c, look.opacity);
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(vwap_swatch((drawn, look.line), None))
+                    .child(div().text_color(theme.legend_text(c)).child(spec.name()));
+                if s.short {
+                    row = row.child(
+                        div()
+                            .text_color(theme.text_dim)
+                            .child(format!("needs {} bars", spec.period())),
+                    );
+                }
+                rows.push((r, row, false));
+                continue;
+            }
+            if let IndicatorConfig::SessionLevels { spec, .. } = &s.config {
+                // Session levels: the prior day's look as the swatch, the opening range's
+                // length, and which groups are partial, in main text (never read as complete).
+                let c = level_color(theme, &s.looks, LevelKind::Pdh);
+                let look = s.looks[study_style::SESSION_PRIOR].line();
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(vwap_swatch((c, look.line), None))
+                    .child(div().text_color(theme.text_main).child("Session levels"));
+                if spec.range {
+                    row = row.child(
+                        div()
+                            .text_color(theme.text_dim)
+                            .child(format!("OR {}m", spec.range_minutes())),
+                    );
+                }
+                let partial: Vec<&str> = lines_indicators::LevelGroup::ALL
+                    .iter()
+                    .filter(|g| s.levels.partial(**g))
+                    .map(|g| g.short())
+                    .collect();
+                if !partial.is_empty() {
+                    row = row.child(
+                        div()
+                            .text_color(theme.text_main)
+                            .child(format!("partial: {}", partial.join(", "))),
+                    );
+                }
+                // Groups shown without a level: missing history (a window begun with no bars,
+                // or an open before the first bar held), else not happened yet (an opening
+                // range still forming). Nothing when the product has no session hours (said
+                // next).
+                use lines_indicators::LevelGroup as G;
+                // Not before the first bar: nothing is missing yet.
+                let base_empty = s.levels_key.is_none_or(|k| k.1 == 0);
+                let missing = |g: G| {
+                    !base_empty
+                        && lines_feed::catalog::sessions(product.id).is_some()
+                        && spec.shows(g)
+                        && (g != G::Overnight || s.has_rth)
+                        && !s.levels.iter().any(|l| l.kind.group() == g)
+                };
+                let (mut none, mut later) = ([""; 4], [""; 4]);
+                let (mut n_none, mut n_later) = (0, 0);
+                for g in G::ALL {
+                    if !missing(g) {
+                        continue;
+                    }
+                    if s.levels.no_history(g) {
+                        none[n_none] = g.short();
+                        n_none += 1;
+                    } else if g != G::Prior {
+                        later[n_later] = g.short();
+                        n_later += 1;
+                    }
+                }
+                if n_none > 0 {
+                    row = row.child(
+                        div()
+                            .text_color(theme.text_dim)
+                            .child(format!("no history: {}", none[..n_none].join(", "))),
+                    );
+                }
+                if n_later > 0 {
+                    row = row.child(
+                        div()
+                            .text_color(theme.text_dim)
+                            .child(format!("not yet: {}", later[..n_later].join(", "))),
+                    );
+                }
+                if lines_feed::catalog::sessions(product.id).is_none() {
+                    row = row.child(
+                        div()
+                            .text_color(theme.text_dim)
+                            .child(format!("no session hours for {}", product.symbol)),
+                    );
+                }
+                rows.push((r, row, false));
                 continue;
             }
             let IndicatorConfig::Vwap { spec, .. } = &s.config else {
@@ -2163,6 +2622,137 @@ impl Studies {
     /// Bounds hint for the column buffers: the most bars a plot `width` px wide can show.
     pub fn max_columns(width: Pixels) -> usize {
         f32::from(width) as usize + 2
+    }
+}
+
+/// What a session level tag needs from the frame.
+struct LevelTagCtx<'a, 'b> {
+    origin: (f32, f32),
+    room: &'a TagRoom<'b>,
+    place: crate::levels_layer::LabelPlace,
+    label_px: f32,
+    fmt: &'a lines_core::PriceFormat,
+    covers: &'a [Option<crate::layout::Rect>],
+}
+
+/// The tops a tag `h` tall may take near `want` on a plot `ph` tall: its own, then a row up or
+/// down, further each time (at most `rows` each way), clear of `taken` (tops of tags `h` tall).
+fn free_top(want: f32, h: f32, ph: f32, taken: &[f32], rows: usize) -> Option<f32> {
+    let top = |y: f32| y.clamp(0.0, (ph - h).max(0.0));
+    let step = h + crate::zoom::f(1.0);
+    (0..=rows * 2)
+        .map(|i| {
+            let k = i.div_ceil(2) as f32;
+            top(want + if i % 2 == 1 { -k } else { k } * step)
+        })
+        .find(|&y| taken.iter().all(|&t| y + h <= t || y >= t + h))
+}
+
+/// A study's session level tags: levels meeting at one price share one ("PDH = ONH
+/// 6012.25"), with each level's color as a bar and its name in words (never color alone), and
+/// "partial" where its window isn't all held. Where the chart's study labels go: in the price
+/// axis or the label column at its price, on a free row there (falling back to the chart when
+/// it doesn't fit); else on the chart, right of the newest bar (pinned to the plot's edge when
+/// panned past), clear of the other tags there. Never partly under an open panel.
+#[allow(clippy::too_many_arguments)]
+fn paint_level_tags(
+    k: usize,
+    s: &Study,
+    ctx: &LevelTagCtx<'_, '_>,
+    vp: &Viewport,
+    theme: &Theme,
+    newest_right: Option<f32>,
+    tags: &mut TagCache,
+    (axis_marks, n_axis): (&mut [Option<AxisMark>; MAX_AXIS_MARKS], &mut usize),
+    (chart_taken, n_chart): (&mut [f32; MAX_ENDS + 9], &mut usize),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (ox, oy) = ctx.origin;
+    let (pw, ph) = (vp.width as f32, vp.height as f32);
+    let pad = crate::zoom::f(4.0);
+    let gap = crate::zoom::f(2.0);
+    let h = (ctx.label_px * 1.4).round();
+    let line_h = px(h);
+    // Levels merged by price: (kinds, y, price, partial, first kind).
+    let mut groups: [(u16, f32, lines_core::Price, bool, LevelKind); 9] =
+        [(0, 0.0, lines_core::Price(0), false, LevelKind::Pdh); 9];
+    let mut n = 0;
+    for r in s.level_rows.iter().flatten() {
+        // No tag for a level whose line isn't on the plot (off-scale, or panned to before it).
+        if !(0.0..=ph).contains(&r.y) || r.x0 >= pw {
+            continue;
+        }
+        let bit = 1u16
+            << LevelKind::ALL
+                .iter()
+                .position(|k| *k == r.kind)
+                .unwrap_or(0);
+        match groups[..n].iter_mut().find(|g| g.2 == r.price) {
+            Some(g) => {
+                g.0 |= bit;
+                g.3 |= r.partial;
+            }
+            None => {
+                groups[n] = (bit, r.y, r.price, r.partial, r.kind);
+                n += 1;
+            }
+        }
+    }
+    let groups = &mut groups[..n];
+    groups.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    for &(mask, y, price, partial, first) in groups.iter() {
+        let color = level_color(theme, &s.looks, first);
+        // Keyed by the words too: the ETH open is "Open" for a product without RTH.
+        let key = (
+            k,
+            Tag::Level(mask | (u16::from(s.has_rth) << 15), partial),
+            price.0,
+        );
+        let line = shaped_tag(tags, key, theme.text_main, ctx.label_px, window, |o| {
+            write_levels(mask, s.has_rth, partial, price, ctx.fmt, o)
+        });
+        let w = f32::from(line.width) + pad * 2.0 + bars_w(1);
+        let want = y - h * 0.5;
+        let mut at = None;
+        if ctx.place != crate::levels_layer::LabelPlace::Chart
+            && *n_axis < MAX_AXIS_MARKS
+            && let Some((x, rows)) = out_of_plot(ctx.room, ctx.place, pw, w)
+        {
+            let (taken, n_taken) = taken_tops(&axis_marks[..*n_axis]);
+            if let Some(ty) = free_row(want, h, ph, rows, &taken[..n_taken])
+                && !covered(ctx.covers, ox + x, oy + ty, w, h)
+            {
+                axis_marks[*n_axis] = Some(AxisMark {
+                    key,
+                    color,
+                    at: [x, ty, w, h],
+                    lead: Some((lead_x(ctx.room, ctx.place, pw), y)),
+                });
+                *n_axis += 1;
+                continue;
+            }
+        }
+        // On the chart (or where the axis or column had no room for it).
+        let x = match newest_right {
+            Some(r) if r + gap + w <= pw => r + gap,
+            _ => (pw - w - crate::zoom::f(6.0)).max(0.0),
+        };
+        if let Some(ty) = free_top(want, h, ph, &chart_taken[..*n_chart], 6) {
+            at = Some((x, ty));
+        }
+        let Some((x, ty)) = at else { continue };
+        if covered(ctx.covers, ox + x, oy + ty, w, h) {
+            continue;
+        }
+        if *n_chart < chart_taken.len() {
+            chart_taken[*n_chart] = ty;
+            *n_chart += 1;
+        }
+        tag_box(window, (ox + x, oy + ty), w, h, theme, &[color]);
+        let o = point(px(ox + x + bars_w(1) + pad), px(oy + ty));
+        let _ = line.paint(o, line_h, TextAlign::Left, None, window, cx);
+        crate::layout_rec::line(window, &line, o, line_h, "");
     }
 }
 
@@ -2528,6 +3118,19 @@ mod tests {
         assert_eq!(free_row(-10.0, h, ph, &[], &[]), Some(0.0));
         // Everything near it blocked: none.
         assert_eq!(free_row(100.0, h, ph, &[(40.0, 170.0)], &[]), None);
+        // A price just below the last price's: its tag goes below that tag, never above it
+        // (the nearer row up would say the wrong side), and one just above goes above.
+        assert_eq!(free_row(104.0, h, ph, &[(100.0, 116.0)], &[]), Some(121.0));
+        assert_eq!(free_row(96.0, h, ph, &[(100.0, 116.0)], &[]), Some(79.0));
+        // Below with the row under it taken: further down, else none (never across).
+        assert_eq!(
+            free_row(104.0, h, ph, &[(100.0, 116.0)], &[121.0]),
+            Some(138.0)
+        );
+        assert_eq!(
+            free_row(104.0, h, ph, &[(100.0, 116.0)], &[121.0, 138.0]),
+            None
+        );
     }
 
     /// A late VWAP's legend names the first time it covers, on the display zone's clock.
@@ -2701,10 +3304,10 @@ mod tests {
         // Following live: the newest bar (index 59) three bars in from the edge.
         let mut vp = viewport();
         vp.right_index = 59.0 + lines_core::viewport::RIGHT_MARGIN_BARS;
-        st.prepare(BarsView::fixed(&b, 60_000), &fp, &none, &vp, 200);
+        st.prepare(BarsView::fixed(&b, 60_000), &[], &fp, &none, &vp, 200);
         assert!(st.newest_on_plot, "the newest bar in view");
         vp.right_index = 30.0;
-        st.prepare(BarsView::fixed(&b, 60_000), &fp, &none, &vp, 200);
+        st.prepare(BarsView::fixed(&b, 60_000), &[], &fp, &none, &vp, 200);
         assert!(!st.newest_on_plot, "panned back");
         assert_eq!(st.end_tags_need(), 0.0, "no gutter");
     }
@@ -2772,14 +3375,37 @@ mod tests {
             25,
         );
         s.clear();
-        write_edge(Reset::Eth, 0, lines_core::Price(601250), &fmt, true, &mut s);
+        let vwap = |reset| IndicatorConfig::Vwap {
+            spec: lines_indicators::VwapSpec {
+                reset,
+                bands: Bands(0),
+            },
+            color: 0,
+            display: Default::default(),
+            style: Default::default(),
+        };
+        write_edge(
+            &vwap(Reset::Eth),
+            0,
+            lines_core::Price(601250),
+            &fmt,
+            true,
+            &mut s,
+        );
         assert_eq!(s, "ETH 6012.50 ▲");
         s.clear();
-        write_edge(Reset::Rth, 1, lines_core::Price(602025), &fmt, true, &mut s);
+        write_edge(
+            &vwap(Reset::Rth),
+            1,
+            lines_core::Price(602025),
+            &fmt,
+            true,
+            &mut s,
+        );
         assert_eq!(s, "RTH +1σ 6020.25 ▲");
         s.clear();
         write_edge(
-            Reset::Rth,
+            &vwap(Reset::Rth),
             -2,
             lines_core::Price(598000),
             &fmt,
@@ -2879,6 +3505,189 @@ mod tests {
         }
     }
 
+    /// A moving average draws from the chart's own bars at each bar's value; hidden, it does
+    /// no work. Session levels come from the base bars and the product's calendar, and their
+    /// tags say which levels meet and when one is partial.
+    #[test]
+    fn moving_averages_and_session_levels_prepare() {
+        use lines_indicators::{MaKind, MaSource, MaSpec};
+        let b = bars();
+        let fp = Footprint::new(60_000, 10);
+        let none = crate::levels_layer::LevelsLayer::new(Default::default());
+        let ma = |hidden| IndicatorConfig::Ma {
+            spec: MaSpec {
+                kind: MaKind::Sma,
+                length: 3,
+                source: MaSource::Close,
+            },
+            color: 1,
+            display: lines_indicators::Display {
+                hidden,
+                ..Default::default()
+            },
+            style: Default::default(),
+        };
+        let mut st = Studies::new(vec![ma(false)]);
+        st.prepare(
+            BarsView::fixed(&b, 60_000),
+            &[],
+            &fp,
+            &none,
+            &viewport(),
+            200,
+        );
+        let s = &st.list[0];
+        let last = s.columns.last().expect("columns");
+        let want = (b[57].close.0 + b[58].close.0 + b[59].close.0) as f64 / 3.0;
+        assert!((last.vwap - want).abs() < 1e-9);
+        assert!(s.columns.iter().skip(1).all(|c| c.joins));
+        assert_eq!(s.newest_time, Some(b[59].time));
+        assert!(!s.short);
+        let mut hidden = Studies::new(vec![ma(true)]);
+        hidden.prepare(
+            BarsView::fixed(&b, 60_000),
+            &[],
+            &fp,
+            &none,
+            &viewport(),
+            200,
+        );
+        assert_eq!(
+            hidden.reserved_columns(),
+            0,
+            "a hidden average does no work"
+        );
+        let mut few = Studies::new(vec![ma(false)]);
+        few.prepare(
+            BarsView::fixed(&b[..2], 60_000),
+            &[],
+            &fp,
+            &none,
+            &viewport(),
+            200,
+        );
+        assert!(few.list[0].short && few.list[0].columns.is_empty());
+        // Session levels on ES: from Wednesday 2026-11-11 17:00 CT to Thursday 10:00 CT.
+        let es = lines_feed::catalog::by_symbol("ES").expect("ES");
+        let start = lines_core::UtcMillis::parse_iso("2026-11-10T23:00:00Z")
+            .unwrap()
+            .0;
+        let base: Vec<lines_core::Bar> = (0..(41 * 60))
+            .map(|i: i64| lines_core::Bar {
+                time: lines_core::UtcMillis(start + i * 60_000),
+                open: lines_core::Price(600_000 + i % 97 * 25),
+                high: lines_core::Price(600_050 + i % 97 * 25),
+                low: lines_core::Price(599_950 + i % 97 * 25),
+                close: lines_core::Price(600_025 + i % 97 * 25),
+                volume: lines_core::Qty(1),
+            })
+            .collect();
+        let mut st = Studies::new(vec![IndicatorConfig::SessionLevels {
+            spec: Default::default(),
+            display: Default::default(),
+            style: Default::default(),
+        }]);
+        st.feed = Some(FeedInfo {
+            feed: 1,
+            product: es.id,
+            period_ms: 60_000,
+            max_bars: 10_000,
+        });
+        let mut vp = viewport();
+        vp.price_lo = 599_000.0;
+        vp.price_hi = 603_000.0;
+        let chart = &base[base.len() - 60..];
+        vp.right_index = 59.0;
+        st.prepare(BarsView::fixed(chart, 60_000), &base, &fp, &none, &vp, 200);
+        let s = &st.list[0];
+        assert!(s.has_rth);
+        let kinds: Vec<LevelKind> = s.levels.iter().map(|l| l.kind).collect();
+        for k in [
+            LevelKind::Pdh,
+            LevelKind::Onh,
+            LevelKind::RthOpen,
+            LevelKind::Orh,
+        ] {
+            assert!(kinds.contains(&k), "{k:?}: {kinds:?}");
+        }
+        assert!(
+            s.level_rows.iter().flatten().count() > 0,
+            "rows on the plot"
+        );
+        // Computed once for the same bars.
+        let key = s.levels_key;
+        st.prepare(BarsView::fixed(chart, 60_000), &base, &fp, &none, &vp, 200);
+        assert_eq!(st.list[0].levels_key, key);
+        // Hour and day bars: a window's start falls inside a bar (08:30 CT in the 08:00 bar,
+        // the RTH open in the day bar from 17:00 CT); every level still has its row, from the
+        // bar holding its start.
+        let n_levels = st.list[0].levels.iter().count();
+        let hourly: Vec<lines_core::Bar> = base.iter().step_by(60).copied().collect();
+        let mut vp_h = vp;
+        vp_h.right_index = (hourly.len() - 1) as f64;
+        st.prepare(
+            BarsView::fixed(&hourly, 3_600_000),
+            &base,
+            &fp,
+            &none,
+            &vp_h,
+            200,
+        );
+        let rows = &st.list[0].level_rows;
+        assert_eq!(rows.iter().flatten().count(), n_levels, "hourly rows");
+        let rth = rows
+            .iter()
+            .flatten()
+            .find(|r| r.kind == LevelKind::RthOpen)
+            .expect("RTH open row");
+        // 2026-11-12 14:30Z sits in the 14:00Z bar, the 39th hour from 23:00Z.
+        let want = vp_h.index_to_x(39.0) as f32 - (vp_h.bar_px * 0.5) as f32;
+        assert!((rth.x0 - want).abs() < 1e-3, "{} vs {want}", rth.x0);
+        // Two day bars: Wednesday's and Thursday's (from 17:00 CT the day before).
+        let daily = [base[0], base[24 * 60]];
+        let mut vp_d = vp;
+        vp_d.right_index = 1.0;
+        st.prepare(
+            BarsView::fixed(&daily, 86_400_000),
+            &base,
+            &fp,
+            &none,
+            &vp_d,
+            200,
+        );
+        assert_eq!(
+            st.list[0].level_rows.iter().flatten().count(),
+            n_levels,
+            "daily rows"
+        );
+        // The words: names joined where they meet, the price, and "partial".
+        let fmt = lines_core::PriceFormat::new(
+            lines_core::PriceScale::decimal(2),
+            lines_core::DisplayStyle::Decimal { digits: 2 },
+            25,
+        );
+        let mut t = String::new();
+        write_levels(
+            0b1001,
+            true,
+            false,
+            lines_core::Price(601_225),
+            &fmt,
+            &mut t,
+        );
+        assert_eq!(t, "PDH = ONH 6012.25");
+        t.clear();
+        write_levels(
+            1 << 5,
+            false,
+            true,
+            lines_core::Price(601_225),
+            &fmt,
+            &mut t,
+        );
+        assert_eq!(t, "Open 6012.25 · partial");
+    }
+
     fn bars() -> Vec<lines_core::Bar> {
         (0..60i64)
             .map(|i| lines_core::Bar {
@@ -2948,6 +3757,7 @@ mod tests {
         let mut st = Studies::new(vec![volume(false)]);
         st.prepare(
             view,
+            &[],
             &fp,
             &crate::levels_layer::LevelsLayer::new(Default::default()),
             &vp,
@@ -2962,6 +3772,7 @@ mod tests {
         let mut st2 = Studies::new(vec![unlabeled]);
         st2.prepare(
             view,
+            &[],
             &fp,
             &crate::levels_layer::LevelsLayer::new(Default::default()),
             &vp,
@@ -3068,7 +3879,14 @@ mod tests {
         let b = bars();
         let fp = Footprint::new(60_000, 10);
         let none = crate::levels_layer::LevelsLayer::new(Default::default());
-        st.prepare(BarsView::fixed(&b, 60_000), &fp, &none, &viewport(), 200);
+        st.prepare(
+            BarsView::fixed(&b, 60_000),
+            &[],
+            &fp,
+            &none,
+            &viewport(),
+            200,
+        );
         let Some(LowerTitle::Series {
             def,
             values,
@@ -3127,6 +3945,7 @@ mod tests {
         let mut st = Studies::new(vec![volume(false)]);
         st.prepare(
             view,
+            &[],
             &fp,
             &crate::levels_layer::LevelsLayer::new(Default::default()),
             &vp,
@@ -3163,6 +3982,7 @@ mod tests {
         let mut st = Studies::new(vec![hidden]);
         st.prepare(
             view,
+            &[],
             &fp,
             &crate::levels_layer::LevelsLayer::new(Default::default()),
             &vp,
