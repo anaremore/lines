@@ -26,7 +26,10 @@ pub mod tidy;
 pub use endpoint::{EndpointReason, EndpointState, EndpointerConfig, SpeechEndpointer};
 pub use layout::VoiceLayout;
 pub use ptt::{AudioLevel, BAR_WEIGHTS, LevelMeter, PttRecorder};
-pub use stt::{LocalHttpStt, ParakeetStt, VoiceEngine, VoiceWorker, discover_voice_dir};
+pub use stt::{
+    LocalHttpStt, ParakeetStt, VoiceEngine, VoiceWorker, discover_voice_dir,
+    discover_voice_dir_with_fallback,
+};
 pub use tidy::{tidy_trading_command, tidy_transcript};
 
 /// The sample rate every engine here takes: 16 kHz mono.

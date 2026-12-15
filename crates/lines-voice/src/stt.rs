@@ -46,9 +46,22 @@ pub const VOICE_DIR_ENV: &str = "LINES_VOICE_DIR";
 /// user's explicit choice and only needs every file. Nothing is created or written.
 #[must_use]
 pub fn discover_voice_dir(lines_data_dir: Option<&Path>) -> Option<PathBuf> {
+    discover_voice_dir_with_fallback(lines_data_dir, None)
+}
+
+/// [`discover_voice_dir`], then a third place: `fallback_voice_dir`, a pack the embedding
+/// build installed beside itself. It is held to the installed location's rules (every file,
+/// a regular `manifest.json`, the pinned lengths), so it is used only when it is exactly the
+/// official pack. Nothing is created or written.
+#[must_use]
+pub fn discover_voice_dir_with_fallback(
+    lines_data_dir: Option<&Path>,
+    fallback_voice_dir: Option<&Path>,
+) -> Option<PathBuf> {
     discover_in(
         std::env::var_os(VOICE_DIR_ENV).map(PathBuf::from),
         lines_data_dir,
+        fallback_voice_dir,
         crate::install::VoicePins::official().as_ref(),
     )
 }
@@ -56,6 +69,7 @@ pub fn discover_voice_dir(lines_data_dir: Option<&Path>) -> Option<PathBuf> {
 fn discover_in(
     from_env: Option<PathBuf>,
     lines_data_dir: Option<&Path>,
+    fallback_voice_dir: Option<&Path>,
     pins: Option<&crate::install::VoicePins>,
 ) -> Option<PathBuf> {
     if let Some(dir) = from_env.filter(|dir| !dir.as_os_str().is_empty())
@@ -63,12 +77,21 @@ fn discover_in(
     {
         return Some(dir);
     }
-    lines_data_dir.map(|dir| dir.join("voice")).filter(|dir| {
+    let verified = |dir: &PathBuf| {
         let layout = VoiceLayout::new(dir);
         layout.is_complete()
             && std::fs::symlink_metadata(layout.manifest()).is_ok_and(|m| m.is_file())
             && pins.is_none_or(|pins| crate::install::has_pinned_sizes(&layout, pins))
-    })
+    };
+    lines_data_dir
+        .map(|dir| dir.join("voice"))
+        .filter(verified)
+        .or_else(|| {
+            fallback_voice_dir
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .filter(verified)
+        })
 }
 
 #[cfg(test)]
@@ -88,41 +111,8 @@ mod tests {
         std::fs::write(layout.ort_dylib(), b"x").expect("write");
     }
 
-    #[test]
-    fn discovery_prefers_the_variable_then_the_data_dir() {
-        let root = tempfile::tempdir().expect("dir");
-        let env_dir = root.path().join("env");
-        let data_dir = root.path().join("data");
-        assert_eq!(discover_in(None, None, None), None);
-        assert_eq!(
-            discover_in(Some(env_dir.clone()), Some(&data_dir), None),
-            None,
-            "nothing is complete"
-        );
-        complete(&data_dir.join("voice"));
-        assert_eq!(
-            discover_in(Some(env_dir.clone()), Some(&data_dir), None),
-            Some(data_dir.join("voice"))
-        );
-        complete(&env_dir);
-        assert_eq!(
-            discover_in(Some(env_dir.clone()), Some(&data_dir), None),
-            Some(env_dir)
-        );
-        assert_eq!(
-            discover_in(Some(PathBuf::new()), Some(&data_dir), None),
-            Some(data_dir.join("voice")),
-            "an empty variable is ignored"
-        );
-    }
-
-    #[test]
-    fn installed_locations_need_a_manifest_and_the_pinned_lengths() {
-        let root = tempfile::tempdir().expect("dir");
-        let data_dir = root.path().join("data");
-        let voice = data_dir.join("voice");
-        complete(&voice);
-        let pins = |size: u64| crate::install::VoicePins {
+    fn pins(size: u64) -> crate::install::VoicePins {
+        crate::install::VoicePins {
             runtime: crate::install::PinnedRuntime {
                 archive: crate::install::PinnedFile {
                     url: String::new(),
@@ -143,26 +133,145 @@ mod tests {
                     dest: format!("stt/{name}"),
                 })
                 .collect(),
-        };
+        }
+    }
+
+    #[test]
+    fn discovery_prefers_the_variable_then_the_data_dir() {
+        let root = tempfile::tempdir().expect("dir");
+        let env_dir = root.path().join("env");
+        let data_dir = root.path().join("data");
+        assert_eq!(discover_in(None, None, None, None), None);
         assert_eq!(
-            discover_in(None, Some(&data_dir), Some(&pins(1))),
+            discover_in(Some(env_dir.clone()), Some(&data_dir), None, None),
+            None,
+            "nothing is complete"
+        );
+        complete(&data_dir.join("voice"));
+        assert_eq!(
+            discover_in(Some(env_dir.clone()), Some(&data_dir), None, None),
+            Some(data_dir.join("voice"))
+        );
+        complete(&env_dir);
+        assert_eq!(
+            discover_in(Some(env_dir.clone()), Some(&data_dir), None, None),
+            Some(env_dir)
+        );
+        assert_eq!(
+            discover_in(Some(PathBuf::new()), Some(&data_dir), None, None),
+            Some(data_dir.join("voice")),
+            "an empty variable is ignored"
+        );
+    }
+
+    #[test]
+    fn installed_locations_need_a_manifest_and_the_pinned_lengths() {
+        let root = tempfile::tempdir().expect("dir");
+        let data_dir = root.path().join("data");
+        let voice = data_dir.join("voice");
+        complete(&voice);
+        assert_eq!(
+            discover_in(None, Some(&data_dir), None, Some(&pins(1))),
             Some(voice.clone())
         );
         assert_eq!(
-            discover_in(None, Some(&data_dir), Some(&pins(2))),
+            discover_in(None, Some(&data_dir), None, Some(&pins(2))),
             None,
             "wrong lengths"
         );
         // The variable is trusted with any lengths.
         assert_eq!(
-            discover_in(Some(voice.clone()), None, Some(&pins(2))),
+            discover_in(Some(voice.clone()), None, None, Some(&pins(2))),
             Some(voice.clone())
         );
         std::fs::remove_file(VoiceLayout::new(&voice).manifest()).expect("rm");
         assert_eq!(
-            discover_in(None, Some(&data_dir), None),
+            discover_in(None, Some(&data_dir), None, None),
             None,
             "no manifest: an unfinished install"
+        );
+    }
+
+    #[test]
+    fn a_registered_fallback_is_used_last_and_only_when_verified() {
+        let root = tempfile::tempdir().expect("dir");
+        let env_dir = root.path().join("env");
+        let data_dir = root.path().join("data");
+        let fallback = root.path().join("bundled");
+        let ok = pins(1);
+        // Nothing complete anywhere: none.
+        assert_eq!(
+            discover_in(None, Some(&data_dir), Some(&fallback), Some(&ok)),
+            None
+        );
+        // Tier 3: only the fallback holds the pack.
+        complete(&fallback);
+        assert_eq!(
+            discover_in(None, Some(&data_dir), Some(&fallback), Some(&ok)),
+            Some(fallback.clone())
+        );
+        assert_eq!(
+            discover_in(None, None, Some(&fallback), Some(&ok)),
+            Some(fallback.clone()),
+            "no data folder"
+        );
+        // Tier 2 wins over the fallback.
+        complete(&data_dir.join("voice"));
+        assert_eq!(
+            discover_in(None, Some(&data_dir), Some(&fallback), Some(&ok)),
+            Some(data_dir.join("voice"))
+        );
+        // Tier 1 wins over both.
+        complete(&env_dir);
+        assert_eq!(
+            discover_in(
+                Some(env_dir.clone()),
+                Some(&data_dir),
+                Some(&fallback),
+                Some(&ok)
+            ),
+            Some(env_dir)
+        );
+        // An empty fallback path is ignored.
+        assert_eq!(
+            discover_in(None, None, Some(Path::new("")), Some(&ok)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_incomplete_or_unpinned_fallback_is_refused() {
+        let root = tempfile::tempdir().expect("dir");
+        let fallback = root.path().join("bundled");
+        complete(&fallback);
+        // Wrong lengths: a different build of the pack.
+        assert_eq!(
+            discover_in(None, None, Some(&fallback), Some(&pins(2))),
+            None
+        );
+        // No manifest: never a finished install.
+        std::fs::remove_file(VoiceLayout::new(&fallback).manifest()).expect("rm");
+        assert_eq!(
+            discover_in(None, None, Some(&fallback), Some(&pins(1))),
+            None
+        );
+        // A manifest that is a folder, not a regular file.
+        std::fs::create_dir_all(VoiceLayout::new(&fallback).manifest()).expect("mkdir");
+        assert_eq!(
+            discover_in(None, None, Some(&fallback), Some(&pins(1))),
+            None
+        );
+        std::fs::remove_dir(VoiceLayout::new(&fallback).manifest()).expect("rmdir");
+        std::fs::write(VoiceLayout::new(&fallback).manifest(), b"{}").expect("manifest");
+        assert_eq!(
+            discover_in(None, None, Some(&fallback), Some(&pins(1))),
+            Some(fallback.clone())
+        );
+        // A missing model file.
+        std::fs::remove_file(VoiceLayout::new(&fallback).stt_files()[0].clone()).expect("rm");
+        assert_eq!(
+            discover_in(None, None, Some(&fallback), Some(&pins(1))),
+            None
         );
     }
 }

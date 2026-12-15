@@ -201,6 +201,11 @@ pub enum Kind {
     Picks(&'static [&'static str]),
     /// Text only.
     Info,
+    /// A line of text typed in place (Enter keeps it, Esc drops it), at most `max` characters;
+    /// the setter checks it (a refusal shows under the row).
+    Text {
+        max: usize,
+    },
 }
 
 /// Facts the window shows but doesn't own, gathered when it opens.
@@ -1401,6 +1406,83 @@ fn table() -> Vec<Setting> {
                 }),
             ),
             Value::Choice(0),
+        ),
+        // General › Voice (`crate::voice_input`): Commands' voice input.
+        with_default(
+            s(
+                "general.voice_mode",
+                Sec::General,
+                "Voice input",
+                "Speech to text in Commands: hold Space or press Alt+V.",
+                Scope::App,
+                Normal,
+                Choice(&crate::voice_input::VoiceMode::LABELS),
+                |p, _, _| Value::Choice(p.app.voice_mode.index()),
+                Some(|p, _, v| {
+                    let i = want_choice(v, crate::voice_input::VoiceMode::ALL.len())?;
+                    p.app.voice_mode = crate::voice_input::VoiceMode::ALL[i];
+                    Ok(())
+                }),
+            ),
+            Value::Choice(0),
+        ),
+        s(
+            VOICE_PACK_KEY,
+            Sec::General,
+            "Voice model",
+            "Parakeet 0.6B: downloaded only when you ask.",
+            Scope::App,
+            Normal,
+            Editor,
+            |_, _, _| Value::Text(crate::voice_input::pack_status().text()),
+            None,
+        ),
+        with_default(
+            s(
+                "general.voice_http_url",
+                Sec::General,
+                "Speech server",
+                "OpenAI-compatible, on this computer only.",
+                Scope::App,
+                Normal,
+                Text {
+                    max: crate::voice_input::MAX_FIELD,
+                },
+                |p, _, _| Value::Text(crate::voice_input::http_url(&p.app).to_owned()),
+                Some(|p, _, v| {
+                    let t = want_text(v)?;
+                    if !t.is_empty()
+                        && let Some(why) = crate::voice_input::url_problem(&t)
+                    {
+                        return Err(why);
+                    }
+                    p.app.voice_http_url =
+                        (!t.is_empty() && t != crate::voice_input::DEFAULT_HTTP_URL).then_some(t);
+                    Ok(())
+                }),
+            ),
+            Value::Text(crate::voice_input::DEFAULT_HTTP_URL.to_owned()),
+        ),
+        with_default(
+            s(
+                "general.voice_http_model",
+                Sec::General,
+                "Speech model",
+                "The model name sent to the speech server.",
+                Scope::App,
+                Normal,
+                Text {
+                    max: crate::voice_input::MAX_FIELD,
+                },
+                |p, _, _| Value::Text(crate::voice_input::http_model(&p.app).to_owned()),
+                Some(|p, _, v| {
+                    let t = want_text(v)?;
+                    p.app.voice_http_model =
+                        (!t.is_empty() && t != crate::voice_input::DEFAULT_HTTP_MODEL).then_some(t);
+                    Ok(())
+                }),
+            ),
+            Value::Text(crate::voice_input::DEFAULT_HTTP_MODEL.to_owned()),
         ),
         // Appearance.
         with_default(
@@ -2936,6 +3018,13 @@ pub fn dormant(st: &Setting, p: &Prefs, t: &Target) -> Option<Option<i64>> {
         "guard.cooldown" if guard(p, t).and_then(|g| g.losing_streak).is_none() => Some(None),
         "guard.news_before" if news(p, t).is_none() => Some(Some(fresh.before_min.into())),
         "guard.news_after" if news(p, t).is_none() => Some(Some(fresh.after_min.into())),
+        // Voice: only the chosen engine's rows.
+        VOICE_PACK_KEY if p.app.voice_mode != crate::voice_input::VoiceMode::Parakeet => Some(None),
+        "general.voice_http_url" | "general.voice_http_model"
+            if p.app.voice_mode != crate::voice_input::VoiceMode::LocalHttp =>
+        {
+            Some(None)
+        }
         _ => None,
     }
 }
@@ -3195,6 +3284,25 @@ fn set_source(p: &mut Prefs, name: &str, on: bool) -> Result<(), &'static str> {
 /// Settings › Data folder (its buttons are the window's own).
 pub const DATA_FOLDER_KEY: &str = "data.folder";
 
+/// Settings › General › Voice › Voice model: the pack's status and its Download / Cancel
+/// buttons (the window's own; nothing saved).
+pub const VOICE_PACK_KEY: &str = "general.voice_pack";
+
+/// A typed line, trimmed: empty takes the default.
+fn want_text(v: Value) -> Result<String, &'static str> {
+    let Value::Text(t) = v else {
+        return Err("expected text");
+    };
+    let t = t.trim();
+    if t.chars().count() > crate::voice_input::MAX_FIELD {
+        return Err("too long");
+    }
+    if t.chars().any(char::is_control) {
+        return Err("one line of plain text");
+    }
+    Ok(t.to_owned())
+}
+
 /// The budget a row shows: whole GiB (a hand-edited fraction rounds; one that can't be used
 /// shows the default, as the store uses it).
 fn budget_shown(saved: Option<f64>) -> i64 {
@@ -3437,19 +3545,30 @@ const fn group(title: &'static str, lines: &'static [Line]) -> Group {
     }
 }
 
-const GENERAL: &[Group] = &[group(
-    "",
-    &[
-        line!("general.updates"),
-        line!(crate::display_zone::KEY),
-        line!("general.agent_access"),
-        line!("general.agent_paper_trading"),
-        line!("general.agent_allowed_products"),
-        line!("general.agent_max_order_qty"),
-        line!("general.agent_max_position"),
-        line!("general.local_ai"),
-    ],
-)];
+const GENERAL: &[Group] = &[
+    group(
+        "",
+        &[
+            line!("general.updates"),
+            line!(crate::display_zone::KEY),
+            line!("general.agent_access"),
+            line!("general.agent_paper_trading"),
+            line!("general.agent_allowed_products"),
+            line!("general.agent_max_order_qty"),
+            line!("general.agent_max_position"),
+            line!("general.local_ai"),
+        ],
+    ),
+    group(
+        "VOICE",
+        &[
+            line!("general.voice_mode"),
+            line!(VOICE_PACK_KEY),
+            line!("general.voice_http_url"),
+            line!("general.voice_http_model"),
+        ],
+    ),
+];
 const APPEARANCE: &[Group] = &[group(
     "",
     &[
@@ -4014,6 +4133,10 @@ mod tests {
                 "general.agent_max_order_qty",
                 "general.agent_max_position",
                 "general.local_ai",
+                "general.voice_mode",
+                VOICE_PACK_KEY,
+                "general.voice_http_url",
+                "general.voice_http_model",
                 "appearance.light_palette",
                 "appearance.ui_font",
                 "charts.trades",
@@ -5785,8 +5908,8 @@ mod tests {
     }
 
     /// The rule picks exactly the audited rows (owner-approved, 2026-11-11): dropdowns for
-    /// Updates, Light palette, UI zoom, Bar period, Grouping and Prop preset; every other
-    /// choice stays buttons.
+    /// Updates, Light palette, UI zoom, Bar period, Grouping and Prop preset, and since then
+    /// Voice input (its engine names are long); every other choice stays buttons.
     #[test]
     fn the_audited_choices_drop_down() {
         let drops: Vec<&str> = all()
@@ -5798,6 +5921,7 @@ mod tests {
             drops,
             [
                 "general.updates",
+                "general.voice_mode",
                 "appearance.light_palette",
                 "appearance.ui_zoom",
                 "charts.timeframe",

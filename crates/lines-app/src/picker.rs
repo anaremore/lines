@@ -339,6 +339,20 @@ pub struct Settings {
     /// The model name asked (`crate::local_ai::DEFAULT_MODEL` when absent). Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_ai_model: Option<String>,
+    /// Settings › General › Voice › Engine (`crate::voice_input`): offline Parakeet by default.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::voice_input::VoiceMode::is_default"
+    )]
+    pub voice_mode: crate::voice_input::VoiceMode,
+    /// The speech server (loopback only) for Local HTTP. Optional: absent is
+    /// `voice_input::DEFAULT_HTTP_URL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_http_url: Option<String>,
+    /// The model name sent to the speech server. Optional: absent is
+    /// `voice_input::DEFAULT_HTTP_MODEL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_http_model: Option<String>,
     /// The largest order per paper account, keyed by the account's name (or id), as
     /// Settings › Accounts › Largest order sets it (the core's `max_order_qty`). Optional: an
     /// account without one has no limit. `--max-order-qty` wins for its run.

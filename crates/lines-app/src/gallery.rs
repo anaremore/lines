@@ -75,6 +75,10 @@ const COPIER_SCRIPT: &str = "new-account Funded_A preset 2; new-account Funded_B
 pub const TICKET_QUERY: &str =
     "palette:Set a limit order to buy 10 MES at $7700 with a 10 point stop and take profit";
 
+/// A take's raw words as a speech engine gives them: tidied for trading, they read as the
+/// bracket's ticket (`voice_input::outcome`).
+const VOICE_TICKET: &str = "voice:set a limit order to buy ten m e s at seventy seven hundred with a ten point stop and take profit";
+
 fn ticket_args(theme: &str) -> Vec<String> {
     let mut a = args(&format!(
         "--layout trading --size 1400x800 --theme {theme} --prompt"
@@ -259,6 +263,46 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
             end,
             args("--layout chart --size 520x600 --theme dark --prompt palette"),
         ),
+        // Commands' voice input (`voice_input`, never a microphone): listening with the level
+        // bars and a live preview (dark in the quick set), a tap, a transcript arriving as a
+        // ticket, no voice model, and listening in a narrow window at 150 %.
+        s(
+            "palette-voice-listening",
+            true,
+            end,
+            args("--layout trading --size 1400x800 --theme dark --prompt voice-listen"),
+        ),
+        s(
+            "palette-voice-listening-light",
+            false,
+            end,
+            args(
+                "--layout trading --size 1400x800 --theme light --palette cb --prompt voice-listen",
+            ),
+        ),
+        s(
+            "palette-voice-tap",
+            false,
+            end,
+            args("--layout trading --size 1400x800 --theme dark --prompt voice-tap"),
+        ),
+        s("palette-voice-ticket", false, end, {
+            let mut a = args("--layout trading --size 1400x800 --theme light --prompt");
+            a.push(VOICE_TICKET.to_owned());
+            a
+        }),
+        s(
+            "palette-voice-missing",
+            false,
+            end,
+            args("--layout trading --size 1400x800 --theme dark --prompt voice-missing"),
+        ),
+        s(
+            "palette-voice-narrow-150",
+            false,
+            end,
+            args("--layout chart --size 520x600 --theme light --ui-zoom 150 --prompt voice-listen"),
+        ),
         s(
             "panel-studies-zoom-150",
             false,
@@ -394,7 +438,7 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
     // page whole in its window, every row with its description; Accounts at 150 % is taller
     // than a window can be, so its two parts are searched for.
     for (page, name, h, search) in [
-        ("general", "settings-general-narrow-light-150", 700, ""),
+        ("general", "settings-general-narrow-light-150", 900, ""),
         (
             "appearance",
             "settings-appearance-narrow-light-150",
@@ -431,6 +475,18 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
         set.windows = 2;
         v.push(set);
     }
+    // Settings › General › Voice with Local HTTP chosen: the speech server's URL and model
+    // fields in place of the voice model's status and button.
+    let mut set = s(
+        "settings-general-voice-http",
+        false,
+        end,
+        args(
+            "--layout chart --size 1000x700 --theme dark --settings general --settings-size 860x900 --settings-set general.voice_mode=1",
+        ),
+    );
+    set.windows = 2;
+    v.push(set);
     // Near the threshold: Appearance at 760 px and 150 %, where UI zoom's chips just fit (or just
     // don't fit) a line of their own; either way the row holds them.
     let mut set = s(
