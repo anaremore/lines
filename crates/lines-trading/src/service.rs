@@ -84,6 +84,8 @@ enum Msg {
     Sync(Sender<()>),
     /// A newer economic calendar (a refresh): news blackouts read it from the next check.
     Econ(Arc<lines_core::econ::EconSchedule>),
+    /// Other cores' accounts (`TradingCore::set_foreign_accounts`).
+    ForeignAccounts(Vec<crate::types::AccountId>),
     Shutdown,
 }
 
@@ -138,6 +140,12 @@ impl TradingHandle {
     /// message, not a command (no result event).
     pub fn set_econ_schedule(&self, schedule: Arc<lines_core::econ::EconSchedule>) {
         let _ = self.tx.send(Msg::Econ(schedule));
+    }
+
+    /// The accounts other cores hold (broker venues'), so a group on this core may name them
+    /// (`TradingCore::set_foreign_accounts`). A message, not a command (no result event).
+    pub fn set_foreign_accounts(&self, accounts: Vec<crate::types::AccountId>) {
+        let _ = self.tx.send(Msg::ForeignAccounts(accounts));
     }
 
     /// Every event from now on.
@@ -531,6 +539,7 @@ fn run(
                 Ok(Msg::Sync(tx)) => syncs.push(tx),
                 Ok(Msg::StrategyHeartbeat) => last_beat = Some(Instant::now()),
                 Ok(Msg::Econ(s)) => core.set_econ_schedule(Some(s)),
+                Ok(Msg::ForeignAccounts(a)) => core.set_foreign_accounts(a),
                 Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                     stop = true;
                     break;

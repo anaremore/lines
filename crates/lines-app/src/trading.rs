@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Global};
-use lines_core::{ContractKey, Price};
+use lines_core::{ContractKey, Price, Qty};
 use lines_feed::FeedConfig;
 use lines_feed::registry::FeedRegistry;
 use lines_feed::store::ChartStore;
@@ -203,6 +203,8 @@ pub struct TradeState {
     /// The newest group commands' per-member results (`Event::GroupCommand`), by the group
     /// command's id: the pane that sent one says how it went.
     group_results: VecDeque<(CommandId, String, Vec<lines_trading::group::MemberResult>)>,
+    /// Group commands split by venue, waiting for their parts (`group_fanout`).
+    fanout: group_fanout::GroupFanout,
 }
 
 /// A pane's position over its accounts (one account, or a group's members): quantities and
@@ -229,6 +231,13 @@ pub struct GuardView {
 impl TradeState {
     /// Apply one event; returns the account it concerns.
     fn apply(&mut self, e: Event, now: Instant) -> Option<AccountId> {
+        // A part of a group command split by venue: merged, never seen on its own.
+        if let Some(merged) = self.fanout.take(&e) {
+            for m in merged {
+                self.apply(m, now);
+            }
+            return None;
+        }
         match e {
             Event::Command { id, result, .. } => {
                 let note = self.notes.remove(&id);
@@ -245,10 +254,16 @@ impl TradeState {
                         at: now,
                     });
                 }
-                if self.results.len() == KEEP_RESULTS {
-                    self.results.pop_front();
+                // A split group command answered again (a late venue) replaces its first
+                // answer in place, as its per-member results do: one entry per command.
+                if let Some(kept) = self.results.iter_mut().find(|(i, _)| *i == id) {
+                    kept.1 = result;
+                } else {
+                    if self.results.len() == KEEP_RESULTS {
+                        self.results.pop_front();
+                    }
+                    self.results.push_back((id, result));
                 }
-                self.results.push_back((id, result));
                 note.map(|n| n.account)
             }
             Event::Order(o) => {
@@ -372,7 +387,14 @@ impl TradeState {
             }
             // A group command's member commands answer as their own commands; its results
             // are kept for the pane that sent it.
-            Event::GroupCommand { id, group, results } => {
+            // A split group command answered again (a late venue) replaces its first answer.
+            Event::GroupCommand {
+                id, group, results, ..
+            } => {
+                if let Some(kept) = self.group_results.iter_mut().find(|(i, _, _)| *i == id) {
+                    *kept = (id, group, results);
+                    return None;
+                }
                 if self.group_results.len() == KEEP_RESULTS {
                     self.group_results.pop_front();
                 }
@@ -450,6 +472,26 @@ impl TradeState {
         while self.results.len() > KEEP_RESULTS {
             self.results.pop_front();
         }
+    }
+
+    /// A command refused before it was sent, with no account to flash on (a group command
+    /// the app refused whole): its result only.
+    fn refuse(&mut self, id: CommandId, r: Reject) {
+        self.results.push_back((id, Err(r)));
+        while self.results.len() > KEEP_RESULTS {
+            self.results.pop_front();
+        }
+    }
+
+    /// Split group commands whose wait ran out by `now`: answered, the silent venues'
+    /// members pending. Returns whether any was.
+    fn expire_groups(&mut self, now: Instant) -> bool {
+        let out = self.fanout.expire(now);
+        let any = !out.is_empty();
+        for e in out {
+            self.apply(e, now);
+        }
+        any
     }
 
     /// What the UI sent with command `id`. If the answer is already here (the note lost the
@@ -1241,9 +1283,26 @@ impl VenueIds {
             Event::Overfill { order, .. } | Event::CancelFailed { order, .. } => {
                 *order = self.order(*order)
             }
+            Event::GroupCommand { .. } => self.group_to_global(&mut e),
             _ => {}
         }
         e
+    }
+
+    /// A group command's answer in the shared ids: its own id, each member's command and the
+    /// order ids each names.
+    fn group_to_global(&mut self, e: &mut Event) {
+        if let Event::GroupCommand { id, results, .. } = e {
+            *id = venue_command(self.tag, *id);
+            for m in results {
+                m.command = venue_command(self.tag, m.command);
+                if let Ok(orders) = &mut m.result {
+                    for o in orders {
+                        *o = self.order(*o);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1328,13 +1387,14 @@ fn venue_accounts(index: usize, source: &dyn AccountSource) -> Vec<AccountInfo> 
 /// `unmarked`: the journal, when the app's prices aren't the venue's market (a replay or the
 /// mock): the venue's accounts are added to its unmarked set (no MAE/MFE from those prices).
 /// Every venue's accounts are told to the journal as a broker's (`Journal::add_venue`), with
-/// whether the broker reports fees.
+/// whether the broker reports fees. Whenever the list changes, the paper core (`home`, which
+/// keeps the groups) learns every venue's accounts, so a group may name them.
 #[allow(clippy::too_many_arguments)]
 fn spawn_watcher(
     index: usize,
     source: Arc<dyn AccountSource>,
     status: Arc<RwLock<Option<VenueStatus>>>,
-    handle: TradingHandle,
+    (handle, home): (TradingHandle, TradingHandle),
     accounts: Arc<RwLock<Vec<AccountInfo>>>,
     cache: Arc<TradeCache>,
     unmarked: Option<Arc<JournalShared>>,
@@ -1394,6 +1454,14 @@ fn spawn_watcher(
                         all.extend(infos);
                         if changed {
                             ACCOUNTS_EPOCH.fetch_add(1, Ordering::AcqRel);
+                            // Sent under the list's lock: no one reads the new list (and asks
+                            // the paper core to add one of them to a group) before it is told.
+                            home.set_foreign_accounts(
+                                all.iter()
+                                    .filter(|a| a.venue.is_some())
+                                    .map(|a| a.id.clone())
+                                    .collect(),
+                            );
                         }
                         changed
                     };
@@ -1769,7 +1837,7 @@ impl Trading {
                 venues.len(),
                 source.clone(),
                 status.clone(),
-                vh.clone(),
+                (vh.clone(), handle.clone()),
                 accounts.clone(),
                 cache.clone(),
                 (!venue_marks).then(|| journal.clone()),
@@ -2137,6 +2205,10 @@ impl Trading {
     /// A command on a read-only account is refused here and never sent (DENIED, with the
     /// account's reason): orders, modifies, cancels, and Flatten and Cancel All too.
     pub fn submit(&self, source: Source, issued: Instant, cmd: TradeCommand) -> CommandId {
+        // A group with members beyond the paper core: split by venue.
+        if let Some(id) = self.submit_group(source, issued, &cmd) {
+            return id;
+        }
         // Strategy controls name an instance, not an account: the paper core's (decision 0025).
         let Some(note) = note_for(&cmd) else {
             return self.handle.submit_at(source, issued, cmd);
@@ -2168,6 +2240,188 @@ impl Trading {
         let id = self.handle.submit_at(source, issued, cmd);
         let _ = self.notes.send((id, note));
         id
+    }
+
+    /// An id for a command refused (or split) here, never one a core hands out: from the top
+    /// of the range, the same counter for every such id so none is given twice.
+    fn local_id(&self) -> CommandId {
+        CommandId(u64::MAX - self.local_ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// A group Place, Cancel All or Flatten whose group has a member that isn't a paper
+    /// account (a venue's, listed or not): split by venue (docs/briefs/copier.md B1). Each
+    /// core gets its own members' part; a member refused here (read-only, not listed, a size
+    /// that isn't whole) never reaches one. The parts' answers merge into one under the id
+    /// returned (`group_fanout`). `None`: not such a command, sent as before (a paper-only
+    /// group, or one the cache doesn't know: the paper core answers).
+    fn submit_group(
+        &self,
+        source: Source,
+        issued: Instant,
+        cmd: &TradeCommand,
+    ) -> Option<CommandId> {
+        enum Act<'a> {
+            Place(&'a lines_trading::GroupOrder),
+            CancelAll(Option<ContractKey>),
+            Flatten(Option<ContractKey>),
+        }
+        let (name, act, seen) = match cmd {
+            TradeCommand::GroupPlace {
+                group,
+                order,
+                members,
+            } => (group, Act::Place(order), members.as_slice()),
+            TradeCommand::GroupCancelAll { group, contract } => {
+                (group, Act::CancelAll(*contract), &[][..])
+            }
+            TradeCommand::GroupFlatten { group, contract } => {
+                (group, Act::Flatten(*contract), &[][..])
+            }
+            _ => return None,
+        };
+        // Held from the group's lookup until the parts are sent (lock order: cache, then
+        // accounts), so the members split are the group's as sent and no part's answer is
+        // applied before its run is known (the pumps take this lock for every event).
+        let mut s = self.cache.read();
+        let g = s
+            .groups()
+            .iter()
+            .find(|g| lines_trading::group::same_name(&g.name, name))
+            .cloned()?;
+        let listed = self.accounts();
+        let info = |m: &AccountId| listed.iter().find(|a| &a.id == m);
+        if g.members
+            .iter()
+            .all(|m| info(m).is_some_and(|a| a.venue.is_none()))
+        {
+            return None;
+        }
+        // Sent for the members the sender saw: the group's now, or nothing.
+        let same = seen.len() == g.members.len() && seen.iter().all(|m| g.members.contains(m));
+        if !seen.is_empty() && !same {
+            let id = self.local_id();
+            s.refuse(
+                id,
+                Reject::new(
+                    RejectCode::Invalid,
+                    format!("{}'s members changed: check them and send again", g.name),
+                ),
+            );
+            drop(s);
+            self.cache.bump(None);
+            return Some(id);
+        }
+        let origin = self.local_id();
+        // Each member: refused here, or its core's (`None`: paper) with its size.
+        /// A member's core (`None`: paper) and size, or why it is refused here.
+        type Decided = Result<(Option<usize>, Qty), Reject>;
+        let mut decided: Vec<(AccountId, Decided)> = Vec::new();
+        for m in &g.members {
+            let a = info(m);
+            let why = match a {
+                None => Some(NOT_LISTED.to_owned()),
+                Some(a) => a.read_only.clone().or_else(|| {
+                    a.venue
+                        .filter(|v| self.venues.get(*v).is_none())
+                        .map(|_| NOT_LISTED.to_owned())
+                }),
+            };
+            let d = match (why, a) {
+                (Some(why), _) => Err(Reject::new(RejectCode::Invalid, why)),
+                (None, Some(a)) => match &act {
+                    Act::Place(o) => {
+                        lines_trading::group::sized(o.qty(), g.size_of(m)).map(|q| (a.venue, q))
+                    }
+                    _ => Ok((a.venue, Qty(0))),
+                },
+                (None, None) => unreachable!("an unlisted member has a reason"),
+            };
+            decided.push((m.clone(), d));
+        }
+        // One part per core, its members in the group's order.
+        let mut cores: Vec<Option<usize>> = Vec::new();
+        for (_, d) in &decided {
+            if let Ok((v, _)) = d
+                && !cores.contains(v)
+            {
+                cores.push(*v);
+            }
+        }
+        let mut parts: Vec<(Option<usize>, CommandId)> = Vec::new();
+        for core in &cores {
+            let here = decided.iter().filter_map(|(m, d)| match d {
+                Ok((v, q)) if v == core => Some((m.clone(), *q)),
+                _ => None,
+            });
+            let part = match &act {
+                Act::Place(o) => TradeCommand::GroupPlaceMembers {
+                    origin,
+                    group: g.name.clone(),
+                    order: (*o).clone(),
+                    members: here
+                        .map(|(account, qty)| lines_trading::MemberOrder {
+                            account,
+                            contract: o.contract(),
+                            qty,
+                        })
+                        .collect(),
+                },
+                Act::CancelAll(contract) => TradeCommand::GroupCancelMembers {
+                    origin,
+                    group: g.name.clone(),
+                    contract: *contract,
+                    members: here.map(|(m, _)| m).collect(),
+                },
+                Act::Flatten(contract) => TradeCommand::GroupFlattenMembers {
+                    origin,
+                    group: g.name.clone(),
+                    contract: *contract,
+                    members: here.map(|(m, _)| m).collect(),
+                },
+            };
+            let id = match core.and_then(|v| self.venues.get(v)) {
+                Some(v) => {
+                    let (part, tag) = {
+                        let ids = v.ids.lock().unwrap_or_else(|e| e.into_inner());
+                        (ids.to_local(part), ids.tag)
+                    };
+                    venue_command(tag, v.handle.submit_at(source, issued, part))
+                }
+                None => self.handle.submit_at(source, issued, part),
+            };
+            parts.push((*core, id));
+        }
+        let members = decided
+            .into_iter()
+            .map(|(m, d)| {
+                let slot = match d {
+                    Ok((v, _)) => group_fanout::Slot::Part(
+                        parts.iter().find(|(c, _)| *c == v).expect("sent").1,
+                    ),
+                    Err(r) => group_fanout::Slot::App(lines_trading::group::MemberResult::new(
+                        m.clone(),
+                        self.local_id(),
+                        Err(r),
+                    )),
+                };
+                (m, slot)
+            })
+            .collect();
+        let now = Instant::now();
+        let answered = s.fanout.start(
+            origin,
+            g.name.clone(),
+            source,
+            members,
+            parts.into_iter().map(|(_, id)| id).collect(),
+            now,
+        );
+        for e in answered {
+            s.apply(e, now);
+        }
+        drop(s);
+        self.cache.bump(None);
+        Some(origin)
     }
 }
 
@@ -2218,9 +2472,9 @@ fn note_for(cmd: &TradeCommand) -> Option<Note> {
         | TradeCommand::ArmStrategy { .. }
         | TradeCommand::PauseStrategy { .. }
         | TradeCommand::StopStrategies { .. } => return None,
-        // Group commands name no one account. They go to the paper core with the rest
-        // (`Trading::submit`), so a group holds paper accounts only for now (known gap). So do
-        // paper accounts added or removed; Settings shows their answers itself.
+        // Group commands name no one account: the paper core keeps the groups, and a group
+        // spanning venues was split before this (`Trading::submit_group`). So do paper
+        // accounts added or removed; Settings shows their answers itself.
         TradeCommand::AddPaperAccount { .. } | TradeCommand::RemovePaperAccount { .. } => {
             return None;
         }
@@ -2231,6 +2485,9 @@ fn note_for(cmd: &TradeCommand) -> Option<Note> {
         | TradeCommand::SetGroupMembers { .. }
         | TradeCommand::GroupCancelAll { .. }
         | TradeCommand::GroupFlatten { .. }
+        | TradeCommand::GroupPlaceMembers { .. }
+        | TradeCommand::GroupCancelMembers { .. }
+        | TradeCommand::GroupFlattenMembers { .. }
         | TradeCommand::StopAgent { .. }
         | TradeCommand::SetAgentLimits { .. }
         | TradeCommand::ResumeAgent { .. } => return None,
@@ -2460,6 +2717,10 @@ fn spawn_pump(
                     let before = s.flashes.len();
                     s.prune(now);
                     if s.flashes.len() != before {
+                        touched.push(None);
+                    }
+                    // A split group command whose venue went quiet answers as pending.
+                    if s.expire_groups(now) && !touched.contains(&None) {
                         touched.push(None);
                     }
                     let mut next = first;
@@ -3704,6 +3965,82 @@ mod tests {
         assert!(matches!(s.result(b.command), Some(Err(_))));
     }
 
+    /// A split group command in the cache: a venue's part that never answers reads as pending
+    /// after the wait (time passed in, never slept), the command's result not refused; a late
+    /// answer replaces the row, and the part's own events never show.
+    #[test]
+    fn a_stalled_venue_part_reads_pending_then_its_late_answer_shows() {
+        use lines_trading::group::MemberResult;
+        let mut s = TradeState::default();
+        let t0 = Instant::now();
+        let origin = CommandId(u64::MAX - 3);
+        let (paper, venue) = (
+            CommandId(5),
+            venue_command(1 << VENUE_TAG_SHIFT, CommandId(1)),
+        );
+        let out = s.fanout.start(
+            origin,
+            "Copy".into(),
+            Source::Dom,
+            vec![
+                (AccountId::new("p"), group_fanout::Slot::Part(paper)),
+                (AccountId::new("v"), group_fanout::Slot::Part(venue)),
+            ],
+            vec![paper, venue],
+            t0,
+        );
+        assert!(out.is_empty());
+        let placed = MemberResult::new(AccountId::new("p"), CommandId(9), Ok(vec![OrderId(3)]));
+        s.apply(
+            Event::GroupCommand {
+                id: paper,
+                group: "Copy".into(),
+                results: vec![placed.clone()],
+                incomplete: false,
+            },
+            t0,
+        );
+        s.apply(
+            Event::Command {
+                id: paper,
+                source: Source::Dom,
+                at: UtcMillis(1),
+                result: Ok(vec![OrderId(3)]),
+            },
+            t0,
+        );
+        assert!(s.group_result(origin).is_none(), "waits for the venue");
+        assert!(s.result(paper).is_none(), "a part's own answer never shows");
+        assert!(!s.expire_groups(t0 + Duration::from_millis(4_999)));
+        assert!(s.expire_groups(t0 + group_fanout::FANOUT_WAIT));
+        let (_, results) = s.group_result(origin).expect("answered");
+        assert_eq!(results[0], placed);
+        assert!(results[1].pending);
+        assert_eq!(s.result(origin), Some(&Ok(vec![OrderId(3)])), "never Err");
+        // The venue answers late: the row shows it.
+        let late = MemberResult::new(AccountId::new("v"), CommandId(10), Ok(vec![OrderId(7)]));
+        s.apply(
+            Event::GroupCommand {
+                id: venue,
+                group: "Copy".into(),
+                results: vec![late.clone()],
+                incomplete: false,
+            },
+            t0 + Duration::from_secs(6),
+        );
+        let (_, results) = s.group_result(origin).unwrap();
+        assert_eq!(results, &[placed, late][..]);
+        assert_eq!(s.group_results.len(), 1, "replaced, not added");
+        assert_eq!(s.result(origin), Some(&Ok(vec![OrderId(3), OrderId(7)])));
+        // The command's own answer too: replaced in place, one entry, never two kept.
+        assert_eq!(
+            s.results.iter().filter(|(i, _)| *i == origin).count(),
+            1,
+            "{:?}",
+            s.results
+        );
+    }
+
     /// A group order through the app: one order per member, the per-member results kept for
     /// the pane that sent it, the members' position summed over the group.
     #[test]
@@ -4683,4 +5020,8 @@ mod tests {
 
 #[cfg(test)]
 #[path = "trading_venue_tests.rs"]
-mod venue_tests;
+pub(crate) mod venue_tests;
+
+#[path = "group_fanout.rs"]
+mod group_fanout;
+pub use group_fanout::NO_ANSWER;

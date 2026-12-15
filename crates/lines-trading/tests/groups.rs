@@ -11,9 +11,9 @@ use lines_trading::persist;
 use lines_trading::service::trading_file;
 use lines_trading::strategy::StrategyId;
 use lines_trading::{
-    AccountConfig, AccountId, Command, Event, FillModel, GroupOrder, MarketInput, Money, OrderId,
-    OrderKind, OrderSpec, OrderState, PaperBroker, PaperConfig, RejectCode, RiskLimits, Side,
-    Source, TradingCore,
+    AccountConfig, AccountId, Command, CommandId, Event, FillModel, GroupOrder, MarketInput,
+    MemberOrder, Money, OrderId, OrderKind, OrderSpec, OrderState, PaperBroker, PaperConfig,
+    RejectCode, RiskLimits, Side, Source, TradingCore,
 };
 
 const LAT: i64 = 20;
@@ -800,4 +800,232 @@ fn a_group_order_for_old_members_is_refused() {
     r.cmd(order(&["b", "a"])).expect("as they are");
     // None named (the API, scripts): not checked.
     assert_eq!(r.cmd(order(&[])).expect("unchecked").len(), 2);
+}
+
+// ---- a group's part for one core (the app's per-venue split) -------------------------------
+
+/// The app's id for the whole group command (its local range: the top of the id space).
+const ORIGIN: CommandId = CommandId(u64::MAX - 7);
+
+fn member(account: &str, contract: ContractKey, qty: i64) -> MemberOrder {
+    MemberOrder {
+        account: id(account),
+        contract,
+        qty: Qty(qty),
+    }
+}
+
+/// A part names its members with their own contract and size, each checked alone by the same
+/// code as a group order; a member this core doesn't hold is refused alone; every order maps
+/// to the app's id for the whole command. The core needn't hold the group.
+#[test]
+fn a_part_places_each_member_as_resolved_and_maps_to_the_origin() {
+    let mut r = Rig::new();
+    r.market(es(), 5999.75, 6000.25, 6000.00);
+    r.market(nq(), 20999.75, 21000.25, 21000.00);
+    r.cmd(Command::SetMaxOrderQty {
+        account: id("c"),
+        max: Some(1),
+    })
+    .unwrap();
+    r.events.clear();
+    let part = r.core.submit(
+        r.now(),
+        Source::Dom,
+        Instant::now(),
+        Command::GroupPlaceMembers {
+            origin: ORIGIN,
+            group: "Copy".into(),
+            order: GroupOrder::Order(limit_spec(2, 5990.0)),
+            members: vec![
+                member("a", es(), 2),
+                member("elsewhere", es(), 2),
+                member("b", nq(), 3),
+                member("c", es(), 2),
+            ],
+        },
+    );
+    r.collect();
+    let (name, results) = r.group_results();
+    assert_eq!(name, "Copy");
+    let accounts: Vec<&str> = results.iter().map(|m| m.account.0.as_str()).collect();
+    assert_eq!(accounts, ["a", "elsewhere", "b", "c"], "the part's order");
+    assert!(results.iter().all(|m| !m.pending));
+    let a = results[0].result.as_ref().expect("a placed");
+    let o = r.core.order(a[0]).unwrap();
+    assert_eq!((o.contract, o.qty), (es(), Qty(2)));
+    let e = results[1].result.as_ref().unwrap_err();
+    assert_eq!(e.code, RejectCode::UnknownAccount);
+    assert!(e.message.contains("not on this venue"), "{}", e.message);
+    let b = results[2].result.as_ref().expect("b placed");
+    let o = r.core.order(b[0]).unwrap();
+    assert_eq!(
+        (o.contract, o.qty),
+        (nq(), Qty(3)),
+        "its own contract and size"
+    );
+    assert_eq!(
+        results[3].result.as_ref().unwrap_err().code,
+        RejectCode::Risk,
+        "c's own limit"
+    );
+    for o in a.iter().chain(b) {
+        assert_eq!(r.core.group_command_of(*o), Some(ORIGIN));
+    }
+    let answer = r
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Command { id, result, .. } if *id == part => Some(result.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(answer.unwrap().len(), 2);
+    // Never from a strategy; a part for no one is refused.
+    let e = r
+        .cmd_from(
+            Source::Strategy(StrategyId(1)),
+            Command::GroupPlaceMembers {
+                origin: ORIGIN,
+                group: "Copy".into(),
+                order: GroupOrder::Order(limit_spec(1, 5990.0)),
+                members: vec![member("a", es(), 1)],
+            },
+        )
+        .unwrap_err();
+    assert_eq!(e.code, RejectCode::Strategy);
+    assert!(
+        r.cmd(Command::GroupPlaceMembers {
+            origin: ORIGIN,
+            group: "Copy".into(),
+            order: GroupOrder::Order(limit_spec(1, 5990.0)),
+            members: vec![],
+        })
+        .is_err()
+    );
+}
+
+/// Cancel All and Flatten parts act on the members named only, never gated by risk.
+#[test]
+fn cancel_and_flatten_parts_act_on_the_members_named_and_are_never_gated() {
+    let mut r = Rig::new();
+    r.market(es(), 5999.75, 6000.25, 6000.00);
+    for a in ["a", "b", "c"] {
+        r.place(
+            a,
+            es(),
+            Side::Buy,
+            1,
+            OrderKind::Limit { price: px(5990.0) },
+        );
+    }
+    r.wait(LAT);
+    // Nothing new may open: Cancel All still passes.
+    r.cmd(Command::SetMaxOrderQty {
+        account: id("a"),
+        max: Some(0),
+    })
+    .ok();
+    let done = r.cmd(Command::GroupCancelMembers {
+        origin: ORIGIN,
+        group: "Copy".into(),
+        contract: Some(es()),
+        members: ids(&["a", "b"]),
+    });
+    assert!(done.is_ok(), "{done:?}");
+    r.wait(LAT);
+    assert_eq!(r.core.open_orders(&id("a")).count(), 0);
+    assert_eq!(r.core.open_orders(&id("b")).count(), 0);
+    assert_eq!(r.core.open_orders(&id("c")).count(), 1, "not named");
+    let flat = r.cmd(Command::GroupFlattenMembers {
+        origin: ORIGIN,
+        group: "Copy".into(),
+        contract: None,
+        members: ids(&["c", "nobody"]),
+    });
+    assert!(flat.is_ok(), "one member acted: {flat:?}");
+    let (_, results) = r.group_results();
+    assert!(results[0].result.is_ok());
+    assert!(results[1].result.is_err());
+    // A member named twice is refused whole, as for a place: never acted on twice.
+    for twice in [
+        Command::GroupCancelMembers {
+            origin: ORIGIN,
+            group: "Copy".into(),
+            contract: Some(es()),
+            members: ids(&["a", "a"]),
+        },
+        Command::GroupFlattenMembers {
+            origin: ORIGIN,
+            group: "Copy".into(),
+            contract: None,
+            members: ids(&["b", "b"]),
+        },
+    ] {
+        let e = r.cmd(twice).unwrap_err();
+        assert!(e.message.contains("listed twice"), "{}", e.message);
+    }
+}
+
+/// The home core keeps a group's venue members: accounts another core lists, and members
+/// already in the group (a venue not connected this run); a brand-new id nothing lists is
+/// refused as before.
+#[test]
+fn a_group_keeps_venue_members_and_refuses_unknown_new_ones() {
+    let mut r = Rig::new();
+    // Restored with a member no core lists yet.
+    r.core
+        .restore_groups(vec![group("Copy", &["a", "offline-venue"])]);
+    // Kept through a members change: it was already a member.
+    r.cmd(Command::SetGroupMembers {
+        group: "Copy".into(),
+        members: ids(&["offline-venue", "a", "b"]),
+    })
+    .expect("kept members");
+    assert_eq!(
+        r.last_groups()[0].members,
+        ids(&["offline-venue", "a", "b"])
+    );
+    // A new id nothing lists: refused, here and in a new group.
+    let e = r
+        .cmd(Command::SetGroupMembers {
+            group: "Copy".into(),
+            members: ids(&["a", "venue-1"]),
+        })
+        .unwrap_err();
+    assert_eq!(e.code, RejectCode::UnknownAccount);
+    assert!(create(&mut r, "Other", &["venue-1"]).is_err());
+    // Once the app lists it as another core's, it may join (and start a group).
+    r.core.set_foreign_accounts(ids(&["venue-1"]));
+    r.cmd(Command::SetGroupMembers {
+        group: "Copy".into(),
+        members: ids(&["a", "venue-1"]),
+    })
+    .expect("listed by a venue");
+    create(&mut r, "Other", &["venue-1", "c"]).expect("a new group with it");
+    // Dropped from a group, a member no core lists can't come back.
+    let e = r
+        .cmd(Command::SetGroupMembers {
+            group: "Copy".into(),
+            members: ids(&["a", "offline-venue"]),
+        })
+        .unwrap_err();
+    assert_eq!(e.code, RejectCode::UnknownAccount);
+
+    // Dropping a member also drops its copy map, throttle, sizing and leader role.
+    let mut g = group("Copy", &["a", "b"]);
+    g.leader = Some(id("a"));
+    g.sizing
+        .insert(id("b"), lines_trading::group::MemberSize { num: 1, den: 2 });
+    g.maps.insert(id("b"), Default::default());
+    g.throttle.insert(id("b"), Default::default());
+    r.core.restore_groups(vec![g]);
+    r.cmd(Command::SetGroupMembers {
+        group: "Copy".into(),
+        members: ids(&["c"]),
+    })
+    .expect("replaced members");
+    let kept = &r.last_groups()[0];
+    assert_eq!(kept.leader, None);
+    assert!(kept.sizing.is_empty() && kept.maps.is_empty() && kept.throttle.is_empty());
 }

@@ -228,6 +228,12 @@ impl TradingCore {
         for g in &mut self.groups {
             let before = g.members.len();
             g.members.retain(|m| m != account);
+            g.sizing.remove(account);
+            g.maps.remove(account);
+            g.throttle.remove(account);
+            if g.leader.as_ref() == Some(account) {
+                g.leader = None;
+            }
             left |= g.members.len() != before;
         }
         if left {

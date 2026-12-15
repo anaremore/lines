@@ -18,11 +18,25 @@
 //! size isn't a whole number of contracts is refused (never rounded). Each member order's id
 //! is mapped to the group command's ([`TradingCore::group_command_of`]). A group order that
 //! names the members its sender saw is refused when they are no longer the group's.
+//!
+//! A group with members on more than one core (paper and broker venues) is split by the app:
+//! each core gets only its own members' part (`GroupPlaceMembers`, `GroupCancelMembers`,
+//! `GroupFlattenMembers`), each member already resolved (its contract and size), and answers
+//! it through the same per-member code, each order mapped to the app's id for the whole
+//! command (`origin`). The core needn't hold the group (a venue's core doesn't). A member the
+//! core doesn't hold is refused alone.
+//!
+//! The groups live on the home (paper) core. A member is accepted when the home core holds
+//! the account, when the app listed it as another core's (`set_foreign_accounts`), or when it
+//! already is that group's member (kept through a venue that hasn't connected this run). A
+//! brand-new id nothing lists is refused.
 
 use lines_core::UtcMillis;
 
+use std::collections::BTreeSet;
+
 use super::{INTERNAL_COMMAND_IDS, TradingCore};
-use crate::command::{Command, Envelope, Reject, RejectCode, Source};
+use crate::command::{Command, Envelope, GroupOrder, MemberOrder, Reject, RejectCode, Source};
 use crate::event::Event;
 use crate::group::{self, AccountGroup, MemberResult, MemberSize};
 use crate::types::{AccountId, CommandId, OrderId};
@@ -53,10 +67,25 @@ impl TradingCore {
             })
     }
 
-    /// Members as a command gives them: each once, each a known account.
-    fn group_members(&self, members: &[AccountId]) -> Result<(), Reject> {
+    /// The accounts other cores hold (broker venues' accounts, as the app lists them now): a
+    /// group on this core may name them. Replaces the earlier list.
+    pub fn set_foreign_accounts(&mut self, accounts: impl IntoIterator<Item = AccountId>) {
+        self.foreign_accounts = accounts.into_iter().collect::<BTreeSet<_>>();
+    }
+
+    /// Members as a command gives them: each once, each an account this core holds, one
+    /// another core holds (`set_foreign_accounts`), or one already a member of `group` (a
+    /// venue's account kept while its venue isn't connected).
+    fn group_members(&self, members: &[AccountId], group: Option<usize>) -> Result<(), Reject> {
         group::check_members(members)?;
-        match members.iter().find(|m| !self.accounts.contains_key(*m)) {
+        let kept = group
+            .map(|i| self.groups[i].members.as_slice())
+            .unwrap_or(&[]);
+        match members.iter().find(|m| {
+            !self.accounts.contains_key(*m)
+                && !self.foreign_accounts.contains(*m)
+                && !kept.contains(*m)
+        }) {
             Some(m) => Err(Reject::new(
                 RejectCode::UnknownAccount,
                 format!("no account {m}"),
@@ -100,6 +129,32 @@ impl TradingCore {
                     Ok(Command::Flatten { account, contract })
                 })
             }
+            Command::GroupCancelMembers {
+                group,
+                contract,
+                members,
+                ..
+            } => group::check_members(&members).and_then(|()| {
+                self.members_each(now, env, group, unit(members), true, |account, _| {
+                    Ok(Command::CancelAll { account, contract })
+                })
+            }),
+            Command::GroupFlattenMembers {
+                group,
+                contract,
+                members,
+                ..
+            } => group::check_members(&members).and_then(|()| {
+                self.members_each(now, env, group, unit(members), true, |account, _| {
+                    Ok(Command::Flatten { account, contract })
+                })
+            }),
+            Command::GroupPlaceMembers {
+                origin,
+                group,
+                order,
+                members,
+            } => self.place_members(now, env, origin, group, &order, members),
             Command::GroupPlace {
                 group,
                 order,
@@ -125,17 +180,7 @@ impl TradingCore {
                     }
                 }
                 let r = self.group_each(now, env, &group, |account, size| {
-                    let qty = size.of(order.qty()).ok_or_else(|| {
-                        Reject::new(
-                            RejectCode::Invalid,
-                            format!(
-                                "{} x {}/{} is not a whole number of contracts",
-                                order.qty().0,
-                                size.num,
-                                size.den
-                            ),
-                        )
-                    })?;
+                    let qty = group::sized(order.qty(), size)?;
                     Ok(order.for_member(account, qty))
                 });
                 if let Ok(ids) = &r {
@@ -145,6 +190,51 @@ impl TradingCore {
             }
             _ => unreachable!("every command naming a group is handled"),
         })
+    }
+
+    /// A group order's part for this core's own members (`Command::GroupPlaceMembers`).
+    fn place_members(
+        &mut self,
+        now: UtcMillis,
+        env: &Envelope,
+        origin: CommandId,
+        group: String,
+        order: &GroupOrder,
+        members: Vec<MemberOrder>,
+    ) -> Result<Vec<OrderId>, Reject> {
+        // An order to no one never reads as placed.
+        if members.is_empty() {
+            return Err(Reject::new(
+                RejectCode::Invalid,
+                format!("{} has no members here", group.trim()),
+            ));
+        }
+        let accounts: Vec<AccountId> = members.iter().map(|m| m.account.clone()).collect();
+        group::check_members(&accounts)?;
+        let members = members
+            .into_iter()
+            .map(|m| (m.account, (m.contract, m.qty)))
+            .collect();
+        let r = self.members_each(
+            now,
+            env,
+            group,
+            members,
+            true,
+            |account, (contract, qty)| {
+                if qty.0 <= 0 {
+                    return Err(Reject::new(
+                        RejectCode::Invalid,
+                        format!("a member's size must be above zero (was {})", qty.0),
+                    ));
+                }
+                Ok(order.for_member_on(account, contract, qty))
+            },
+        );
+        if let Ok(ids) = &r {
+            self.group_placed(origin, ids);
+        }
+        r
     }
 
     /// Map a group order's member orders to it (pruned to orders the core still holds).
@@ -180,7 +270,7 @@ impl TradingCore {
                 format!("there is already a group {name}"),
             ));
         }
-        self.group_members(&members)?;
+        self.group_members(&members, None)?;
         self.groups.push(AccountGroup {
             name,
             members,
@@ -216,15 +306,21 @@ impl TradingCore {
         members: Vec<AccountId>,
     ) -> Result<Vec<OrderId>, Reject> {
         let i = self.group_index(group)?;
-        self.group_members(&members)?;
-        // Sizes stay for the members kept.
-        self.groups[i].sizing.retain(|a, _| members.contains(a));
-        self.groups[i].members = members;
+        self.group_members(&members, Some(i))?;
+        // Per-member settings stay only for the members kept.
+        let g = &mut self.groups[i];
+        g.sizing.retain(|a, _| members.contains(a));
+        g.maps.retain(|a, _| members.contains(a));
+        g.throttle.retain(|a, _| members.contains(a));
+        if g.leader.as_ref().is_some_and(|l| !members.contains(l)) {
+            g.leader = None;
+        }
+        g.members = members;
         self.publish_groups();
         Ok(Vec::new())
     }
 
-    /// One member command per member, each handled as if alone (module docs).
+    /// One member command per member of `group`, each handled as if alone (module docs).
     fn group_each(
         &mut self,
         now: UtcMillis,
@@ -233,16 +329,43 @@ impl TradingCore {
         member: impl Fn(AccountId, MemberSize) -> Result<Command, Reject>,
     ) -> Result<Vec<OrderId>, Reject> {
         let i = self.group_index(group)?;
-        let name = self.groups[i].name.clone();
-        let members = self.groups[i].members.clone();
-        let sizes: Vec<MemberSize> = members.iter().map(|m| self.groups[i].size_of(m)).collect();
+        let g = &self.groups[i];
+        let name = g.name.clone();
+        let members = g
+            .members
+            .iter()
+            .map(|m| (m.clone(), g.size_of(m)))
+            .collect();
+        self.members_each(now, env, name, members, false, member)
+    }
+
+    /// One member command per member given, in order, each handled as if alone (module docs);
+    /// then the `Event::GroupCommand` naming them. `held_only`: a member this core doesn't
+    /// hold is refused alone (a part the app split by venue).
+    fn members_each<T>(
+        &mut self,
+        now: UtcMillis,
+        env: &Envelope,
+        name: String,
+        members: Vec<(AccountId, T)>,
+        held_only: bool,
+        member: impl Fn(AccountId, T) -> Result<Command, Reject>,
+    ) -> Result<Vec<OrderId>, Reject> {
         let mut results = Vec::with_capacity(members.len());
         let mut ids = Vec::new();
-        for (n, account) in members.into_iter().enumerate() {
+        for (n, (account, arg)) in members.into_iter().enumerate() {
             let id = CommandId(self.next_internal);
             self.next_internal += 1;
             debug_assert!(id.0 >= INTERNAL_COMMAND_IDS);
-            let command = match member(account.clone(), sizes[n]) {
+            let command = if held_only && !self.accounts.contains_key(&account) {
+                Err(Reject::new(
+                    RejectCode::UnknownAccount,
+                    format!("{account} is not on this venue"),
+                ))
+            } else {
+                member(account.clone(), arg)
+            };
+            let command = match command {
                 Ok(c) => c,
                 Err(r) => {
                     // Refused before it was a command: answered as one, so the member's
@@ -253,11 +376,7 @@ impl TradingCore {
                         at: now,
                         result: Err(r.clone()),
                     });
-                    results.push(MemberResult {
-                        account,
-                        command: id,
-                        result: Err(r),
-                    });
+                    results.push(MemberResult::new(account, id, Err(r)));
                     continue;
                 }
             };
@@ -281,11 +400,7 @@ impl TradingCore {
             if let Ok(o) = &result {
                 ids.extend(o.iter().copied());
             }
-            results.push(MemberResult {
-                account,
-                command: id,
-                result,
-            });
+            results.push(MemberResult::new(account, id, result));
         }
         // A way out must never read as done when nothing was: with every member refused the
         // group command is refused too (each member's reason is in the results).
@@ -304,10 +419,16 @@ impl TradingCore {
             id: env.id,
             group: name,
             results,
+            incomplete: false,
         });
         match all_refused {
             Some(r) => Err(r),
             None => Ok(ids),
         }
     }
+}
+
+/// Members with nothing beside them (a Cancel All's or Flatten's part).
+fn unit(members: Vec<AccountId>) -> Vec<(AccountId, ())> {
+    members.into_iter().map(|m| (m, ())).collect()
 }

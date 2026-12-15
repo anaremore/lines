@@ -310,6 +310,58 @@ pub enum Command {
         )]
         contract: Option<ContractKey>,
     },
+    /// A group order's part for this core's own members, sent by the app's per-venue split
+    /// (`Trading::submit`, a group with members on more than one core), never by a pane. Each
+    /// member's order is fully resolved by the sender: its own contract and quantity (the core
+    /// never re-sizes). Per member, as [`Command::GroupPlace`]: its own `PlaceOrder` or
+    /// `PlaceBracket` checked exactly as if sent alone, each placed order mapped to `origin`
+    /// (the app's id for the whole group command) in
+    /// [`crate::TradingCore::group_command_of`]. A member this core doesn't hold is refused
+    /// alone. `group` names it in messages only: the core needn't hold the group. Never a
+    /// strategy's.
+    GroupPlaceMembers {
+        origin: CommandId,
+        group: String,
+        order: GroupOrder,
+        members: Vec<MemberOrder>,
+    },
+    /// [`Command::GroupCancelAll`]'s part for this core's own members (as
+    /// [`Command::GroupPlaceMembers`]): never gated.
+    GroupCancelMembers {
+        origin: CommandId,
+        group: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_contract"
+        )]
+        contract: Option<ContractKey>,
+        members: Vec<AccountId>,
+    },
+    /// [`Command::GroupFlatten`]'s part for this core's own members (as
+    /// [`Command::GroupPlaceMembers`]): never gated.
+    GroupFlattenMembers {
+        origin: CommandId,
+        group: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_contract"
+        )]
+        contract: Option<ContractKey>,
+        members: Vec<AccountId>,
+    },
+}
+
+/// One member's order in a [`Command::GroupPlaceMembers`]: the account, its contract (the
+/// order's, or a follower's mapped one) and its quantity (already whole and above zero).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberOrder {
+    pub account: AccountId,
+    #[serde(with = "contract_serde")]
+    pub contract: ContractKey,
+    #[serde(with = "qty_serde")]
+    pub qty: Qty,
 }
 
 /// The order a [`Command::GroupPlace`] places for each member: its spec's account is
@@ -324,20 +376,35 @@ pub enum GroupOrder {
 impl GroupOrder {
     /// The member's own command: this order on `account` at `qty`.
     pub fn for_member(&self, account: AccountId, qty: Qty) -> Command {
+        self.for_member_on(account, self.contract(), qty)
+    }
+
+    /// The member's own command on its own `contract` (prices carry over unchanged).
+    pub fn for_member_on(&self, account: AccountId, contract: ContractKey, qty: Qty) -> Command {
         match self {
             GroupOrder::Order(o) => Command::PlaceOrder(OrderSpec {
                 account,
+                contract,
                 qty,
                 ..o.clone()
             }),
             GroupOrder::Bracket(b) => Command::PlaceBracket(BracketSpec {
                 entry: OrderSpec {
                     account,
+                    contract,
                     qty,
                     ..b.entry.clone()
                 },
                 ..b.clone()
             }),
+        }
+    }
+
+    /// The order's own contract.
+    pub fn contract(&self) -> ContractKey {
+        match self {
+            GroupOrder::Order(o) => o.contract,
+            GroupOrder::Bracket(b) => b.entry.contract,
         }
     }
 
@@ -401,7 +468,10 @@ impl Command {
             | Command::SetGroupMembers { .. }
             | Command::GroupCancelAll { .. }
             | Command::GroupPlace { .. }
-            | Command::GroupFlatten { .. } => None,
+            | Command::GroupFlatten { .. }
+            | Command::GroupPlaceMembers { .. }
+            | Command::GroupCancelMembers { .. }
+            | Command::GroupFlattenMembers { .. } => None,
         }
     }
 
@@ -414,7 +484,10 @@ impl Command {
             | Command::SetGroupMembers { group, .. }
             | Command::GroupCancelAll { group, .. }
             | Command::GroupPlace { group, .. }
-            | Command::GroupFlatten { group, .. } => Some(group),
+            | Command::GroupFlatten { group, .. }
+            | Command::GroupPlaceMembers { group, .. }
+            | Command::GroupCancelMembers { group, .. }
+            | Command::GroupFlattenMembers { group, .. } => Some(group),
             _ => None,
         }
     }
@@ -427,6 +500,8 @@ impl Command {
                 | Command::Flatten { .. }
                 | Command::GroupCancelAll { .. }
                 | Command::GroupFlatten { .. }
+                | Command::GroupCancelMembers { .. }
+                | Command::GroupFlattenMembers { .. }
                 | Command::ResetPaper { .. }
                 | Command::CancelOrder { .. }
                 | Command::CancelTrigger { .. }

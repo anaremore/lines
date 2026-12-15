@@ -53,7 +53,8 @@ pub use broker::{
     Origin, PaneContext, RequestContext,
 };
 pub use command::{
-    BracketMode, BracketSpec, Command, GroupOrder, OrderSpec, Reject, RejectCode, Source,
+    BracketMode, BracketSpec, Command, GroupOrder, MemberOrder, OrderSpec, Reject, RejectCode,
+    Source,
 };
 pub use core::{
     AccountConfig, CopierPermissions, FollowerKind, INTERNAL_COMMAND_IDS, OrderLatency, TradingCore,

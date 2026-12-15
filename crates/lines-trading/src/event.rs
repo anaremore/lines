@@ -110,10 +110,17 @@ pub enum Event {
     /// member command's (which also had its own [`Event::Command`] just before). The group
     /// command's own `Event::Command` follows this, carrying every order id the members' results
     /// name.
+    ///
+    /// A group spanning several cores (the app's per-venue split) answers with one merged
+    /// event under the app's id, in the group's member order. `incomplete`: a member's outcome
+    /// isn't known yet (`MemberResult::pending`, a venue that hasn't answered); the group
+    /// command's own result then never reads as refused.
     GroupCommand {
         id: CommandId,
         group: String,
         results: Vec<crate::group::MemberResult>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incomplete: bool,
     },
     /// The cache was rebuilt from the broker (after a (re)connect or restart).
     Rebuilt {

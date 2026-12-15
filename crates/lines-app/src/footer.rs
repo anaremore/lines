@@ -467,13 +467,32 @@ pub(crate) fn accounts(
     cx: &gpui::App,
 ) -> (usize, Option<&'static str>) {
     let trading = crate::trading::Trading::try_global(cx);
+    // Read only when a pane trades a group (never waits: the cache busy, see below).
+    let groups = panes
+        .iter()
+        .any(|(id, _)| {
+            id.as_ref()
+                .is_some_and(|id| id.0.starts_with(crate::trade_bar::GROUP_SWITCH))
+        })
+        .then(|| trading.and_then(|t| t.cache.try_read().map(|c| c.groups().to_vec())))
+        .flatten();
     let mut switches: Vec<(Option<Option<&'static str>>, bool)> = panes
         .iter()
         .map(|(id, on)| {
             let badge = id.as_ref().map(|id| {
-                // A group holds paper accounts only (its commands go to the paper core).
-                if id.0.starts_with(crate::trade_bar::GROUP_SWITCH) {
-                    return Some("PAPER");
+                // A group's word is its most real member's: it may hold venue accounts.
+                if let Some(name) = id.0.strip_prefix(crate::trade_bar::GROUP_SWITCH) {
+                    let members = groups.as_ref().and_then(|gs| {
+                        gs.iter()
+                            .find(|g| lines_trading::group::same_name(&g.name, name))
+                            .map(|g| g.members.clone())
+                    });
+                    // One read of the list for every member (no copy per member).
+                    let list = trading.map(|t| t.account_list());
+                    let list = list
+                        .as_ref()
+                        .map(|l| l.read().unwrap_or_else(|e| e.into_inner()));
+                    return group_switch_word(members.as_deref(), list.as_deref().map(|l| &l[..]));
                 }
                 trading.and_then(|t| t.account(id)).map(|a| a.badge)
             });
@@ -483,6 +502,30 @@ pub(crate) fn accounts(
     let doms = switches.iter().filter(|d| d.1).count();
     switches.extend(elsewhere.iter().map(|w| (Some(Some(*w)), true)));
     (doms, armed_and_word(&switches).1)
+}
+
+/// A group switch's word from its members as the cache holds them (`None`: not known this
+/// instant, the cache busy) and the account list: `None` then, read as LIVE
+/// (`armed_and_word`), never shown as less real than it may be (a saved group may hold a
+/// venue's member no venue runs for this run), so a busy frame never flips LIVE to PAPER.
+fn group_switch_word(
+    members: Option<&[lines_trading::AccountId]>,
+    list: Option<&[crate::trading::AccountInfo]>,
+) -> Option<&'static str> {
+    let m = members?;
+    Some(group_word(m.iter().map(|m| {
+        list.and_then(|l| l.iter().find(|a| &a.id == m))
+            .map(|a| a.badge)
+    })))
+}
+
+/// A group's word: its most real member's badge (a member not listed now reads LIVE, never
+/// simulated); PAPER for a group with no members.
+pub fn group_word(badges: impl Iterator<Item = Option<&'static str>>) -> &'static str {
+    badges
+        .map(|b| b.unwrap_or("LIVE"))
+        .reduce(more_real)
+        .unwrap_or("PAPER")
 }
 
 /// [`accounts`] without the app: each DOM's account (`None`: none chosen; `Some(None)`: a
@@ -929,6 +972,11 @@ mod tests {
         assert_eq!(more_real("LIVE", "SIM"), "LIVE");
         assert_eq!(more_real("PAPER", "SIM"), "SIM");
         assert_eq!(more_real("PAPER", "PAPER"), "PAPER");
+        // A group reads as its most real member (it may span paper and venues).
+        assert_eq!(group_word([Some("PAPER"), Some("SIM")].into_iter()), "SIM");
+        assert_eq!(group_word([Some("PAPER"), None].into_iter()), "LIVE");
+        assert_eq!(group_word([Some("PAPER")].into_iter()), "PAPER");
+        assert_eq!(group_word(std::iter::empty()), "PAPER");
         use lines_feed::store::FeedStatus as S;
         assert_eq!(feed_word(false, &S::Live), None);
         assert_eq!(feed_word(true, &S::Live), Some("stale"));
@@ -939,6 +987,29 @@ mod tests {
         );
         assert_eq!(feed_word(false, &S::Connecting), Some("connecting"));
         assert_eq!(feed_word(false, &S::Stopped), Some("stopped"));
+    }
+
+    /// A group switch read while the cache is busy (its members unknown) is never PAPER: it
+    /// reads LIVE until its members are read again, so a group holding a venue's member no
+    /// venue runs for never flips LIVE, PAPER, LIVE on a busy frame.
+    #[test]
+    fn a_busy_groups_word_is_never_paper() {
+        use lines_trading::AccountId;
+        let paper =
+            crate::trading::AccountInfo::paper(AccountId::new("paper"), "Paper".into(), None);
+        let list = [paper];
+        let members = [AccountId::new("paper"), AccountId::new("offline-venue")];
+        assert_eq!(group_switch_word(Some(&members), Some(&list)), Some("LIVE"));
+        assert_eq!(
+            group_switch_word(Some(&members[..1]), Some(&list)),
+            Some("PAPER")
+        );
+        // Busy: unknown, whether or not a venue runs.
+        assert_eq!(group_switch_word(None, Some(&list)), None);
+        assert_eq!(
+            armed_and_word(&[(Some(group_switch_word(None, Some(&list))), true)]),
+            (1, Some("LIVE"))
+        );
     }
 
     /// The account word: from the armed DOMs when any is armed (an idle LIVE DOM never makes an

@@ -424,6 +424,41 @@ pub struct MemberResult {
     pub account: AccountId,
     pub command: CommandId,
     pub result: Result<Vec<OrderId>, Reject>,
+    /// The outcome isn't known yet: the member's venue hasn't answered (the app's per-venue
+    /// split gives up waiting after a while). `result` is then `Ok` with no orders; readers
+    /// check this first, and it never counts as refused (the venue may have placed it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+}
+
+impl MemberResult {
+    /// A member's answered result.
+    pub fn new(
+        account: AccountId,
+        command: CommandId,
+        result: Result<Vec<OrderId>, Reject>,
+    ) -> Self {
+        MemberResult {
+            account,
+            command,
+            result,
+            pending: false,
+        }
+    }
+}
+
+/// A member's quantity in a group order: `qty` at `size`, refused (never rounded) when it isn't
+/// a whole number of contracts above zero.
+pub fn sized(qty: Qty, size: MemberSize) -> Result<Qty, Reject> {
+    size.of(qty).ok_or_else(|| {
+        Reject::new(
+            RejectCode::Invalid,
+            format!(
+                "{} x {}/{} is not a whole number of contracts",
+                qty.0, size.num, size.den
+            ),
+        )
+    })
 }
 
 /// A group name as it is kept: trimmed; refused when empty, longer than [`MAX_NAME_CHARS`] or

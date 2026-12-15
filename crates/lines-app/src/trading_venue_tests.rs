@@ -26,7 +26,7 @@ use lines_trading::{
 
 use super::{FlashKind, Trading, TradingSetup};
 
-fn es() -> ContractKey {
+pub(crate) fn es() -> ContractKey {
     ContractKey::monthly(catalog::ES, 2026, Month::new(12).unwrap())
 }
 
@@ -638,7 +638,7 @@ fn the_journal_counts_a_venue_execution_once_whatever_arrives_first() {
 }
 
 /// A store with one ES trade at `price`.
-fn store_at(price: i64) -> Arc<lines_feed::store::ChartStore> {
+pub(crate) fn store_at(price: i64) -> Arc<lines_feed::store::ChartStore> {
     let store = Arc::new(lines_feed::store::ChartStore::new(
         catalog::get(catalog::ES).unwrap(),
         Some(es()),
@@ -924,4 +924,275 @@ fn unchanged_venue_rereads_change_nothing_shown() {
             "an unchanged re-read repaints (re-read {reread})"
         );
     }
+}
+
+// ---- a group across paper and venues (docs/briefs/copier.md B1, B2) ------------------------
+
+fn tradable(id: &str, kind: AccountKind) -> ExtensionAccount {
+    ExtensionAccount {
+        id: AccountId::new(id),
+        label: format!("Venue {id}"),
+        kind,
+        tradable: Ok(()),
+    }
+}
+
+/// Paper (`paper`, the default account), a venue's Sim and live accounts (tradable:
+/// `venue-s1`, `venue-live`) and a read-only one (`venue-sim`), all listed; the paper core's clock at a CME open with an ES book.
+fn mixed() -> (Arc<Shared>, Trading) {
+    let shared = Arc::new(Shared {
+        v: Mutex::new(Venue {
+            accounts: vec![
+                tradable("venue-s1", AccountKind::Simulated),
+                tradable("venue-live", AccountKind::Live),
+                sim_account(),
+            ],
+            snapshot: BrokerSnapshot {
+                accounts: ["venue-s1", "venue-live"]
+                    .into_iter()
+                    .map(|a| BrokerAccount {
+                        id: AccountId::new(a),
+                        balance: Money::whole(50_000),
+                        positions: Vec::new(),
+                        orders: Vec::new(),
+                    })
+                    .collect(),
+            },
+            rev: 1,
+            ..Default::default()
+        }),
+        requests: AtomicUsize::new(0),
+    });
+    let t = start(&shared);
+    t.settle();
+    assert!(t.account(&AccountId::new("venue-live")).is_some(), "listed");
+    let open = UtcMillis::parse_iso("2026-11-10T15:00:00Z").unwrap();
+    t.handle().advance_to(open);
+    t.handle().market(
+        es(),
+        vec![
+            MarketInput::BookClear,
+            MarketInput::Book {
+                side: lines_core::Side::Bid,
+                price: Price(599_975),
+                qty: Qty(50),
+            },
+            MarketInput::Book {
+                side: lines_core::Side::Ask,
+                price: Price(600_000),
+                qty: Qty(50),
+            },
+        ],
+    );
+    t.settle();
+    (shared, t)
+}
+
+/// [`mixed`]'s trading alone (its venue kept alive by the trading layer), for other modules'
+/// tests: `paper`, tradable `venue-s1` (Sim) and `venue-live`, read-only `venue-sim`.
+pub(crate) fn mixed_trading() -> Trading {
+    mixed().1
+}
+
+pub(crate) fn ids(v: &[&str]) -> Vec<AccountId> {
+    v.iter().map(|s| AccountId::new(s)).collect()
+}
+
+fn group_order(members: Vec<AccountId>) -> TradeCommand {
+    TradeCommand::GroupPlace {
+        group: "Copy".into(),
+        order: lines_trading::GroupOrder::Order(OrderSpec {
+            account: AccountId::new("paper"),
+            contract: es(),
+            side: Side::Buy,
+            qty: Qty(1),
+            kind: OrderKind::Limit {
+                price: Price(599_000),
+            },
+        }),
+        members,
+    }
+}
+
+/// One group with paper, Sim and live venue members and a read-only one: each core gets its
+/// own members; the live member's prop rule refuses it alone; one merged answer in the group's
+/// order, the venue's ids translated into the shared cache's, the parts never seen alone.
+#[test]
+fn a_group_spanning_paper_and_a_venue_places_on_each_core() {
+    let (shared, t) = mixed();
+    // The live account's own prop rule: at most 5 micro contracts (an ES is 10).
+    // (A venue account joins at size 0: the rules are sized to it.)
+    let mut rules = lines_trading::rules::presets().remove(0);
+    rules.account_size = 0;
+    rules.trailing_drawdown = None;
+    rules.daily_loss_limit = None;
+    rules.profit_target = None;
+    rules.consistency = None;
+    rules.max_micro_contracts = Some(5);
+    let set = t.submit(
+        Source::Test,
+        Instant::now(),
+        TradeCommand::SetRules {
+            account: AccountId::new("venue-live"),
+            rules: Some(rules),
+        },
+    );
+    let members = ids(&["paper", "venue-s1", "venue-live", "venue-sim"]);
+    // A venue's accounts are members the paper core takes (it was told they exist).
+    let made = t.submit(
+        Source::Test,
+        Instant::now(),
+        TradeCommand::CreateGroup {
+            name: "Copy".into(),
+            members: members.clone(),
+        },
+    );
+    t.settle();
+    assert!(
+        t.cache.read().result(set).unwrap().is_ok(),
+        "rules set: {:?}",
+        t.cache.read().result(set)
+    );
+    assert!(
+        t.cache.read().result(made).unwrap().is_ok(),
+        "{:?}",
+        t.cache.read().result(made)
+    );
+    let requests = shared.requests.load(Ordering::SeqCst);
+    let id = t.submit(Source::Dom, Instant::now(), group_order(members.clone()));
+    assert!(id.0 > u64::MAX / 2, "an app id: {id:?}");
+    t.settle();
+    let s = t.cache.read();
+    let (group, results) = s.group_result(id).expect("one merged answer");
+    assert_eq!(group, "Copy");
+    let order: Vec<&str> = results.iter().map(|m| m.account.0.as_str()).collect();
+    assert_eq!(
+        order,
+        ["paper", "venue-s1", "venue-live", "venue-sim"],
+        "the group's order"
+    );
+    assert!(results.iter().all(|m| !m.pending));
+    let paper = results[0].result.as_ref().expect("paper placed");
+    let sim = results[1].result.as_ref().expect("Sim placed");
+    let e = results[2].result.as_ref().unwrap_err();
+    assert_eq!(e.code, lines_trading::RejectCode::PropRule, "{e:?}");
+    // Refused here with its own reason, never sent.
+    assert_eq!(
+        results[3].result.as_ref().unwrap_err().message,
+        "Sim: order entry not enabled yet"
+    );
+    // The venue's ids are the shared cache's: tagged, and its orders found under them.
+    assert!(sim[0].0 >= 1 << 48, "translated: {sim:?}");
+    assert!(results[1].command.0 >= 1 << 48);
+    assert!(paper[0].0 < 1 << 48);
+    assert_eq!(s.order(sim[0]).unwrap().account, AccountId::new("venue-s1"));
+    assert_eq!(s.order(paper[0]).unwrap().account, AccountId::new("paper"));
+    // The group command's own answer carries every member's order ids.
+    let all = s.result(id).unwrap().as_ref().unwrap();
+    assert_eq!(all, &vec![paper[0], sim[0]]);
+    // Only the merged answer is kept: no part's own.
+    assert_eq!(s.group_results.len(), 1);
+    drop(s);
+    assert!(
+        shared.requests.load(Ordering::SeqCst) > requests,
+        "the venue's broker got one"
+    );
+
+    // Cancel all and Flatten split the same way, never gated.
+    let id = t.submit(
+        Source::Dom,
+        Instant::now(),
+        TradeCommand::GroupCancelAll {
+            group: "Copy".into(),
+            contract: Some(es()),
+        },
+    );
+    t.settle();
+    let s = t.cache.read();
+    let (_, results) = s.group_result(id).expect("merged");
+    assert_eq!(results.len(), 4);
+    assert!(results[..3].iter().all(|m| m.result.is_ok()), "{results:?}");
+    assert!(results[3].result.is_err(), "read-only: refused here");
+}
+
+/// A member list changed since the pane armed: the whole command is refused, nothing sent.
+#[test]
+fn a_split_group_order_for_old_members_is_refused_whole() {
+    let (shared, t) = mixed();
+    let made = t.submit(
+        Source::Test,
+        Instant::now(),
+        TradeCommand::CreateGroup {
+            name: "Copy".into(),
+            members: ids(&["paper", "venue-s1"]),
+        },
+    );
+    t.settle();
+    assert!(t.cache.read().result(made).unwrap().is_ok());
+    let requests = shared.requests.load(Ordering::SeqCst);
+    let id = t.submit(Source::Dom, Instant::now(), group_order(ids(&["paper"])));
+    t.settle();
+    let s = t.cache.read();
+    let e = s.result(id).expect("answered here").as_ref().unwrap_err();
+    assert!(e.message.contains("members changed"), "{}", e.message);
+    assert!(s.group_result(id).is_none());
+    assert_eq!(s.open_orders(&AccountId::new("paper"), es()).count(), 0);
+    drop(s);
+    assert_eq!(shared.requests.load(Ordering::SeqCst), requests);
+}
+
+/// A venue member its broker stops listing stays in the group (through a members change) and
+/// is refused here, not listed, while the others proceed.
+#[test]
+fn a_member_not_listed_now_is_kept_and_refused_alone() {
+    let (shared, t) = mixed();
+    let made = t.submit(
+        Source::Test,
+        Instant::now(),
+        TradeCommand::CreateGroup {
+            name: "Copy".into(),
+            members: ids(&["paper", "venue-live"]),
+        },
+    );
+    t.settle();
+    assert!(t.cache.read().result(made).unwrap().is_ok());
+    {
+        let mut v = shared.v.lock().unwrap();
+        v.accounts.retain(|a| a.id.0 != "venue-live");
+        v.rev += 1;
+    }
+    t.settle();
+    assert_eq!(
+        t.read_only_reason(&AccountId::new("venue-live")).as_deref(),
+        Some(super::NOT_LISTED)
+    );
+    // Reordered, the member kept.
+    let set = t.submit(
+        Source::Test,
+        Instant::now(),
+        TradeCommand::SetGroupMembers {
+            group: "Copy".into(),
+            members: ids(&["venue-live", "paper"]),
+        },
+    );
+    t.settle();
+    assert!(t.cache.read().result(set).unwrap().is_ok());
+    assert_eq!(
+        t.cache.read().groups()[0].members,
+        ids(&["venue-live", "paper"])
+    );
+    let id = t.submit(
+        Source::Dom,
+        Instant::now(),
+        group_order(ids(&["paper", "venue-live"])),
+    );
+    t.settle();
+    let s = t.cache.read();
+    let (_, results) = s.group_result(id).expect("merged");
+    assert_eq!(
+        results[0].result.as_ref().unwrap_err().message,
+        super::NOT_LISTED
+    );
+    assert!(results[1].result.is_ok(), "paper placed");
+    assert!(s.result(id).unwrap().is_ok());
 }
