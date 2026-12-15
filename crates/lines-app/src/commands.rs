@@ -114,6 +114,14 @@ pub enum Command {
     /// The "Download days…" window (decision 0030 §8): whole past trade dates from a source
     /// that can download them, into the local store. No key: palette only.
     DownloadDays,
+    /// The replays the data folder holds (recordings and stored days), searchable; Enter
+    /// opens one in a replay window of its own (`crate::replay_bar::open_in_window`). No key:
+    /// palette, pane menu and the replay bar's Open….
+    OpenRecording,
+    /// The same list, opened on the stored days.
+    ReplayStoredDay,
+    /// Close this replay window (a replay opened with Open recording…): the replay bar's ✕.
+    CloseReplay,
     /// The focused chart: hide (or show) all external levels (decision 0022).
     ToggleLevels,
     /// The focused chart: hide (or show) level labels and level legend rows.
@@ -933,6 +941,9 @@ pub fn label(c: Command) -> String {
         Command::ResetPanels => "Reset pop-up panel positions".into(),
         Command::ExportDiagnostics => "Export diagnostics…".into(),
         Command::DownloadDays => "Download days…".into(),
+        Command::OpenRecording => "Open recording…".into(),
+        Command::ReplayStoredDay => "Replay stored day…".into(),
+        Command::CloseReplay => "Close replay".into(),
         Command::ToggleStudyLabels => "Chart: hide/show study labels".into(),
         Command::ToggleStudies => "Chart: hide/show studies".into(),
         Command::CleanChart => "Clean chart (no study labels or trades)".into(),
@@ -1248,6 +1259,11 @@ pub fn palette() -> Vec<Command> {
     v.extend(ReplayCmd::ALL.map(Command::Replay));
     v.push(Command::ExportDiagnostics);
     v.push(Command::DownloadDays);
+    v.extend([
+        Command::OpenRecording,
+        Command::ReplayStoredDay,
+        Command::CloseReplay,
+    ]);
     v.extend([Command::ZoomIn, Command::ZoomOut, Command::ZoomReset]);
     v.extend(Timeframe::ALL.map(Command::Timeframe));
     v.extend(DrawCmd::ALL.map(Command::Draw));

@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::provider::{Frame, FrameKind};
-use crate::recording::{Direction, Header, Reader, Recorder};
+use crate::recording::{Direction, Header, Loaded, Reader, Record, Recorder};
 
 pub trait Transport: Send {
     fn send(&mut self, frame: Frame) -> impl Future<Output = Result<()>> + Send;
@@ -206,7 +206,7 @@ impl<T: Transport> Transport for Recording<'_, T> {
 // Replay: yields recorded inbound frames with their original timing (scaled by `speed`).
 
 pub struct ReplayTransport {
-    reader: Reader<std::io::BufReader<std::fs::File>>,
+    reader: Records,
     /// `0` or negative = as fast as possible.
     speed: f64,
     /// Stop (end of stream) before the first frame recorded after this time.
@@ -233,14 +233,19 @@ impl ReplayTransport {
     }
 
     pub fn open(path: &Path, speed: f64, stop_at: Option<UtcMillis>) -> Result<Self> {
-        let reader =
-            Reader::open(path).with_context(|| format!("open recording {}", path.display()))?;
-        let mut reader = reader;
+        // A recording the replay helper has read into memory (`index_recording`) replays from
+        // there: a jump back reads no file.
+        let mut reader = match indexed(path) {
+            Some(loaded) => Records::Memory { loaded, next: 0 },
+            None => Records::File(
+                Reader::open(path).with_context(|| format!("open recording {}", path.display()))?,
+            ),
+        };
         // Before any frame is delivered, the clock reads the time of the first recorded frame
         // (normally the session's own logon/subscribe, recorded as its time only: when
         // start() ran live), so
         // sessions computing time windows in start() behave exactly as they did live.
-        let mut clock = Some(UtcMillis(reader.header.start_wall_ms));
+        let mut clock = Some(UtcMillis(reader.header().start_wall_ms));
         let mut pending = None;
         if let Some(first) = reader.next_record()? {
             let wall = first.wall_ms;
@@ -261,7 +266,12 @@ impl ReplayTransport {
     }
 
     pub fn header(&self) -> &Header {
-        &self.reader.header
+        self.reader.header()
+    }
+
+    /// Whether the frames come from the in-memory index, not the file (tests).
+    pub fn from_memory(&self) -> bool {
+        matches!(self.reader, Records::Memory { .. })
     }
 
     /// At the end of a replay: how many recorded frames were skipped for a time that doesn't
@@ -274,6 +284,114 @@ impl ReplayTransport {
             );
         }
     }
+}
+
+/// Where a replay's records come from: the file, or the in-memory index of it.
+enum Records {
+    File(Reader<std::io::BufReader<std::fs::File>>),
+    Memory { loaded: Arc<Loaded>, next: usize },
+}
+
+impl Records {
+    fn header(&self) -> &Header {
+        match self {
+            Records::File(r) => &r.header,
+            Records::Memory { loaded, .. } => &loaded.header,
+        }
+    }
+
+    /// As [`Reader::next_record`]: the same records in the same order.
+    fn next_record(&mut self) -> std::io::Result<Option<Record>> {
+        match self {
+            Records::File(r) => r.next_record(),
+            Records::Memory { loaded, next } => {
+                let r = loaded.records.get(*next).cloned();
+                *next += usize::from(r.is_some());
+                Ok(r)
+            }
+        }
+    }
+
+    /// Records skipped for a time that doesn't fit, so far (the whole file's at its end).
+    fn unrepresentable(&self) -> u64 {
+        match self {
+            Records::File(r) => r.unrepresentable(),
+            Records::Memory { loaded, next } if *next >= loaded.records.len() => {
+                loaded.unrepresentable
+            }
+            Records::Memory { .. } => 0,
+        }
+    }
+}
+
+/// The most frames' bytes one recording's in-memory index holds. Past it the replay reads the
+/// file again for every jump back, as before.
+pub const INDEX_BUDGET: usize = 1 << 30;
+
+/// The file as it was when read: a change (a recording still being written, a file replaced)
+/// means the index no longer matches it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Stamp> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(Stamp {
+            len: m.len(),
+            modified: m.modified().ok(),
+        })
+    }
+}
+
+/// The recordings held in memory, oldest first, their frames together within
+/// [`INDEX_BUDGET`] (a run replays one file; a screenshot's `--also-replay` a few).
+static INDEX: std::sync::Mutex<Vec<(std::path::PathBuf, Stamp, Arc<Loaded>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The in-memory copy of `path`, if one was read and the file hasn't changed since.
+fn indexed(path: &Path) -> Option<Arc<Loaded>> {
+    let held = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, stamp, loaded) = held.iter().find(|(p, ..)| p == path)?;
+    (Stamp::of(path).as_ref() == Some(stamp)).then(|| loaded.clone())
+}
+
+/// Hold `loaded` for `path` (replacing an older copy), dropping the oldest others past the
+/// budget.
+fn hold(path: &Path, stamp: Stamp, loaded: Loaded, budget: usize) {
+    let mut held = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(p, ..)| p != path);
+    held.push((path.to_path_buf(), stamp, Arc::new(loaded)));
+    while held.len() > 1 && held.iter().map(|(.., l)| l.bytes).sum::<usize>() > budget {
+        held.remove(0);
+    }
+}
+
+/// Read a recording to its end (the replay helper thread, for the timeline's end) and keep it
+/// in memory when its frames fit [`INDEX_BUDGET`], so a jump back replays from memory instead
+/// of reading the file from its start again. The newest inbound frame's time (`None`: no
+/// inbound frame).
+pub fn index_recording(path: &Path) -> std::io::Result<Option<i64>> {
+    index_recording_within(path, INDEX_BUDGET)
+}
+
+fn index_recording_within(path: &Path, budget: usize) -> std::io::Result<Option<i64>> {
+    let before = Stamp::of(path);
+    let (last, loaded) = crate::recording::load(Reader::open(path)?, budget)?;
+    // Kept only when the file didn't change while it was read.
+    if let (Some(loaded), Some(stamp)) = (loaded, before)
+        && Stamp::of(path).as_ref() == Some(&stamp)
+    {
+        tracing::debug!(
+            bytes = loaded.bytes,
+            records = loaded.records.len(),
+            "replay: recording held in memory for jumps back"
+        );
+        hold(path, stamp, loaded, budget);
+    }
+    Ok(last)
 }
 
 /// Read only the header of a recording or stored session (to pick the provider and
@@ -422,5 +540,106 @@ mod recording_tests {
         w.finish().unwrap();
         let replay = ReplayTransport::open(&path, 1.0, None).unwrap();
         assert_eq!(replay.clock(), Some(UtcMillis(1_000_000)));
+    }
+
+    /// A synthetic recording: an outbound marker, then inbound frames (some text, some HTTP)
+    /// with an outbound frame among them, `n` in all.
+    fn synthetic(path: &Path, n: u64, salt: &str) {
+        use crate::recording::{Header, Writer};
+        let header = Header {
+            start_wall_ms: 1_700_000_000_000,
+            provider: "coinbase".into(),
+            protocol: "x".into(),
+            product: "BTC/USD".into(),
+            contract: None,
+            version: 3,
+        };
+        let mut w = Writer::create(path, &header).unwrap();
+        w.write(Direction::ToServer, Duration::ZERO, &Frame::text(""))
+            .unwrap();
+        for i in 0..n {
+            let at = Duration::from_millis(250 + i * 137);
+            let frame = match i % 5 {
+                3 => Frame::http(format!("https://x/{i}\n{salt}{i}").into_bytes()),
+                4 => {
+                    w.write(Direction::ToServer, at, &Frame::text("")).unwrap();
+                    Frame::text(format!("{{\"n\":{i},\"s\":\"{salt}\"}}"))
+                }
+                _ => Frame::binary(format!("{salt}-{i}").into_bytes()),
+            };
+            w.write(Direction::FromServer, at, &frame).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    /// Every frame a replay delivers and the clock after each (max speed, under a control as
+    /// the replay bar runs it), and whether it came from memory.
+    fn deliveries(
+        path: &Path,
+        stop_at: Option<UtcMillis>,
+    ) -> (Vec<(Frame, Option<UtcMillis>)>, bool) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let control = Arc::new(crate::replay_control::ReplayControl::new(0.0));
+            let mut t = ReplayTransport::open(path, 0.0, stop_at)
+                .unwrap()
+                .controlled(Some(control));
+            let memory = t.from_memory();
+            let mut out = vec![(Frame::text("start"), t.clock())];
+            while let Some(f) = t.recv().await.unwrap() {
+                out.push((f, t.clock()));
+            }
+            (out, memory)
+        })
+    }
+
+    /// The fast jump back: once the helper has read a recording, a replay of it (every jump
+    /// back reopens it) delivers from memory exactly the frames and clocks the file gives,
+    /// whole or cut at a time, and the scan's end time is the newest inbound frame's.
+    #[test]
+    fn a_replay_from_memory_is_the_file_replay_exactly() {
+        let dir = lines_core::scratch::Scratch::new("rec-index");
+        let path = dir.join("i.lfr");
+        synthetic(&path, 400, "a");
+        let cut = UtcMillis(1_700_000_000_000 + 250 + 211 * 137);
+        let (file, memory) = deliveries(&path, None);
+        assert!(!memory, "not read yet: from the file");
+        let (file_cut, _) = deliveries(&path, Some(cut));
+
+        let last = index_recording(&path).unwrap();
+        assert_eq!(last, Some(1_700_000_000_000 + 250 + 399 * 137));
+        let (mem, memory) = deliveries(&path, None);
+        assert!(memory, "read by the helper: from memory");
+        assert_eq!(mem, file, "the same frames at the same times");
+        assert_eq!(mem.len(), 401);
+        let (mem_cut, memory) = deliveries(&path, Some(cut));
+        assert!(memory);
+        assert_eq!(mem_cut, file_cut, "a cut replay too");
+        assert_eq!(mem_cut.last().unwrap().1, Some(cut));
+    }
+
+    /// A file that changed after it was read (still being recorded, replaced) is read again,
+    /// never replayed from a stale copy; a recording over the budget is held nowhere but its
+    /// end time is still found.
+    #[test]
+    fn a_changed_or_too_large_recording_is_read_from_the_file() {
+        let dir = lines_core::scratch::Scratch::new("rec-index-stale");
+        let path = dir.join("s.lfr");
+        synthetic(&path, 50, "old");
+        index_recording(&path).unwrap();
+        assert!(deliveries(&path, None).1);
+        synthetic(&path, 60, "newer");
+        let (frames, memory) = deliveries(&path, None);
+        assert!(!memory, "changed since: the file");
+        assert_eq!(frames.len(), 61);
+
+        let big = dir.join("big.lfr");
+        synthetic(&big, 50, "big");
+        let last = index_recording_within(&big, 64).unwrap();
+        assert_eq!(last, Some(1_700_000_000_000 + 250 + 49 * 137));
+        assert!(!deliveries(&big, None).1, "over the budget: not held");
     }
 }

@@ -672,6 +672,10 @@ struct Cli {
     /// Screenshot: the replay bar as it looks playing (play state shown; the time is --at).
     #[arg(long, requires = "replay_bar")]
     replay_playing: bool,
+    /// A replay opened from another Lines window (Open recording…): this run never saves the
+    /// workspace, and the replay bar's ✕ closes it.
+    #[arg(long, requires = "replay")]
+    replay_window: bool,
     /// Screenshot: required DPI scale. GPUI on Windows cannot override the monitor's DPI,
     /// so the run fails if the actual scale differs (rather than silently differing).
     #[arg(long)]
@@ -791,7 +795,8 @@ struct Cli {
     #[arg(long, requires = "screenshot", value_parser = zoom::parse_step)]
     ui_zoom_to: Option<u16>,
     /// Screenshot: open a workspace prompt: `palette` (`palette:QUERY` typed into it), `open`
-    /// (Open workspace) or `save` (Save workspace as).
+    /// (Open workspace), `save` (Save workspace as), `guardrails`, `calendar` or `replay`
+    /// (`replay:QUERY`; Open recording… on synthetic rows).
     #[arg(long, requires = "screenshot")]
     prompt: Option<String>,
     /// Screenshot: every pop-up panel as if dragged to X,Y (window logical px of its top-left;
@@ -1483,7 +1488,17 @@ fn replay_setup(
         control,
         calendar,
         note: None,
+        closable: cli.replay_window,
+        close_armed: None,
     })
+}
+
+/// A replay window (`--replay-window`) trades its replay's paper accounts only: no broker
+/// extension (the window that opened it is logged in; a second login could end that session)
+/// and no saved venue state (guardrail progress belongs to that window).
+fn replay_window_trading(setup: &mut trading::TradingSetup) {
+    setup.brokers.clear();
+    setup.venue_dir = None;
 }
 
 fn feed_config(
@@ -2183,7 +2198,9 @@ where
     let mut data_notices = Vec::new();
     let store_prefs = if reads_user_files {
         let config = persist::config_dir();
-        data_notices = data_dir::init_from_env(config.as_deref(), interactive);
+        // A replay window leaves a data folder move to the window that opened it.
+        data_notices =
+            data_dir::init_from_env(config.as_deref(), interactive && !cli.replay_window);
         config
             .map(|d| data_dir::StorePrefs::peek(&d.join("settings.json")))
             .unwrap_or_default()
@@ -2675,9 +2692,11 @@ where
     // The app: restore the autosaved workspace (or open the one asked for).
     let dir = persist::config_dir();
     let writer = persist::Writer::spawn();
+    // A replay window reads the settings but never writes them: the window that opened it
+    // owns the file (its guardrails and rules must never go back to this run's copy).
     let (mut settings, settings_report) = AppSettings::load(
         dir.as_ref().map(|d| d.join("settings.json")),
-        Some(writer.clone()),
+        (!cli.replay_window).then(|| writer.clone()),
     );
     let mut reports: Vec<String> = settings_report.into_iter().collect();
     // Plugins' saved settings, before any chart attaches a level source.
@@ -2695,7 +2714,9 @@ where
         ));
     }
     // `--instrument` and `--layout` are for this run only: don't save over the workspace.
-    let ad_hoc = instrument.is_some() || cli.layout.is_some();
+    // A replay opened from another window (`--replay-window`) leaves that window's workspace
+    // to it.
+    let ad_hoc = instrument.is_some() || cli.layout.is_some() || cli.replay_window;
     let mut autosave = !ad_hoc && dir.is_some();
     let mut doc = match (&cli.workspace, cli.layout) {
         (Some(name), _) => match &dir {
@@ -2762,6 +2783,9 @@ where
     // Broker extensions (decision 0020): each switched on runs beside the paper core (an
     // opt-in one only once switched on in Settings › Connections).
     setup.brokers = connections::brokers_on(ext.brokers(), &settings.settings.sources);
+    if cli.replay_window {
+        replay_window_trading(&mut setup);
+    }
     connections::set_brokers(ext.brokers(), &setup.brokers);
     let trading = trading::Trading::start(setup, registry.clone(), config.clone());
     if let Some(r) = &replay {
@@ -2797,9 +2821,13 @@ where
         tracing::info!("--instrument/--layout: this run's layout is not autosaved");
     }
 
-    let drawings = drawings_store::Drawings::new(dir.clone(), Some(writer.clone()));
+    // A replay window reads the drawings but never saves them: each product's file is written
+    // whole, so its copy would undo the first window's newer lines.
+    let drawings =
+        drawings_store::Drawings::new(dir.clone(), (!cli.replay_window).then(|| writer.clone()));
     let no_update_check = cli.no_update_check;
-    let refresh_calendar = interactive && cli.econ_calendar.is_none();
+    // The first window refreshes the calendar (one request, one writer of its cache).
+    let refresh_calendar = interactive && cli.econ_calendar.is_none() && !cli.replay_window;
     // The UI font: `--ui-font` for this run, else Settings › Appearance (applied once the
     // text system can list the installed fonts).
     let ui_font_flag = cli.ui_font.clone();
@@ -3187,6 +3215,30 @@ mod tests {
         // `--also-replay` is for screenshots only (a run that autosaves mustn't save its
         // run-only source names).
         assert!(parse(&["lines", "--also-replay", "x.lfr"]).is_err());
+        // A replay window (Open recording…) is a replay run: `--replay-window` needs one, and
+        // the arguments it is started with parse.
+        assert!(parse(&["lines", "--replay-window"]).is_err());
+        let args: Vec<String> = replay_bar::replay_window_args(std::path::Path::new("x.lfr"))
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let argv: Vec<&str> = std::iter::once("lines")
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        let cli = parse(&argv).unwrap();
+        assert!(cli.replay_window && !cli.several_sources());
+        // Its trading: the replay's paper accounts only, nothing saved.
+        let dir = lines_core::scratch::Scratch::new("replay-window-venue");
+        let mut setup = trading::TradingSetup::for_live(
+            Some(&data_dir::Locations::resolve(Some(&dir), None)),
+            &Source::Replay {
+                path: "x.lfr".into(),
+                speed: 1.0,
+                stop_at: None,
+            },
+        );
+        replay_window_trading(&mut setup);
+        assert!(setup.brokers.is_empty() && setup.venue_dir.is_none());
         // A plain run's sources: extensions, Coinbase, Kraken, less those switched off;
         // every one off leaves none (the run then opens on the mock, limited).
         let names_with = |prefs: &[(&str, bool)], key: bool| -> Vec<String> {

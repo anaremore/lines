@@ -811,6 +811,19 @@ enum Prompt {
     /// A list in the palette's place (`crate::palette_lists`), its rows built afresh each
     /// frame (a lockout ends, a refresh finishes while it is open).
     List { kind: ListKind, selected: usize },
+    /// Open recording…: the data folder's recordings and stored days, read when it opened
+    /// (`palette_lists::scan_replays`), filtered by what is typed; Enter opens one in a replay
+    /// window of its own. With a source that can download, a last row opens Download days….
+    Replays {
+        query: String,
+        rows: Vec<crate::palette_lists::ReplayRow>,
+        /// Indices into `rows` matching `query`.
+        shown: Vec<usize>,
+        /// Into `shown`; `shown.len()` is the Download days… row.
+        selected: usize,
+        download: bool,
+        error: Option<String>,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1399,6 +1412,29 @@ impl WindowView {
         }
     }
 
+    /// Open the replays list (Open recording…) on `query`, its rows `rows` (a screenshot's
+    /// samples) or else the data folder's.
+    fn open_replays(&mut self, query: &str, rows: Option<Vec<crate::palette_lists::ReplayRow>>) {
+        use crate::palette_lists as pl;
+        let sample = rows.is_some();
+        let rows = rows.unwrap_or_else(|| {
+            crate::data_dir::root()
+                .map(|root| pl::scan_replays(&root, &lines_core::display_tz::current()))
+                .unwrap_or_default()
+        });
+        // A screenshot's samples always show the Download days… row (the same on any machine).
+        let download = sample || !crate::download_view::sources().is_empty();
+        let shown = pl::filter_replays(&rows, query);
+        self.prompt = Some(Prompt::Replays {
+            query: query.to_owned(),
+            rows,
+            shown,
+            selected: 0,
+            download,
+            error: None,
+        });
+    }
+
     fn replay_note(&mut self, note: Option<String>, cx: &mut Context<Self>) {
         if let Some(bar) = &self.replay_bar {
             bar.update(cx, |b, cx| b.set_note(note, cx));
@@ -1773,6 +1809,12 @@ impl WindowView {
             }
             Command::ExportDiagnostics => crate::diagnostics::export(window, cx),
             Command::DownloadDays => crate::download_view::open(Default::default(), cx),
+            Command::OpenRecording => self.open_replays("", None),
+            Command::ReplayStoredDay => self.open_replays("stored day", None),
+            Command::CloseReplay => match crate::replay_bar::close(cx) {
+                Ok(note) => self.replay_note(note, cx),
+                Err(why) => self.refuse(why, cx),
+            },
             Command::ShowSourceHere => match self.tab().focused_handle().cloned() {
                 Some(h) if h.switchable(cx) => h.show_suggested(cx),
                 _ => self.refuse("this pane already shows data", cx),
@@ -3072,6 +3114,27 @@ impl WindowView {
                     self.run(cmd, window, cx);
                 }
             }
+            Some(Prompt::Replays {
+                rows,
+                shown,
+                selected,
+                download,
+                error,
+                ..
+            }) => match shown.get(*selected) {
+                Some(&i) => {
+                    let path = rows[i].path.clone();
+                    match crate::replay_bar::open_in_window(&path) {
+                        Ok(()) => self.prompt = None,
+                        Err(e) => *error = Some(e),
+                    }
+                }
+                None if *download && *selected == shown.len() => {
+                    self.prompt = None;
+                    crate::download_view::open(Default::default(), cx);
+                }
+                None => {}
+            },
             Some(Prompt::List { kind, selected }) => {
                 use crate::palette_lists::Open;
                 let kind = *kind;
@@ -3123,7 +3186,8 @@ impl WindowView {
             Some(
                 Prompt::Open { selected, .. }
                 | Prompt::Palette { selected, .. }
-                | Prompt::List { selected, .. },
+                | Prompt::List { selected, .. }
+                | Prompt::Replays { selected, .. },
             ) => *selected = i,
             _ => return,
         }
@@ -3142,6 +3206,12 @@ impl WindowView {
             Some(Prompt::Palette {
                 shown, selected, ..
             }) => (selected, shown.len()),
+            Some(Prompt::Replays {
+                shown,
+                selected,
+                download,
+                ..
+            }) => (selected, shown.len() + usize::from(*download)),
             _ => return,
         };
         *selected = selected
@@ -3177,6 +3247,39 @@ impl WindowView {
                     "down" => *selected = (*selected + 1) % n,
                     "up" => *selected = (*selected + n - 1) % n,
                     _ => {}
+                }
+            }
+            Some(Prompt::Replays {
+                query,
+                rows,
+                shown,
+                selected,
+                download,
+                error,
+            }) => {
+                let before = query.clone();
+                let typed = crate::field_clip::key(k, query, usize::MAX, |_| true, cx);
+                if !typed {
+                    let n = (shown.len() + usize::from(*download)).max(1);
+                    match key {
+                        "down" => *selected = (*selected + 1) % n,
+                        "up" => *selected = (*selected + n - 1) % n,
+                        "backspace" => {
+                            query.pop();
+                        }
+                        _ => {
+                            if let Some(c) = k.key_char.as_deref().filter(|_| {
+                                !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform
+                            }) {
+                                query.push_str(c);
+                            }
+                        }
+                    }
+                }
+                if *query != before {
+                    *shown = crate::palette_lists::filter_replays(rows, query);
+                    *selected = 0;
+                    *error = None;
                 }
             }
             Some(Prompt::Open {
@@ -4283,6 +4386,12 @@ impl WindowView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let (kind, query) = which.split_once(':').unwrap_or((which, ""));
+        // Open recording…: synthetic rows, never the data folder's (decision 0010).
+        if matches!(kind, "recordings" | "replay") {
+            self.open_replays(query, Some(crate::palette_lists::sample_replays()));
+            cx.notify();
+            return Ok(());
+        }
         let cmd = match kind {
             "palette" => Command::Palette,
             "open" => Command::Open,
@@ -4290,7 +4399,7 @@ impl WindowView {
             "guardrails" => Command::Guardrails,
             "calendar" => Command::EconCalendar,
             _ => anyhow::bail!(
-                "--prompt: expected palette[:QUERY], open, save, guardrails or calendar"
+                "--prompt: expected palette[:QUERY], open, save, guardrails, calendar or replay[:QUERY]"
             ),
         };
         self.run(cmd, window, cx);
@@ -4819,6 +4928,82 @@ impl WindowView {
                 }
                 (crate::popover::Panel::Palette, kind.title(), list, None)
             }
+            Prompt::Replays {
+                query,
+                rows,
+                shown,
+                selected,
+                download,
+                error,
+            } => {
+                let mut list = div().flex().flex_col().py_1();
+                // A window of rows around the selection (the wheel and keys move it).
+                let first = selected.saturating_sub(7);
+                for (i, &r) in shown.iter().enumerate().skip(first).take(8) {
+                    let row_data = &rows[r];
+                    list = list.child(
+                        row("replay-row", i, i == *selected, cx).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(div().text_color(t.text_main).child(row_data.title.clone()))
+                                .child(
+                                    div()
+                                        .text_size(crate::zoom::ui(11.0))
+                                        .text_color(t.text_dim)
+                                        .child(row_data.detail.clone()),
+                                ),
+                        ),
+                    );
+                }
+                if shown.is_empty() {
+                    list = list.child(div().px_3().py_1().text_color(t.text_dim).child(
+                        if rows.is_empty() {
+                            "No recordings or stored days yet"
+                        } else {
+                            "No matching recording or day"
+                        },
+                    ));
+                }
+                if *download {
+                    let i = shown.len();
+                    list = list.child(
+                        div().border_t_1().border_color(t.axis_line).child(
+                            row("replay-download", i, i == *selected, cx)
+                                .child(div().text_color(t.text_main).child("Download days…")),
+                        ),
+                    );
+                }
+                let input = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(t.axis_line)
+                    .child(if query.is_empty() {
+                        div()
+                            .text_color(t.text_dim)
+                            .child("Type a symbol, source or date")
+                    } else {
+                        div().text_color(t.text_main).child(query.clone())
+                    })
+                    .child(
+                        div()
+                            .w(crate::zoom::ui(2.0))
+                            .h(crate::zoom::ui(15.0))
+                            .bg(t.accent),
+                    );
+                (
+                    crate::popover::Panel::Palette,
+                    "Open recording",
+                    div().flex().flex_col().child(input).child(list),
+                    error.clone(),
+                )
+            }
             Prompt::Palette {
                 query,
                 shown,
@@ -5318,6 +5503,11 @@ impl Render for WindowView {
             .on_action(cx.listener(|this, _: &crate::replay_bar::GoTo, _, cx| {
                 this.run_replay(crate::commands::ReplayCmd::GoTo, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::replay_bar::OpenRecording, window, cx| {
+                    this.run(Command::OpenRecording, window, cx)
+                }),
+            )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

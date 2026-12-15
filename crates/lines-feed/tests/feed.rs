@@ -440,3 +440,98 @@ async fn a_controlled_replay_seeks_rewinds_and_finishes() {
     tx.send(true).unwrap();
     task.await.unwrap();
 }
+
+/// The fast jump back: once the recording is held in memory (the replay helper's scan), every
+/// jump back replays from memory, not the file, and lands on exactly the bars, trades, tape
+/// and book a replay of the file cut there gives, and played on, the whole file's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jumps_back_from_memory_match_the_file() {
+    use lines_feed::replay_control::ReplayControl;
+    use lines_feed::transport::{ReplayTransport, index_recording};
+
+    let path = temp_path("from-memory.lfr");
+    let mut live = mock(MockConfig {
+        history_bars: 30,
+        ..Default::default()
+    });
+    live.record = Some(path.to_path_buf());
+    run_until(live, "150 frames recorded", |d| {
+        d.stats.frames_in >= 150 && d.stats.trades_in > 0
+    })
+    .await;
+    let replay = |stop_at| {
+        FeedConfig::new(Source::Replay {
+            path: path.to_path_buf(),
+            speed: 0.0,
+            stop_at,
+        })
+    };
+    let mut r = lines_feed::recording::Reader::open(&path).unwrap();
+    let mut times = Vec::new();
+    while let Some(rec) = r.next_record().unwrap() {
+        if rec.direction == lines_feed::recording::Direction::FromServer {
+            times.push(rec.wall_ms);
+        }
+    }
+    // The file's own replays, before anything is held in memory.
+    assert!(
+        !ReplayTransport::open(&path, 0.0, None)
+            .unwrap()
+            .from_memory()
+    );
+    let cuts: Vec<UtcMillis> = [5, 3, 1]
+        .map(|q| UtcMillis(times[times.len() * q / 6]))
+        .into();
+    let mut at_cut = Vec::new();
+    for &c in &cuts {
+        at_cut.push(run_to_end(replay(Some(c))).await);
+    }
+    let full = run_to_end(replay(None)).await;
+
+    assert_eq!(index_recording(&path).unwrap(), times.iter().copied().max());
+    assert!(
+        ReplayTransport::open(&path, 0.0, None)
+            .unwrap()
+            .from_memory()
+    );
+
+    let control = Arc::new(ReplayControl::new(0.0));
+    let mut cfg = replay(None);
+    cfg.replay = Some(control.clone());
+    let store = new_store(&cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(run_feed(cfg, store.clone(), rx));
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < DEADLINE, "{what}: not reached");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let settled = |t: UtcMillis| {
+        let s = control.snapshot();
+        s.paused && s.seeking.is_none() && s.clock == Some(t)
+    };
+    let same = |a: &ChartStore, b: &ChartStore, what: &str| {
+        let (a, b) = (a.read(), b.read());
+        assert_eq!(a.series.bars(), b.series.bars(), "{what}: bars");
+        assert_eq!(a.last_trade, b.last_trade, "{what}: last trade");
+        assert_eq!(a.tape.len(), b.tape.len(), "{what}: tape");
+        assert_eq!(a.book.best_bid(), b.book.best_bid(), "{what}: best bid");
+        assert_eq!(a.book.best_ask(), b.book.best_ask(), "{what}: best ask");
+    };
+    // Ahead to the latest cut, then back twice: two rewinds, both from memory.
+    for (i, &c) in cuts.iter().enumerate() {
+        control.seek(c);
+        wait("paused at the cut", &|| settled(c));
+        same(&store, &at_cut[i], &format!("cut {i}"));
+    }
+    assert_eq!(control.rewinds(), 2);
+    control.set_paused(false);
+    wait("finished", &|| {
+        store.read().status == FeedStatus::ReplayFinished
+    });
+    same(&store, &full, "played to the end");
+    tx.send(true).unwrap();
+    task.await.unwrap();
+}
