@@ -36,4 +36,23 @@ Measured the same way on every release, on stated reference hardware, from repla
 | Memory | Resident memory with 6 charts + 2 DOMs open | Published, tracked for regressions |
 | Workspace frame | CPU time to build a frame (`Window::draw`, p50/p99/max) with 6 charts + 2 DOMs on two live feeds; hidden tabs paint nothing | Within the 8 ms budget; measured by `lines --bench` (release build) |
 
-Benchmarks run in CI on every platform where hardware allows; regressions beyond a threshold fail the build.
+Benchmarks run in CI on every platform where hardware allows; regressions beyond a threshold fail the build. `lines --bench SECONDS --bench-json PATH` writes a run as JSON (integers only: frame-time percentiles in microseconds, resident memory, paints, each check) so runs compare by script, and `--bench-max-p99-ms MS` fails the run (exit 4) when the frame p99 is over budget.
+
+## Product tiers
+**Everything local is free, forever.** The official build costs $0 and is the whole desktop terminal on Windows, macOS and Linux:
+- Charting and order flow: footprint, volume profile, cumulative delta, VWAP, session levels, moving averages.
+- DOM and chart trading, the option chain, replay, discipline guardrails, the automatic trade journal and what-if simulator.
+- Local agent access over MCP (decision 0040).
+- The multi-account and cross-venue trade copier.
+- Every connector that costs Lines no per-user vendor fee: bring your own credentials, OAuth execution, your own market data.
+
+No license check sits in the local trading path: a lapsed subscription never stops an order, a chart or a journal entry.
+
+**Paid tiers only where Lines runs something for you**, each optional:
+- Cloud Sync: end-to-end encrypted, multi-device (workspaces, drawings, presets, the journal and its snapshots).
+- Out-of-chair alerts: push and webhook delivery when the desktop isn't in front of you.
+- Hosted AI: zero-setup session debriefs and voice post-trade notes.
+- Market data: bundled feeds, or per-seat vendor fees passed through.
+- Marketplace subscriptions: third-party level sources (decision 0022) and sandboxed WASM plugins (decision 0008).
+
+The line: if it runs on the trader's machine with the trader's credentials, it is free; a price pays for a server, a hosted model or a vendor bill.

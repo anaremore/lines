@@ -607,6 +607,14 @@ struct Cli {
     /// repaints without new data or input. Use with a replay that finishes in the warm-up.
     #[arg(long, requires = "bench")]
     bench_expect_idle: bool,
+    /// Benchmark: also write the run as JSON to this file (configuration, frame percentiles
+    /// in whole microseconds, memory, paints, checks, exit code), for comparing runs.
+    #[arg(long, requires = "bench", value_name = "PATH")]
+    bench_json: Option<PathBuf>,
+    /// Benchmark: fail (exit 4) if the frame-time p99 is above this many milliseconds (up to
+    /// 3 decimals, e.g. 8 or 4.5).
+    #[arg(long, requires = "bench", value_name = "MS", value_parser = bench::parse_ms_budget)]
+    bench_max_p99_ms: Option<u64>,
     /// DOM price grouping in ticks per row (G cycles 1, 2, 5, 10, 25 in the app; default:
     /// Settings › DOM, else 1).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000))]
@@ -2571,9 +2579,13 @@ where
                 Workspace::new(env),
                 doc,
                 size,
-                secs,
-                cli.bench_hide_doms,
-                cli.bench_expect_idle,
+                bench::Options {
+                    seconds: secs,
+                    hide_doms: cli.bench_hide_doms,
+                    expect_idle: cli.bench_expect_idle,
+                    json: cli.bench_json.clone(),
+                    max_p99_us: cli.bench_max_p99_ms,
+                },
             )?;
             std::process::exit(code);
         }
