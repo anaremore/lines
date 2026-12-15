@@ -32,7 +32,7 @@
 //! the exit code, for comparing runs by script. `--bench-max-p99-ms MS` is a frame budget: a
 //! p99 above it fails the run (exit 4). Exit codes: 0 ok, 1 the benchmark couldn't run, 2 a
 //! hidden pane or tab painted, 3 a frame was drawn while `--bench-expect-idle`, 4 over the p99
-//! budget; with several failures the lowest nonzero code of 3, 2, 4 in that order wins.
+//! budget; with several failures the first failing check in the order 3, 2, 4 wins.
 
 use std::cell::Cell;
 use std::path::PathBuf;
