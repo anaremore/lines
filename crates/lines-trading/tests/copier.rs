@@ -451,6 +451,65 @@ fn the_consistency_ceiling_pauses_entries_but_not_exits() {
     assert_eq!(r.pos("f", nq()), 1);
 }
 
+/// A person's pause over a ceiling pause: `paused` names the person's pause, and
+/// `ceiling_paused` still says the ceiling holds entries (what "Resume…" asks about).
+#[test]
+fn a_ceiling_pause_shows_under_a_persons_pause() {
+    use lines_trading::group::CopySettings;
+    let p = FollowerPolicy {
+        consistency_ceiling: Some(Ceiling {
+            pct: 10,
+            of: CeilingBase::ProfitTarget,
+            on_reach: OnReach::Pause,
+        }),
+        ..Default::default()
+    };
+    let mut r = Rig::new(with_policy("f", p));
+    r.leader_market(Side::Buy, 1);
+    assert!(!r.status("f").ceiling_paused);
+    r.both(21_015.5);
+    assert!(r.status("f").ceiling_paused);
+    let mut s = CopySettings::of(&r.core.groups()[0]);
+    s.paused_followers.insert(id("f"));
+    r.core.submit(
+        r.now(),
+        Source::Palette,
+        Instant::now(),
+        Command::SetCopy {
+            group: "Copy".into(),
+            settings: s,
+        },
+    );
+    r.pump();
+    let st = r.status("f");
+    assert_eq!(
+        st.paused.as_deref(),
+        Some(lines_trading::copier::PAUSED_FOLLOWER)
+    );
+    assert!(st.ceiling_paused);
+    assert!(!r.status("g").ceiling_paused);
+    // The person's pause lifted: the ceiling's own words again, still paused.
+    let mut s = CopySettings::of(&r.core.groups()[0]);
+    s.paused_followers.clear();
+    r.core.submit(
+        r.now(),
+        Source::Palette,
+        Instant::now(),
+        Command::SetCopy {
+            group: "Copy".into(),
+            settings: s,
+        },
+    );
+    r.pump();
+    let st = r.status("f");
+    assert!(st.ceiling_paused);
+    assert!(
+        st.paused
+            .as_deref()
+            .is_some_and(|p| p.starts_with("Paused: consistency ceiling"))
+    );
+}
+
 /// "Resume copying" lifts the pause for the rest of the day; PauseAndFlatten flattens the
 /// follower as `Source::Copier`.
 #[test]

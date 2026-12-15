@@ -123,6 +123,9 @@ pub struct FollowerStatus {
     pub size: Option<MemberSize>,
     /// The newest failed copy's reason, since the start.
     pub last_failure: Option<String>,
+    /// The consistency ceiling paused entries today, whether or not a person's pause also
+    /// holds them (`paused` names the person's pause first). "Resume…" lifts it.
+    pub ceiling_paused: bool,
 }
 
 /// A follower copy order the core holds (working or not answered yet).
@@ -434,6 +437,11 @@ impl CopierEngine {
                 .flatten(),
             size: self.size_now(g, follower, f).ok(),
             last_failure: f.last_failure.clone(),
+            ceiling_paused: g
+                .throttle
+                .get(follower)
+                .is_some_and(|p| p.consistency_ceiling.is_some())
+                && f.paused_on == Some(date),
         })
     }
 

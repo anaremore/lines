@@ -283,12 +283,10 @@ pub(crate) fn state_line(v: Option<&FollowerView>) -> StateLine {
 }
 
 impl FollowerView {
-    /// Paused by its consistency ceiling (what "Resume…" lifts).
+    /// Paused by its consistency ceiling (what "Resume…" lifts), even while a person's pause
+    /// also holds it.
     pub(crate) fn ceiling_paused(&self) -> bool {
-        self.status
-            .paused
-            .as_deref()
-            .is_some_and(|p| p.starts_with("Paused: consistency ceiling"))
+        self.status.ceiling_paused
     }
 }
 
@@ -474,6 +472,26 @@ fn with_policy(s: &mut CopySettings, f: &AccountId, edit: impl FnOnce(&mut Follo
     }
 }
 
+/// A contract map list's checks as `f`'s map: the group's settings with every listed pair
+/// checked mapped and every other listed pair unmapped (pairs the list doesn't show are kept).
+/// Built from the checks, not the group as last reported, so toggles made before the first
+/// answers arrive add up instead of undoing each other.
+pub(crate) fn map_with(g: &AccountGroup, f: &AccountId, checked: &[usize]) -> CopySettings {
+    let mut s = CopySettings::of(g);
+    let m = s.maps.entry(f.clone()).or_default();
+    for (k, (from, to)) in map_pairs().into_iter().enumerate() {
+        if checked.contains(&k) {
+            m.0.insert(from, to);
+        } else if m.0.get(&from) == Some(&to) {
+            m.0.remove(&from);
+        }
+    }
+    if m.0.is_empty() {
+        s.maps.remove(f);
+    }
+    s
+}
+
 /// A row picked (or toggled) in `which`: the group's new settings.
 pub(crate) fn picked(which: &CopyList, g: &AccountGroup, k: usize) -> Option<CopySettings> {
     let mut s = CopySettings::of(g);
@@ -551,6 +569,40 @@ fn set_ceiling(s: &mut CopySettings, f: &AccountId, pct: Option<u8>) {
     });
 }
 
+/// The prop rules in force now for each account the core has reported (Settings › Accounts
+/// changes them while running, and a venue account's come only from there).
+pub(crate) fn live_rules(
+    st: &crate::trading::TradeState,
+    groups: &[AccountGroup],
+) -> Vec<(AccountId, Option<RulePreset>)> {
+    let mut out: Vec<(AccountId, Option<RulePreset>)> = Vec::new();
+    for m in groups.iter().flat_map(|g| g.members.iter()) {
+        if out.iter().any(|(a, _)| a == m) {
+            continue;
+        }
+        if let Some(v) = st.account(m) {
+            out.push((m.clone(), v.limits.rules_in_force.clone()));
+        }
+    }
+    out
+}
+
+/// An account's prop rules in force: the core's latest report, and its starting preset only
+/// until the first one.
+pub(crate) fn rules_of(
+    live: &[(AccountId, Option<RulePreset>)],
+    accounts: &[crate::trading::AccountInfo],
+    id: &AccountId,
+) -> Option<RulePreset> {
+    match live.iter().find(|(a, _)| a == id) {
+        Some((_, r)) => r.clone(),
+        None => accounts
+            .iter()
+            .find(|a| &a.id == id)
+            .and_then(|a| a.rules.clone()),
+    }
+}
+
 /// "Custom…" typed in `which`: the group's new settings, or why not.
 pub(crate) fn typed(
     which: &CopyList,
@@ -607,21 +659,58 @@ pub(crate) fn needs_attention(g: &AccountGroup, snap: &crate::copier_host::Copie
 
 // ---- commands -----------------------------------------------------------------------------
 
-/// What a copier command acts on: a follower of one group, a leader's group, or every copy group.
-pub(crate) fn scope<'a>(
-    groups: &'a [AccountGroup],
-    account: Option<&AccountId>,
-) -> Vec<(&'a AccountGroup, Option<AccountId>)> {
-    let copying = || groups.iter().filter(|g| g.copy_leader().is_some());
-    if let Some(a) = account {
-        if let Some(g) = copying().find(|g| g.followers().any(|f| f == a)) {
-            return vec![(g, Some(a.clone()))];
-        }
-        if let Some(g) = copying().find(|g| g.copy_leader() == Some(a)) {
-            return vec![(g, None)];
+/// What the focused pane names for a copier command: the group it trades, the one account it
+/// trades, or nothing (every copy group).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyTarget {
+    Group(String),
+    Account(AccountId),
+    All,
+}
+
+impl CopyTarget {
+    /// A trading pane's target: its group before its account (a group pane's `account` is only
+    /// the group's first member).
+    pub(crate) fn of(pt: &crate::trade_bar::PaneTrade) -> CopyTarget {
+        match (&pt.group, &pt.account) {
+            (Some((name, _)), _) => CopyTarget::Group(name.clone()),
+            (None, Some(a)) => CopyTarget::Account(a.clone()),
+            (None, None) => CopyTarget::All,
         }
     }
-    copying().map(|g| (g, None)).collect()
+}
+
+/// What a copier command acts on: a copy group a pane trades as a whole; for one account, every
+/// copy group it follows in (that follower only) and every one it leads; otherwise (a group
+/// that doesn't copy, an account in no copy group, no pane) every copy group.
+pub(crate) fn scope<'a>(
+    groups: &'a [AccountGroup],
+    target: &CopyTarget,
+) -> Vec<(&'a AccountGroup, Option<AccountId>)> {
+    let copying = || groups.iter().filter(|g| g.copy_leader().is_some());
+    let picked: Vec<_> = match target {
+        CopyTarget::Group(name) => copying()
+            .filter(|g| g.name.eq_ignore_ascii_case(name))
+            .map(|g| (g, None))
+            .collect(),
+        CopyTarget::Account(a) => copying()
+            .filter_map(|g| {
+                if g.copy_leader() == Some(a) {
+                    Some((g, None))
+                } else if g.followers().any(|f| f == a) {
+                    Some((g, Some(a.clone())))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        CopyTarget::All => Vec::new(),
+    };
+    if picked.is_empty() {
+        copying().map(|g| (g, None)).collect()
+    } else {
+        picked
+    }
 }
 
 /// What a copier command sent: words for its notice now, and what to watch for an answer
@@ -632,19 +721,19 @@ pub(crate) struct Sent {
     pub request: Option<u64>,
 }
 
-/// "Copier: pause / resume copying / match leader" on the focused pane's `account`. `Ok`: what
+/// "Copier: pause / resume copying / match leader" on the focused pane's `target`. `Ok`: what
 /// was sent ([`watch`] reports how it went); `Err`: why nothing was. Resume lifts only a
 /// person's pause in its scope (the group's, at group scope; the follower's own, from its
 /// pane), never a ceiling's: that asks first in Settings › Groups.
 pub(crate) fn run(
     cmd: crate::commands::CopyCmd,
-    account: Option<&AccountId>,
+    target: &CopyTarget,
     cx: &mut gpui::App,
 ) -> Result<Sent, String> {
     use crate::commands::CopyCmd;
     let t = crate::trading::Trading::try_global(cx).ok_or("trading is not running")?;
     let groups = t.cache.read().groups().to_vec();
-    let scope = scope(&groups, account);
+    let scope = scope(&groups, target);
     if scope.is_empty() {
         return Err("no copy group: pick a leader in Settings › Groups".into());
     }
@@ -1051,8 +1140,17 @@ pub(crate) fn editor(
         ));
     if leader.is_some() {
         head = head
-            .child(div().text_color(t.text_dim).child("Copy"))
-            .child(mode_choice(g, ctl, t, cx))
+            // The word and its choice wrap as one, never apart.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_none()
+                    .child(div().text_color(t.text_dim).child("Copy"))
+                    .child(mode_choice(g, ctl, t, cx)),
+            )
             .child(div().flex_1())
             .child(act(
                 "copy-pause-group".into(),
@@ -1528,6 +1626,164 @@ mod tests {
         }
     }
 
+    fn copy(name: &str, leader: &str, followers: &[&str]) -> AccountGroup {
+        let mut members = vec![id(leader)];
+        members.extend(followers.iter().map(|f| id(f)));
+        AccountGroup {
+            name: name.into(),
+            members,
+            leader: Some(id(leader)),
+            ..Default::default()
+        }
+    }
+
+    fn scoped(groups: &[AccountGroup], t: &CopyTarget) -> Vec<(String, Option<String>)> {
+        scope(groups, t)
+            .into_iter()
+            .map(|(g, f)| (g.name.clone(), f.map(|f| f.0)))
+            .collect()
+    }
+
+    fn at(g: &str, f: Option<&str>) -> (String, Option<String>) {
+        (g.to_owned(), f.map(str::to_owned))
+    }
+
+    /// An account in several copy groups: a command acts in every one (never only the first),
+    /// as follower where it follows and for the group where it leads.
+    #[test]
+    fn an_accounts_scope_is_every_copy_group_it_is_in() {
+        let groups = vec![
+            copy("A", "l", &["f", "x"]),
+            copy("B", "l", &["g"]),
+            copy("C", "m", &["f"]),
+            copy("D", "f", &["h"]),
+            AccountGroup {
+                name: "Plain".into(),
+                members: vec![id("f"), id("l")],
+                ..Default::default()
+            },
+        ];
+        let acct = |a: &str| CopyTarget::Account(id(a));
+        // A leader of two groups: both, as groups.
+        assert_eq!(
+            scoped(&groups, &acct("l")),
+            vec![at("A", None), at("B", None)]
+        );
+        // A follower in two groups that also leads a third: each, in its role.
+        assert_eq!(
+            scoped(&groups, &acct("f")),
+            vec![at("A", Some("f")), at("C", Some("f")), at("D", None)]
+        );
+        // A follower of one group only.
+        assert_eq!(scoped(&groups, &acct("h")), vec![at("D", Some("h"))]);
+        // In no copy group: every copy group.
+        let all = vec![at("A", None), at("B", None), at("C", None), at("D", None)];
+        assert_eq!(scoped(&groups, &acct("nobody")), all);
+        assert_eq!(scoped(&groups, &CopyTarget::All), all);
+    }
+
+    /// A pane trading a group: a copy group acts as the group (whatever its first member is);
+    /// a group that doesn't copy acts on every copy group, never on its first member's.
+    #[test]
+    fn a_group_panes_scope_is_its_group() {
+        let groups = vec![
+            copy("A", "l", &["f"]),
+            copy("B", "m", &["g"]),
+            AccountGroup {
+                name: "Plain".into(),
+                members: vec![id("f"), id("m")],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            scoped(&groups, &CopyTarget::Group("B".into())),
+            vec![at("B", None)]
+        );
+        assert_eq!(
+            scoped(&groups, &CopyTarget::Group("Plain".into())),
+            vec![at("A", None), at("B", None)]
+        );
+    }
+
+    /// Prop rules set in Settings › Accounts while running reach the copy lists at once
+    /// (Ceiling and Tiers need a profit target and a trailing drawdown), not after a restart:
+    /// they come from the core's latest report, not the start's preset.
+    #[test]
+    fn rules_set_while_running_reach_the_copy_lists() {
+        use crate::trading::{Trading, TradingSetup};
+        use lines_feed::registry::FeedRegistry;
+        use lines_feed::{FeedConfig, Source as FeedSource};
+        use lines_trading::{AccountConfig, Command, Source};
+        let mut setup = TradingSetup::manual();
+        setup.accounts = Some(vec![
+            AccountConfig::paper("l", 100_000),
+            AccountConfig::paper("f", 100_000),
+        ]);
+        let base = FeedConfig::new(FeedSource::Replay {
+            path: "unused.lfr".into(),
+            speed: 0.0,
+            stop_at: None,
+        });
+        let t = Trading::start(setup, FeedRegistry::new(), base);
+        t.settle();
+        let g = copy("C", "l", &["f"]);
+        // Whether Ceiling's and Tiers' choices can be picked for f now.
+        let open = |t: &Trading| {
+            let live = live_rules(&t.cache.read(), std::slice::from_ref(&g));
+            let accounts = t.accounts();
+            let rules = |a: &AccountId| rules_of(&live, &accounts, a);
+            let name = |a: &AccountId| a.0.clone();
+            let (c, ..) = entries(&CopyList::Ceiling(id("f")), &g, &name, &rules);
+            let (d, ..) = entries(&CopyList::Tiers(id("f")), &g, &name, &rules);
+            (c[1].unavailable.is_none(), d[1].unavailable.is_none())
+        };
+        assert_eq!(open(&t), (false, false));
+        let mut preset = lines_trading::rules::presets()
+            .into_iter()
+            .find(|p| p.profit_target.is_some() && p.trailing_drawdown.is_some())
+            .unwrap();
+        // Sized to the account (a preset for another size is refused).
+        preset.account_size = 100_000;
+        let set = |rules| {
+            t.submit(
+                Source::Test,
+                std::time::Instant::now(),
+                Command::SetRules {
+                    account: id("f"),
+                    rules,
+                },
+            );
+            t.settle();
+        };
+        set(Some(preset));
+        assert_eq!(open(&t), (true, true), "rules added while running");
+        // Cleared: looser rules wait for the next trade date in the core, and the lists
+        // follow the rules in force (not the request).
+        set(None);
+        assert_eq!(open(&t), (true, true), "still in force today");
+    }
+
+    /// Two contract-map toggles before either answer: the second keeps the first.
+    #[test]
+    fn map_toggles_add_up_before_their_answers() {
+        let g = group();
+        let pairs = map_pairs();
+        assert!(pairs.len() >= 2);
+        let s = map_with(&g, &id("a"), &[0, 1]);
+        let m = &s.maps[&id("a")];
+        assert_eq!(m.0.get(&pairs[0].0), Some(&pairs[0].1));
+        assert_eq!(m.0.get(&pairs[1].0), Some(&pairs[1].1));
+        // Applied, then the first unchecked: only the second stays.
+        let mut g2 = g.clone();
+        g2.maps = s.maps.clone();
+        let s = map_with(&g2, &id("a"), &[1]);
+        let m = &s.maps[&id("a")];
+        assert!(!m.0.contains_key(&pairs[0].0));
+        assert_eq!(checked(&CopyList::Map(id("a")), &g2, None), vec![0, 1]);
+        // None checked: the follower has no map.
+        assert!(!map_with(&g2, &id("a"), &[]).maps.contains_key(&id("a")));
+    }
+
     #[test]
     fn ratios_and_tiers_parse_exactly() {
         assert_eq!(parse_ratio("1:3"), Ok(MemberSize { num: 1, den: 3 }));
@@ -1606,6 +1862,7 @@ mod tests {
         assert_eq!(s.glyph, "!");
         assert!(s.cause.unwrap().starts_with("Near the consistency ceiling"));
         v.status.paused = Some("Paused: consistency ceiling (28 % of target today)".into());
+        v.status.ceiling_paused = true;
         let s = state_line(Some(&v));
         assert_eq!((s.glyph, s.word.as_str()), ("⏸", "Paused"));
         assert_eq!(

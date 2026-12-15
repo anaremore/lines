@@ -349,6 +349,22 @@ impl GroupPage {
                 }
             });
         }
+        // Every copy change answered: an open contract map's checks are the group's again
+        // (a refusal or a change from elsewhere never leaves them showing what isn't so).
+        if !left.iter().any(|(_, s)| matches!(s, Sent::Copy(_))) {
+            let g = self.chosen(cache.groups()).cloned();
+            if let (Some(g), Some(o)) = (g, self.copy_open.as_mut())
+                && matches!(o.which, crate::copy_view::CopyList::Map(_))
+            {
+                let now = crate::copy_view::checked(&o.which, &g, None);
+                let mut was = o.checked.clone();
+                was.sort_unstable();
+                if now != was {
+                    o.checked = now;
+                    changed = true;
+                }
+            }
+        }
         self.waiting = left;
         changed
     }
@@ -401,8 +417,11 @@ impl GroupPage {
                     self.copy_open = None;
                     return;
                 }
-                let accounts = crate::trading::Trading::try_global(cx)
-                    .map(|t| t.accounts())
+                let (accounts, live) = crate::trading::Trading::try_global(cx)
+                    .map(|t| {
+                        let live = cv::live_rules(&t.cache.read(), std::slice::from_ref(&g));
+                        (t.accounts(), live)
+                    })
                     .unwrap_or_default();
                 let name = |id: &AccountId| {
                     accounts
@@ -410,12 +429,7 @@ impl GroupPage {
                         .find(|a| &a.id == id)
                         .map_or_else(|| id.0.clone(), |a| a.name.clone())
                 };
-                let rules = |id: &AccountId| {
-                    accounts
-                        .iter()
-                        .find(|a| &a.id == id)
-                        .and_then(|a| a.rules.clone())
-                };
+                let rules = |id: &AccountId| cv::rules_of(&live, &accounts, id);
                 let (entries, multi, custom, current) = cv::entries(&which, &g, &name, &rules);
                 let checked = cv::checked(&which, &g, current);
                 let list = DropList::new(entries, multi, custom, current);
@@ -515,7 +529,13 @@ impl GroupPage {
                 } else {
                     open.checked.push(k);
                 }
-                if let Some(s) = cv::picked(&which, &g, k) {
+                // A map is sent whole from the checks (toggles made before an answer add
+                // up); `check` sets the checks from the group again once the answers are in.
+                let s = match &which {
+                    cv::CopyList::Map(f) => Some(cv::map_with(&g, f, &open.checked)),
+                    _ => cv::picked(&which, &g, k),
+                };
+                if let Some(s) = s {
                     self.send_copy(&g, s, cx);
                 }
             }
@@ -779,7 +799,8 @@ impl GroupPage {
                 }
                 Outcome::Submit(text) => self.copy_row(None, Some(text), cx),
                 Outcome::Close => self.copy_open = None,
-                Outcome::None => {}
+                // ↑/↓, Home/End, a letter: the lit row scrolls into view (a long list at 150 %).
+                Outcome::None => crate::drop_view::reveal(&o.scroll, &o.list, false),
             }
             return true;
         }
@@ -1107,10 +1128,14 @@ pub(crate) fn list(
         return small("Trading is not running", t).into_any_element();
     };
     let accounts: Vec<crate::trading::AccountInfo> = trading.accounts();
-    let groups: Vec<lines_trading::group::AccountGroup> = trading
+    let (groups, live): (Vec<lines_trading::group::AccountGroup>, _) = trading
         .cache
         .try_read()
-        .map(|c| c.groups().to_vec())
+        .map(|c| {
+            let groups = c.groups().to_vec();
+            let live = crate::copy_view::live_rules(&c, &groups);
+            (groups, live)
+        })
         .unwrap_or_default();
     let chosen = page.chosen(&groups).cloned();
     let snap = trading.copier().snapshot();
@@ -1328,12 +1353,7 @@ pub(crate) fn list(
             );
         }
         // Copying: a leader, how, and each follower's state and policy.
-        let rules = |id: &AccountId| {
-            accounts
-                .iter()
-                .find(|a| &a.id == id)
-                .and_then(|a| a.rules.clone())
-        };
+        let rules = |id: &AccountId| crate::copy_view::rules_of(&live, &accounts, id);
         let data = crate::copy_view::Data {
             g,
             accounts: &accounts,

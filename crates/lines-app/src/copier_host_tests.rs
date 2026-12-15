@@ -461,6 +461,50 @@ fn origins_are_saved_and_continue_after_a_restart() {
     assert_eq!(newer.len(), 2, "{:?}", loaded.records);
 }
 
+/// Dropping `Trading` stops and joins the copier's thread: its journal is closed with every
+/// record written, so the same folder can at once be opened again, pruned (a rename over the
+/// file) and used by the next run.
+#[test]
+fn dropping_trading_closes_the_origin_journal() {
+    let dir = lines_core::scratch::Scratch::new("copier-origins-drop");
+    let file = dir.path().join("paper.json");
+    let journal = origins::path_beside(&file);
+    {
+        let mut r = Rig::new(Some(file.clone()));
+        r.copy(leader_only());
+        r.order("l", Side::Buy, 1, OrderKind::Market);
+        // The leader's exit: its copies are the last records before the drop.
+        r.order("l", Side::Sell, 1, OrderKind::Market);
+        assert_eq!((r.pos("f", es()), r.pos("g", es())), (0, 0));
+    }
+    let loaded = origins::read(&journal)
+        .unwrap()
+        .expect("the journal exists");
+    assert_eq!(
+        loaded.records.len(),
+        4,
+        "two per follower: {:?}",
+        loaded.records
+    );
+    // Reopen and prune on the spot: an older trade date's record goes, the file is replaced.
+    {
+        let (mut store, _) = origins::OriginStore::open(journal.clone()).unwrap();
+        let mut old = loaded.records[0].clone();
+        old.date = old.date.add_days(-1);
+        old.origin = 0;
+        store.append(&[old]).unwrap();
+        assert_eq!(store.prune(1).unwrap(), 1);
+    }
+    let after = origins::read(&journal).unwrap().unwrap();
+    assert_eq!(after.records, loaded.records);
+    // The next run on the same folder opens it and appends.
+    let mut r = Rig::new(Some(file.clone()));
+    r.t.settle();
+    r.order("l", Side::Buy, 1, OrderKind::Market);
+    drop(r);
+    assert_eq!(origins::read(&journal).unwrap().unwrap().records.len(), 6);
+}
+
 /// A screenshot script that makes its copy group and trades in one run: each `ack` settles the
 /// copier's orders too, though the cache doesn't show the group yet when the script starts.
 #[test]

@@ -2092,18 +2092,14 @@ impl WindowView {
             Command::Settings => crate::settings_view::open(None, cx),
             Command::SettingsAt(s) => crate::settings_view::open_section(s, cx),
             Command::Copy(c) => {
-                let account = match self.tab().focused_handle() {
-                    Some(PaneHandle::Dom(d)) => crate::trade_bar::TradePane::trade_ref(d.read(cx))
-                        .account
-                        .clone(),
-                    Some(PaneHandle::Chart(h)) => {
-                        crate::trade_bar::TradePane::trade_ref(h.read(cx))
-                            .account
-                            .clone()
-                    }
-                    _ => None,
+                use crate::copy_view::CopyTarget;
+                use crate::trade_bar::TradePane;
+                let target = match self.tab().focused_handle() {
+                    Some(PaneHandle::Dom(d)) => CopyTarget::of(d.read(cx).trade_ref()),
+                    Some(PaneHandle::Chart(h)) => CopyTarget::of(h.read(cx).trade_ref()),
+                    _ => CopyTarget::All,
                 };
-                match crate::copy_view::run(c, account.as_ref(), cx) {
+                match crate::copy_view::run(c, &target, cx) {
                     Ok(sent) => {
                         notice(sent.text.clone(), cx);
                         crate::copy_view::watch(sent, cx);

@@ -467,8 +467,9 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
     }
     // The trade copier (roadmap 14): Settings › Groups with one follower drifting −1 with tiers
     // (Match leader live), one in line at 1:2 with a ceiling, one paused by hand (+2); dark,
-    // light colorblind, and narrow at 150 % (causes dropped, state words kept). Then a
-    // follower's panes: COPY beside PAPER on the chart and the DOM.
+    // light colorblind, and narrow at 150 % in a window that fits a screen (causes dropped,
+    // state words kept; the page scrolls). Then a follower's panes: COPY beside PAPER on the
+    // chart and the DOM.
     for (name, quick, rest) in [
         (
             "settings-groups-copier",
@@ -483,7 +484,7 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
         (
             "settings-groups-copier-narrow-150",
             false,
-            "--theme dark --ui-zoom 150 --settings-size 640x1500",
+            "--theme dark --ui-zoom 150 --settings-size 640x900",
         ),
     ] {
         let mut a = args(&format!(

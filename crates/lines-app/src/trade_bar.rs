@@ -2195,10 +2195,16 @@ fn bar_data(
         (Some(info), _) => empty_data(info, t),
         // A group's first member not listed (its venue not connected this run): the first
         // listed member's venue state, else the group's own baseline (`group_data` fills it).
-        (None, Some((_, members))) => members
-            .iter()
-            .find_map(|m| t.account(m))
-            .map_or_else(group_baseline, |i| empty_data(&i, t)),
+        // Named from the pane as `chip_data` does, so a first frame with the cache busy still
+        // says which group it is.
+        (None, Some((name, members))) => members.iter().find_map(|m| t.account(m)).map_or_else(
+            || {
+                let mut d = group_baseline();
+                d.account_name = format!("Group: {name} ({})", members.len());
+                d
+            },
+            |i| empty_data(&i, t),
+        ),
         // One account not listed yet: waiting for its broker.
         (None, None) => return None,
     };
@@ -7345,6 +7351,21 @@ mod tests {
         pt
     }
 
+    /// A copier command from a group pane names the group, not its first member.
+    #[test]
+    fn a_group_panes_copy_target_is_the_group() {
+        use crate::copy_view::CopyTarget;
+        let group = pane_on(Some("Copy"), &["f", "l"]);
+        assert_eq!(CopyTarget::of(&group), CopyTarget::Group("Copy".into()));
+        let one = pane_on(None, &["f"]);
+        assert_eq!(
+            CopyTarget::of(&one),
+            CopyTarget::Account(AccountId::new("f"))
+        );
+        let none = PaneTrade::with(None, None);
+        assert_eq!(CopyTarget::of(&none), CopyTarget::All);
+    }
+
     /// A group whose first member is read-only (observe mode) or not listed by its broker
     /// now is never read-only as a whole: Flatten and Cancel all still go as the group's, the
     /// tradable members act and the read-only one is refused alone. One account stays locked.
@@ -7432,6 +7453,27 @@ mod tests {
         );
     }
 
+    /// `bar_data` read from the cache, not a busy frame's fallback: a venue's threads can hold
+    /// the cache for a moment (its `try_read` fails), so this asks again after settling until
+    /// the frame was fresh (it keeps a fresh frame in `last_bar`).
+    fn fresh_bar(
+        t: &Trading,
+        pt: &PaneTrade,
+        store: &ChartStore,
+        product: &Product,
+        mode: crate::pnl::PnlDisplay,
+    ) -> Option<BarData> {
+        for _ in 0..1000 {
+            *pt.last_bar.borrow_mut() = None;
+            let data = bar_data(t, pt, store, product, mode);
+            if data.is_none() || pt.last_bar.borrow().is_some() {
+                return data;
+            }
+            t.settle();
+        }
+        panic!("the trading cache stayed busy");
+    }
+
     /// A group restored with its first member on a venue not connected this run keeps its
     /// whole card and its chart chip: name, LIVE badge (never dropped or PAPER), the members'
     /// orders, and the member not connected said by name. An empty group keeps its name; one
@@ -7459,7 +7501,7 @@ mod tests {
         let product = lines_feed::catalog::get(lines_feed::catalog::ES).unwrap();
         let mode = crate::pnl::PnlDisplay::default();
         let pt = pane_on(Some("Copy"), &["offline-venue", "paper"]);
-        let data = bar_data(&t, &pt, &store, &product, mode).expect("the group's card");
+        let data = fresh_bar(&t, &pt, &store, &product, mode).expect("the group's card");
         assert_eq!(data.account_name, "Group: Copy (2)");
         assert_eq!(data.badge, "LIVE");
         assert_eq!(data.read_only, None);
@@ -7481,19 +7523,19 @@ mod tests {
         assert_eq!(chip.badge, "LIVE");
         // A group with no member: its name, no account needed.
         let empty = pane_on(Some("Empty"), &[]);
-        let data = bar_data(&t, &empty, &store, &product, mode).expect("the empty group's card");
+        let data = fresh_bar(&t, &empty, &store, &product, mode).expect("the empty group's card");
         assert_eq!(data.account_name, "Group: Empty (0)");
         assert_eq!(data.badge, "PAPER");
         assert_eq!(chip_data(&t, &empty).unwrap().badge, "PAPER");
         // One account not listed: waits for its broker, as before.
         let one = pane_on(None, &["offline-venue"]);
-        assert!(bar_data(&t, &one, &store, &product, mode).is_none());
+        assert!(fresh_bar(&t, &one, &store, &product, mode).is_none());
         assert!(chip_data(&t, &one).is_none());
         // A listed one: its own card and badge.
         let live = pane_on(None, &["venue-live"]);
         assert_eq!(chip_data(&t, &live).unwrap().badge, "LIVE");
         assert_eq!(
-            bar_data(&t, &live, &store, &product, mode).unwrap().badge,
+            fresh_bar(&t, &live, &store, &product, mode).unwrap().badge,
             "LIVE"
         );
     }

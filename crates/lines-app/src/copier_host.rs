@@ -69,6 +69,9 @@ pub enum Msg {
     /// Answered once everything sent before it is handled (tests, screenshots).
     #[cfg_attr(not(any(test, feature = "screenshot")), allow(dead_code))]
     Sync(Sender<()>),
+    /// Handle what is queued, save its records, close the origin journal and end the thread
+    /// (`CopierHost`'s drop: the pumps' senders outlive it, so the channel never closes first).
+    Shutdown,
 }
 
 /// Whether the engine reads `e` (the pumps send only these).
@@ -157,6 +160,23 @@ pub struct CopierHost {
     revision: Arc<AtomicU64>,
     requests: AtomicU64,
     problem: Option<String>,
+    /// The thread, joined on drop (`None`: it didn't start).
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CopierHost {
+    /// Stops the thread and waits for it, so the origin journal is closed (and its last
+    /// records written) before anything else opens, prunes or renames it.
+    fn drop(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if self.tx.send(Msg::Shutdown).is_ok()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl CopierHost {
@@ -188,16 +208,21 @@ impl CopierHost {
         let spawned = std::thread::Builder::new()
             .name("lines-copier".into())
             .spawn(move || host.run(rx));
-        if let Err(e) = spawned {
-            tracing::error!("can't start the copier's thread: {e}");
-            problem = Some(format!("The trade copier didn't start ({e})"));
-        }
+        let thread = match spawned {
+            Ok(h) => Some(h),
+            Err(e) => {
+                tracing::error!("can't start the copier's thread: {e}");
+                problem = Some(format!("The trade copier didn't start ({e})"));
+                None
+            }
+        };
         CopierHost {
             tx,
             snapshot,
             revision,
             requests: AtomicU64::new(1),
             problem,
+            thread,
         }
     }
 
@@ -349,9 +374,15 @@ impl Host {
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let mut syncs = Vec::new();
+            let mut stop = false;
             let mut next = first;
             while let Some(m) = next {
-                self.handle(m, &mut syncs);
+                if matches!(m, Msg::Shutdown) {
+                    // What is queued behind it is still handled (and its records saved).
+                    stop = true;
+                } else {
+                    self.handle(m, &mut syncs);
+                }
                 // Actions go out as each message produces them, so a command's answer is
                 // always registered (`sent`) before it can arrive.
                 self.send_actions();
@@ -363,7 +394,11 @@ impl Host {
             for s in syncs {
                 let _ = s.send(());
             }
+            if stop {
+                break;
+            }
         }
+        // `self` drops here: the origin journal's file is closed before the join returns.
     }
 
     fn handle(&mut self, m: Msg, syncs: &mut Vec<Sender<()>>) {
@@ -429,6 +464,7 @@ impl Host {
                     })
             }
             Msg::Sync(tx) => syncs.push(tx),
+            Msg::Shutdown => {}
         }
     }
 
