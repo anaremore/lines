@@ -11,9 +11,9 @@ use lines_core::{CivilDate, ContractKey, Price, Qty, UtcMillis};
 use super::TradingCore;
 use crate::agent::{AgentId, AgentLimits, AgentState};
 use crate::broker::Origin;
-use crate::command::{Command, Envelope, OrderSpec, Reject, RejectCode, Source};
+use crate::command::{BracketSpec, Command, Envelope, OrderSpec, Reject, RejectCode, Source};
 use crate::extension::AccountKind;
-use crate::types::{AccountId, Money, OrderId, Side};
+use crate::types::{AccountId, Money, OrderId, OrderKind, Side};
 
 const RATE_WINDOW_MS: i64 = 60_000;
 
@@ -58,6 +58,45 @@ impl Default for AgentGateState {
             account_kinds: HashMap::new(),
         }
     }
+}
+
+/// A bracket's protective legs must sit on the protective side of a priced entry: below it
+/// (stop) and above it (target) for a buy, the reverse for a sell. A market entry has no price
+/// to compare against here; the broker checks those legs against the fill.
+fn check_bracket_sides(b: &BracketSpec) -> Result<(), Reject> {
+    let entry = match b.entry.kind {
+        OrderKind::Limit { price } => price,
+        OrderKind::Stop { trigger } => trigger,
+        OrderKind::StopLimit { limit, .. } => limit,
+        OrderKind::Market => return Ok(()),
+    };
+    let (stop_ok, target_ok) = match b.entry.side {
+        Side::Buy => (
+            b.stop_loss.is_none_or(|s| s < entry),
+            b.take_profit.is_none_or(|t| t > entry),
+        ),
+        Side::Sell => (
+            b.stop_loss.is_none_or(|s| s > entry),
+            b.take_profit.is_none_or(|t| t < entry),
+        ),
+    };
+    let side = match b.entry.side {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    };
+    if !stop_ok {
+        let want = if b.entry.side == Side::Buy { "below" } else { "above" };
+        return Err(deny(format!(
+            "bracket stop loss must be {want} the entry price for a {side}"
+        )));
+    }
+    if !target_ok {
+        let want = if b.entry.side == Side::Buy { "above" } else { "below" };
+        return Err(deny(format!(
+            "bracket take profit must be {want} the entry price for a {side}"
+        )));
+    }
+    Ok(())
 }
 
 impl TradingCore {
@@ -215,6 +254,7 @@ impl TradingCore {
                 self.check_agent_order(account, spec)?;
             }
             Command::PlaceBracket(b) => {
+                check_bracket_sides(b)?;
                 self.check_agent_rate(now, false)?;
                 self.check_agent_order(account, &b.entry)?;
             }
