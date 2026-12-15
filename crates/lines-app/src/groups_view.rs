@@ -832,8 +832,9 @@ impl GroupPage {
                     .borrow()
                     .get(self.focus.get().min(n - 1))
                     .cloned();
-                // A held key never presses Delete group twice (its second press deletes).
-                if let Some(a) = a.filter(|a| !(ev.is_held && *a == Action::Delete)) {
+                // A held key never presses Delete group or a copy control twice: their second
+                // press deletes, resumes past a ceiling, or undoes a pause.
+                if let Some(a) = a.filter(|a| !(ev.is_held && held_once(a))) {
                     self.press(a, cx);
                 }
             }
@@ -888,6 +889,11 @@ impl GroupPage {
             self.preset_open = Some((list, gpui::ScrollHandle::new()));
         }
     }
+}
+
+/// A control a held key presses only once (its key repeat is ignored).
+fn held_once(a: &Action) -> bool {
+    matches!(a, Action::Delete | Action::Copy(_))
 }
 
 /// What a field takes: at most so many characters, each one `allow` takes (a name at most
@@ -1641,6 +1647,19 @@ mod tests {
             std::time::Instant::now() - DELETE_CONFIRM - std::time::Duration::from_millis(1),
         ));
         assert!(!p.delete_asks("Evals"), "the window ran out");
+    }
+
+    /// Held Enter or Space never presses Delete group or a copy control again: the second
+    /// press of Resume past a ceiling (or a pause's undo) is always a new press.
+    #[test]
+    fn held_keys_press_confirming_controls_once() {
+        use crate::copy_view::CopyAction;
+        assert!(held_once(&Action::Delete));
+        assert!(held_once(&Action::Copy(CopyAction::Resume(
+            AccountId::new("f")
+        ))));
+        assert!(held_once(&Action::Copy(CopyAction::PauseGroup(true))));
+        assert!(!held_once(&Action::NewGroup));
     }
 
     #[test]

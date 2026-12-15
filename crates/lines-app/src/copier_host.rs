@@ -47,8 +47,10 @@ const KEEP_REPLIES: usize = 32;
 
 /// A message to the copier's thread.
 pub enum Msg {
-    /// A core's event, in the shared ids.
-    Event(Box<Event>),
+    /// A core's event, in the shared ids, and whether the paper core sent it (on a replay's
+    /// or a manual clock only its times move the copier's clock: venue cores run on the wall
+    /// clock).
+    Event(Box<Event>, bool),
     /// "Resume copying" past a consistency ceiling, for the rest of the trade date.
     Resume {
         request: u64,
@@ -366,14 +368,14 @@ impl Host {
 
     fn handle(&mut self, m: Msg, syncs: &mut Vec<Sender<()>>) {
         match m {
-            Msg::Event(e) => {
+            Msg::Event(e, paper) => {
                 let t = match &*e {
                     Event::Fill(f) => Some(f.at),
                     Event::Order(o) => Some(o.updated),
                     Event::Command { at, .. } => Some(*at),
                     _ => None,
                 };
-                if let Some(t) = t.filter(|t| t.0 > 0) {
+                if let Some(t) = t.filter(|t| t.0 > 0 && (paper || self.clock == Clock::Wall)) {
                     self.seen = Some(self.seen.map_or(t, |s| s.max(t)));
                 }
                 match &*e {

@@ -1496,3 +1496,132 @@ fn a_persons_pause_holds_entries_and_lets_exits_through() {
     r.pump();
     assert!(r.core.groups()[0].paused_followers.is_empty());
 }
+
+/// A policy saved earlier whose follower has no prop rules now (removed since): a person's
+/// pause, or another field's edit, is still taken; only a changed policy is judged against
+/// the rules.
+#[test]
+fn a_pause_is_never_refused_over_a_policy_saved_earlier() {
+    use lines_trading::group::CopySettings;
+    let mut g = AccountGroup {
+        name: "Copy".into(),
+        members: vec![id("f"), id("l"), id("g")],
+        leader: Some(id("f")),
+        ..Default::default()
+    };
+    // `l` has no prop rules: its saved ceiling can no longer be judged.
+    g.throttle.insert(
+        id("l"),
+        FollowerPolicy {
+            consistency_ceiling: Some(Ceiling {
+                pct: 28,
+                of: CeilingBase::ProfitTarget,
+                on_reach: OnReach::Pause,
+            }),
+            ..Default::default()
+        },
+    );
+    let mut r = Rig::new(g);
+    let send = |r: &mut Rig, s: CopySettings| {
+        let cid = r.core.submit(
+            r.now(),
+            Source::Palette,
+            Instant::now(),
+            Command::SetCopy {
+                group: "Copy".into(),
+                settings: s,
+            },
+        );
+        r.pump();
+        r.events
+            .iter()
+            .find_map(|e| match e {
+                Event::Command { id, result, .. } if *id == cid => Some(result.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut s = CopySettings::of(&r.core.groups()[0]);
+    s.paused = true;
+    assert!(send(&mut r, s.clone()).is_ok());
+    assert!(r.core.groups()[0].paused);
+    s.paused_followers.insert(id("g"));
+    assert!(send(&mut r, s.clone()).is_ok());
+    // Changing that policy needs the rules again.
+    s.throttle
+        .get_mut(&id("l"))
+        .unwrap()
+        .consistency_ceiling
+        .as_mut()
+        .unwrap()
+        .pct = 30;
+    let e = send(&mut r, s).unwrap_err();
+    assert!(e.message.contains("profit target"), "{}", e.message);
+}
+
+/// Working-orders mode mirrors to paper followers only for now: a member this core doesn't
+/// hold (a venue's) refuses it, as setting the mode or as a new member; Fills mode is taken.
+#[test]
+fn working_orders_copy_to_paper_followers_only() {
+    use lines_trading::group::CopySettings;
+    let mut r = Rig::new(AccountGroup {
+        name: "Copy".into(),
+        members: vec![id("l"), id("f"), id("venue-1")],
+        leader: Some(id("l")),
+        ..Default::default()
+    });
+    // A venue's account, as the app lists it to the paper core.
+    r.core.set_foreign_accounts([id("venue-1")]);
+    let submit = |r: &mut Rig, c: Command| {
+        let cid = r.core.submit(r.now(), Source::Palette, Instant::now(), c);
+        r.pump();
+        r.events
+            .iter()
+            .find_map(|e| match e {
+                Event::Command { id, result, .. } if *id == cid => Some(result.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut s = CopySettings::of(&r.core.groups()[0]);
+    s.copy = Some(CopyMode::WorkingOrders);
+    let e = submit(
+        &mut r,
+        Command::SetCopy {
+            group: "Copy".into(),
+            settings: s.clone(),
+        },
+    )
+    .unwrap_err();
+    assert!(e.message.contains("paper followers only"), "{}", e.message);
+    // Without the venue member it is taken; adding one back is then refused.
+    assert!(
+        submit(
+            &mut r,
+            Command::SetGroupMembers {
+                group: "Copy".into(),
+                members: vec![id("l"), id("f")],
+            },
+        )
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut r,
+            Command::SetCopy {
+                group: "Copy".into(),
+                settings: s,
+            },
+        )
+        .is_ok()
+    );
+    let e = submit(
+        &mut r,
+        Command::SetGroupMembers {
+            group: "Copy".into(),
+            members: vec![id("l"), id("f"), id("venue-1")],
+        },
+    )
+    .unwrap_err();
+    assert!(e.message.contains("paper followers only"), "{}", e.message);
+}

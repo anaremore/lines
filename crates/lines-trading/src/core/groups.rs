@@ -103,12 +103,42 @@ impl TradingCore {
         settings: group::CopySettings,
     ) -> Result<Vec<OrderId>, Reject> {
         let i = self.group_index(group)?;
+        // A policy is judged against the follower's prop rules only when it changes: one
+        // saved earlier is checked for its shape alone (the engine fails closed on it if those
+        // rules went since), so a pause or another field's edit is never refused over it.
+        let old = &self.groups[i].throttle;
         settings.check(&self.groups[i].members, |a| {
-            self.accounts.get(a).map(|acc| acc.cfg.rules.clone())
+            if settings.throttle.get(a) == old.get(a) {
+                None
+            } else {
+                self.accounts.get(a).map(|acc| acc.cfg.rules.clone())
+            }
         })?;
+        if settings.leader.is_some() && settings.copy == Some(group::CopyMode::WorkingOrders) {
+            self.working_orders_followers(&self.groups[i].members, settings.leader.as_ref())?;
+        }
         settings.apply(&mut self.groups[i]);
         self.publish_groups();
         Ok(Vec::new())
+    }
+
+    /// Working-orders mode mirrors to paper followers only for now (`CopyMode::WorkingOrders`):
+    /// a member this core doesn't hold (a venue's) refuses it.
+    fn working_orders_followers(
+        &self,
+        members: &[AccountId],
+        leader: Option<&AccountId>,
+    ) -> Result<(), Reject> {
+        match members
+            .iter()
+            .find(|m| Some(*m) != leader && !self.accounts.contains_key(*m))
+        {
+            Some(m) => Err(Reject::new(
+                RejectCode::Invalid,
+                format!("working orders copy to paper followers only for now ({m} isn't one)"),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// A group command's result (`None`: not a group command). Its `Event::Command` is the
@@ -325,6 +355,13 @@ impl TradingCore {
     ) -> Result<Vec<OrderId>, Reject> {
         let i = self.group_index(group)?;
         self.group_members(&members, Some(i))?;
+        let g = &self.groups[i];
+        if let Some(l) = g.copy_leader()
+            && g.copy == Some(group::CopyMode::WorkingOrders)
+            && members.contains(l)
+        {
+            self.working_orders_followers(&members, Some(l))?;
+        }
         // Per-member settings stay only for the members kept.
         let g = &mut self.groups[i];
         g.sizing.retain(|a, _| members.contains(a));

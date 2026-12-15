@@ -2104,7 +2104,10 @@ impl WindowView {
                     _ => None,
                 };
                 match crate::copy_view::run(c, account.as_ref(), cx) {
-                    Ok(text) => notice(text, cx),
+                    Ok(sent) => {
+                        notice(sent.text.clone(), cx);
+                        crate::copy_view::watch(sent, cx);
+                    }
                     Err(e) => self.refuse(&e, cx),
                 }
             }

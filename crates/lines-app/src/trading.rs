@@ -2652,7 +2652,6 @@ impl Trading {
         &self.copier
     }
 
-    /// Whether `account` follows a copy group's leader (its panes show COPY), and the group.
     /// Whether `account` follows a copy group's leader (the COPY badge): from the copier's
     /// snapshot, so a paint never waits on the cache.
     pub fn is_follower(&self, account: &AccountId) -> bool {
@@ -2661,14 +2660,6 @@ impl Trading {
             .followers
             .keys()
             .any(|(_, f)| f == account)
-    }
-
-    pub fn copy_group_of(&self, account: &AccountId) -> Option<String> {
-        let c = self.cache.try_read()?;
-        c.groups()
-            .iter()
-            .find(|g| g.followers().any(|f| f == account))
-            .map(|g| g.name.clone())
     }
 
     /// A group Place, Cancel All or Flatten whose group has a member that isn't a paper
@@ -3195,6 +3186,7 @@ fn spawn_pump(
     paper_accounts: Option<(Arc<RwLock<Vec<AccountInfo>>>, Retired)>,
     copier: Sender<crate::copier_host::Msg>,
 ) {
+    let paper = ids.is_none();
     // A venue's ids, translated into the shared cache's.
     let tag = ids
         .as_ref()
@@ -3215,7 +3207,7 @@ fn spawn_pump(
         };
         // The copier sees every core's events in the shared ids, as the cache does.
         if crate::copier_host::wants(&e) {
-            let _ = copier.send(crate::copier_host::Msg::Event(Box::new(e.clone())));
+            let _ = copier.send(crate::copier_host::Msg::Event(Box::new(e.clone()), paper));
         }
         e
     };
@@ -3330,8 +3322,7 @@ fn copy_settings(
 ) -> anyhow::Result<lines_trading::group::CopySettings> {
     use anyhow::{anyhow, bail};
     use lines_trading::group::{
-        Ceiling, CeilingBase, ContractMap, CopyMode, CopySettings, FollowerPolicy, MemberSize,
-        OnReach, Tier,
+        Ceiling, CeilingBase, CopyMode, CopySettings, MemberSize, OnReach, Tier,
     };
     let mut s = CopySettings {
         leader: (leader != "none").then(|| AccountId::new(leader)),
@@ -3363,7 +3354,7 @@ fn copy_settings(
                     .ok_or_else(|| anyhow!("map {m:?}: FROM>TO"))?;
                 s.maps
                     .entry(AccountId::new(a))
-                    .or_insert_with(ContractMap::default)
+                    .or_default()
                     .0
                     .insert(from.to_owned(), to.to_owned());
             }
@@ -3385,13 +3376,13 @@ fn copy_settings(
                 };
                 s.throttle
                     .entry(AccountId::new(a))
-                    .or_insert_with(FollowerPolicy::default)
+                    .or_default()
                     .consistency_ceiling = Some(c);
             }
             ["tiers", a] => {
                 s.throttle
                     .entry(AccountId::new(a))
-                    .or_insert_with(FollowerPolicy::default)
+                    .or_default()
                     .buffer_tiers = Tier::defaults();
             }
             _ => bail!("copy option {o:?}"),

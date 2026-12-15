@@ -169,9 +169,7 @@ pub(crate) fn parse_tiers(s: &str) -> Result<Vec<Tier>, String> {
     let mut out = Vec::new();
     for part in s.split(',').filter(|p| !p.trim().is_empty()) {
         let p = part.trim();
-        let (pct, size) = p
-            .split_once(|c: char| c == ' ' || c == ':')
-            .ok_or_else(|| bad(p))?;
+        let (pct, size) = p.split_once([' ', ':']).ok_or_else(|| bad(p))?;
         let pct: u8 = pct
             .trim()
             .trim_end_matches('%')
@@ -323,12 +321,21 @@ pub(crate) fn match_target(v: Option<&FollowerView>) -> Result<ContractKey, &'st
     })
 }
 
+/// A whole number with a true minus when negative (`docs/design.md`: never a hyphen).
+fn signed(v: i128) -> String {
+    if v < 0 {
+        format!("\u{2212}{}", v.unsigned_abs())
+    } else {
+        v.to_string()
+    }
+}
+
 /// The Resume confirm's question, with today's figure: money only while the P&L display shows
 /// it, the percentage of the ceiling's base otherwise.
 pub(crate) fn resume_question(name: &str, v: &FollowerView, pnl: PnlDisplay) -> String {
     let pct = v
         .ceiling_pct
-        .map(|p| format!("{p} % of its ceiling's base"));
+        .map(|p| format!("{} % of its ceiling's base", signed(p)));
     let money = v.today.filter(|_| pnl.money()).map(|m| {
         let mut s = String::new();
         let _ = crate::pnl::write_money(&mut s, m);
@@ -617,13 +624,23 @@ pub(crate) fn scope<'a>(
     copying().map(|g| (g, None)).collect()
 }
 
+/// What a copier command sent: words for its notice now, and what to watch for an answer
+/// (a refusal replaces the notice: the person never reads "paused" when nothing was).
+pub(crate) struct Sent {
+    pub text: String,
+    pub commands: Vec<lines_trading::CommandId>,
+    pub request: Option<u64>,
+}
+
 /// "Copier: pause / resume copying / match leader" on the focused pane's `account`. `Ok`: what
-/// was done (a notice); `Err`: why nothing was.
+/// was sent ([`watch`] reports how it went); `Err`: why nothing was. Resume lifts only a
+/// person's pause in its scope (the group's, at group scope; the follower's own, from its
+/// pane), never a ceiling's: that asks first in Settings › Groups.
 pub(crate) fn run(
     cmd: crate::commands::CopyCmd,
     account: Option<&AccountId>,
     cx: &mut gpui::App,
-) -> Result<String, String> {
+) -> Result<Sent, String> {
     use crate::commands::CopyCmd;
     let t = crate::trading::Trading::try_global(cx).ok_or("trading is not running")?;
     let groups = t.cache.read().groups().to_vec();
@@ -632,41 +649,49 @@ pub(crate) fn run(
         return Err("no copy group: pick a leader in Settings › Groups".into());
     }
     let snap = t.copier().snapshot();
-    let send = |g: &AccountGroup, s: CopySettings| {
-        t.submit(
+    let mut commands = Vec::new();
+    let mut send = |g: &AccountGroup, s: CopySettings| {
+        commands.push(t.submit(
             lines_trading::Source::Palette,
             std::time::Instant::now(),
             lines_trading::Command::SetCopy {
                 group: g.name.clone(),
                 settings: s,
             },
-        );
+        ));
     };
-    let names = || {
-        scope
-            .iter()
-            .map(|(g, _)| g.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let names = scope
+        .iter()
+        .map(|(g, f)| match f {
+            Some(f) => name_of(&t.accounts(), f),
+            None => g.name.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     match cmd {
         CopyCmd::Pause => {
             for (g, f) in &scope {
                 send(g, paused(g, f.as_ref(), true));
             }
-            Ok(format!("Copying paused: {} (exits still follow)", names()))
+            Ok(Sent {
+                text: format!("Copying paused: {names} (exits still follow)"),
+                commands,
+                request: None,
+            })
         }
         CopyCmd::Resume => {
             let mut ceiling: Option<String> = None;
+            let mut still: Vec<String> = Vec::new();
             for (g, f) in &scope {
                 let mut s = CopySettings::of(g);
                 match f {
                     Some(f) => {
                         s.paused_followers.remove(f);
                     }
+                    // The group's own pause only: a follower paused on its own stays paused.
                     None => {
                         s.paused = false;
-                        s.paused_followers.clear();
+                        still.extend(g.paused_followers.iter().map(|x| name_of(&t.accounts(), x)));
                     }
                 }
                 if s != CopySettings::of(g) {
@@ -683,21 +708,38 @@ pub(crate) fn run(
                     ceiling = Some(g.name.clone());
                 }
             }
-            match ceiling {
-                // Past a ceiling: never from a command; the page states today's figure first.
-                Some(g) => {
-                    crate::settings_view::open_group(g, cx);
-                    Ok("Copying resumed where paused by hand; past a ceiling, confirm in Settings › Groups".into())
-                }
-                None => Ok(format!("Copying resumed: {}", names())),
+            let mut text = if commands.is_empty() {
+                format!("Nothing paused by hand: {names}")
+            } else {
+                format!("Copying resumed: {names}")
+            };
+            if !still.is_empty() {
+                text.push_str(&format!(
+                    "; still paused on their own: {}",
+                    still.join(", ")
+                ));
             }
+            // Past a ceiling: never from a command; the page states today's figure first.
+            if let Some(g) = ceiling {
+                crate::settings_view::open_group(g, cx);
+                text.push_str("; past a ceiling, confirm in Settings › Groups");
+            }
+            Ok(Sent {
+                text,
+                commands,
+                request: None,
+            })
         }
         CopyCmd::MatchLeader => {
             if let [(g, Some(f))] = scope.as_slice()
                 && let Ok(c) = match_target(snap.follower(&g.name, f))
             {
-                t.copier().match_leader(&g.name, f, c);
-                return Ok("Match leader sent".into());
+                let request = t.copier().match_leader(&g.name, f, c);
+                return Ok(Sent {
+                    text: "Match leader sent".into(),
+                    commands,
+                    request: Some(request),
+                });
             }
             // Otherwise the page shows each follower's drift and its own Match leader.
             let g = scope
@@ -708,9 +750,60 @@ pub(crate) fn run(
                 .name
                 .clone();
             crate::settings_view::open_group(g, cx);
-            Ok("Match leader: each follower's drift is in Settings › Groups".into())
+            Ok(Sent {
+                text: "Match leader: each follower's drift is in Settings › Groups".into(),
+                commands,
+                request: None,
+            })
         }
     }
+}
+
+/// How a palette copier command went, as a notice once answered: a refusal from the core or
+/// the copier says why (a few seconds at most; nothing is said when all went through).
+pub(crate) fn watch(sent: Sent, cx: &mut gpui::App) {
+    if sent.commands.is_empty() && sent.request.is_none() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        for _ in 0..50 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let answer = cx.update(|cx| {
+                let t = crate::trading::Trading::try_global(cx)?;
+                let cache = t.cache.try_read()?;
+                let mut done = true;
+                for id in &sent.commands {
+                    match cache.result(*id) {
+                        None => done = false,
+                        Some(Err(r)) => {
+                            return Some(Some(format!("Copier: not done: {}", r.message)));
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+                drop(cache);
+                if let Some(r) = sent.request {
+                    match t.copier().snapshot().reply(r) {
+                        None => done = false,
+                        Some(Err(e)) => return Some(Some(format!("Match leader: not sent: {e}"))),
+                        Some(Ok(_)) => {}
+                    }
+                }
+                done.then_some(None)
+            });
+            match answer {
+                Some(Some(text)) => {
+                    cx.update(|cx| crate::workspace::notice(text, cx));
+                    return;
+                }
+                Some(None) => return,
+                None => {}
+            }
+        }
+    })
+    .detach();
 }
 
 // ---- drawing ------------------------------------------------------------------------------
@@ -837,8 +930,9 @@ fn act(
     match action {
         Ok(a) => b
             .border_1()
+            // The keyboard's control: a main-text edge (a primary one's accent edge is its look).
             .border_color(if focused {
-                t.accent
+                t.text_main
             } else if primary {
                 t.accent
             } else {
@@ -902,7 +996,13 @@ fn mode_choice(
                 .px_2()
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .when(focused, |d| d.border_1().border_color(t.text_main))
+                // An edge always there (clear unless it has the keyboard): nothing shifts.
+                .border_1()
+                .border_color(if focused {
+                    t.text_main
+                } else {
+                    gpui::transparent_black()
+                })
                 .when(on, |d| {
                     d.bg(t.accent)
                         .text_color(t.bg)
@@ -1159,9 +1259,22 @@ fn follower(
         )
     } else {
         let target = match_target(v);
-        let label = match (&target, drift_d) {
-            (Ok(_), Drift::Exact(x)) if !d.narrow => format!(
-                "Match leader ({}{} MKT)",
+        // The figure and symbol of the contract it would act on (not merely the first drift).
+        let acting = target.as_ref().ok().and_then(|c| {
+            v?.drift
+                .iter()
+                .find(|x| x.leader == *c)
+                .and_then(|x| match x.view.drift {
+                    Drift::Exact(n) => Some((
+                        n,
+                        lines_feed::catalog::get(x.follower.product).map_or("", |p| p.symbol),
+                    )),
+                    _ => None,
+                })
+        });
+        let label = match acting {
+            Some((x, sym)) if !d.narrow => format!(
+                "Match leader ({}{} {sym} MKT)",
                 if x > 0 { "+" } else { "\u{2212}" },
                 x.unsigned_abs()
             ),
@@ -1326,7 +1439,7 @@ fn follower(
         notes.push((false, "Tiers need the account's trailing drawdown".into()));
     }
     if let Some(c) = v.and_then(|v| v.cushion_pct).filter(|_| !tiers.is_empty()) {
-        notes.push((false, format!("Drawdown cushion {c} %")));
+        notes.push((false, format!("Drawdown cushion {} %", signed(c))));
     }
     let mut block = div()
         .id(SharedString::from(format!("copy-follower-{n}")))
