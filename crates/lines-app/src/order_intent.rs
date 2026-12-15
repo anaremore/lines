@@ -121,6 +121,12 @@ const REFUSE: &[(&str, &str)] = &[
     ("reverse", "only new orders here: use Reverse"),
 ];
 
+/// Contractions of "not" typed without the apostrophe.
+const NOT_WORDS: &[&str] = &[
+    "doesnt", "didnt", "shouldnt", "wouldnt", "couldnt", "isnt", "arent", "wasnt", "werent",
+    "mustnt", "havent", "hasnt", "hadnt", "neednt", "aint", "nor", "hold", "avoid",
+];
+
 /// Words that carry nothing in an order sentence.
 const FILLER: &[&str] = &[
     "set",
@@ -347,6 +353,10 @@ fn parse_with(text: &str, is_symbol: impl Fn(&str) -> bool) -> Reflex {
 fn refusal_in(toks: &[Tok]) -> Option<String> {
     toks.iter().find_map(|t| match t {
         Tok::Word(w) if w == "?" => Some("a question can't be an order".to_owned()),
+        // Any contraction of "not" (shouldn't, doesn't, isn't…), with or without its apostrophe.
+        Tok::Word(w) if w.ends_with("n't") || NOT_WORDS.contains(&w.as_str()) => {
+            Some("a negation can't be an order".to_owned())
+        }
         Tok::Word(w) => REFUSE
             .iter()
             .find(|(r, _)| *r == w.as_str())
@@ -1194,6 +1204,8 @@ mod tests {
             "buy 10 MES at 7700 once NQ hits 21000",
             "don\u{2019}t buy 10 MES at 7700",
             "buy 10 MES at 7700 until 3pm",
+            "I shouldn't buy 2 MES at 7700 stop 10pt",
+            "doesnt matter buy 2 MES at 7700",
         ] {
             assert!(matches!(parse(text), Reflex::Refused(_)), "{text}");
             assert!(refusal(text).is_some(), "{text}");

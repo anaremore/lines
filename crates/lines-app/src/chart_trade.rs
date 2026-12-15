@@ -1002,6 +1002,8 @@ pub struct Staged {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TypedStage {
     pub product: lines_core::ProductId,
+    /// The contract its prices were resolved on: staged only on it.
+    pub contract: ContractKey,
     pub order: MenuOrder,
     pub qty: Qty,
     pub stop: Option<Price>,
@@ -1010,6 +1012,12 @@ pub struct TypedStage {
 
 /// A typed order that would fill or trigger the moment it is placed: not staged.
 pub const TYPED_CROSSES: &str = "it would fill or trigger at once: press Ctrl+Enter to send it";
+/// A typed order resolved on another contract than the chart shows.
+pub const TYPED_CONTRACT: &str = "the chart shows another contract: type the order again";
+/// How long a chart waits for its new product's market to stage a typed order.
+pub const TYPED_STAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The typed order wasn't staged in time.
+pub const TYPED_STAGE_EXPIRED: &str = "The typed order wasn't staged: no market came in time";
 /// A typed order with legs that would reduce the position.
 pub const TYPED_REDUCES: &str = "it reduces the position: a stop or target can't go on it";
 
@@ -1022,6 +1030,9 @@ pub fn stage_typed(
 ) -> Result<Staged, &'static str> {
     if ctx.contract.product != p.product {
         return Err(CHART_CHANGED);
+    }
+    if ctx.contract != p.contract {
+        return Err(TYPED_CONTRACT);
     }
     if crosses(&p.order, ctx.best_bid, ctx.best_ask, ctx.last) {
         return Err(TYPED_CROSSES);
@@ -2827,6 +2838,7 @@ mod tests {
         let c = menu_ctx(0, true);
         let typed = TypedStage {
             product: lines_feed::catalog::ES,
+            contract: c.contract,
             order: buy_at(6010.00),
             qty: Qty(10),
             stop: Some(p(6000.00)),
@@ -2862,6 +2874,15 @@ mod tests {
             ..typed
         };
         assert_eq!(stage_typed(&other_product, &c), Err(CHART_CHANGED));
+        let other_month = TypedStage {
+            contract: lines_core::ContractKey::monthly(
+                lines_feed::catalog::ES,
+                2027,
+                lines_core::Month::new(3).unwrap(),
+            ),
+            ..typed
+        };
+        assert_eq!(stage_typed(&other_month, &c), Err(TYPED_CONTRACT));
         let crossing = TypedStage {
             order: buy_at(6013.00),
             ..typed

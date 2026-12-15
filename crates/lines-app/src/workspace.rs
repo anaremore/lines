@@ -3525,6 +3525,10 @@ impl WindowView {
                 return;
             }
         };
+        // Tab asks at once: a pause's request still waiting is superseded.
+        if now {
+            *ai_gen = crate::palette_order::next_generation();
+        }
         let (asked, text) = (*ai_gen, query.clone());
         if now {
             *ai = crate::palette_order::AiAsk::Asking;
@@ -3626,7 +3630,8 @@ impl WindowView {
             Ok(intent) => crate::palette_order::resolve_in(intent, target.as_ref(), &panes, cx)
                 .and_then(|t| {
                     if send {
-                        crate::palette_order::send(&t, target.as_ref(), cx)
+                        let switches = dom_switches(cx, Some((self.window_id, &self.tabs)));
+                        crate::palette_order::send(&t, target.as_ref(), &switches, cx)
                     } else {
                         crate::palette_order::stage(&t, target.as_ref(), &panes, cx)
                     }

@@ -234,6 +234,7 @@ pub fn stage(
     };
     let p = crate::chart_trade::TypedStage {
         product: t.product.id,
+        contract: t.contract,
         order: crate::chart_trade::MenuOrder {
             side: t.side,
             stop,
@@ -256,7 +257,15 @@ pub fn stage(
 
 /// Send `t` from the card's `target` pane only (the account it shows), never another pane:
 /// it must show the order's product. `Ok(note)`: what happened.
-pub fn send(t: &Ticket, target: Option<&PaneHandle>, cx: &mut App) -> Result<String, String> {
+///
+/// `switches`: every DOM's trading switch (`workspace::dom_switches`): a chart sends only
+/// through a linked DOM's, as its own orders do.
+pub fn send(
+    t: &Ticket,
+    target: Option<&PaneHandle>,
+    switches: &[crate::workspace::DomSwitch],
+    cx: &mut App,
+) -> Result<String, String> {
     let on_product = match target {
         Some(PaneHandle::Chart(c)) => c.read(cx).trade_product().id == t.product.id,
         Some(PaneHandle::Dom(d)) => d.read(cx).trade_product().id == t.product.id,
@@ -302,23 +311,53 @@ pub fn send(t: &Ticket, target: Option<&PaneHandle>, cx: &mut App) -> Result<Str
                     }
                     Ok(format!("Sent: {headline}"))
                 }
-                // Held for the cross-source check: the DOM asks to CONFIRM (a second send).
-                crate::trading::SubmitOutcome::Confirm(why) => Err(format!(
-                    "Not sent yet: {why} (press Ctrl+Enter again to confirm)"
-                )),
-                crate::trading::SubmitOutcome::Denied(why) => Err(format!("Not sent: {why}")),
+                outcome => Err(not_sent(&outcome)),
             }
         }),
         Some(PaneHandle::Chart(c)) => {
-            if c.update(cx, |v, cx| v.send_typed(build, cx)) {
-                Ok(format!(
-                    "Sent through the chart: {headline} (a refusal shows on the chart)"
-                ))
-            } else {
-                Err("Not sent: the chart says why".into())
+            let ev = c.read(cx).typed_order(build, cx)?;
+            let enabled = crate::chart_trade::linked_dom_enabled(
+                ev.link,
+                &ev.account,
+                ev.contract,
+                switches
+                    .iter()
+                    .map(|(l, a, k, on)| (*l, a.as_ref(), *k, *on)),
+            );
+            if !enabled {
+                return Err(ev.refused.to_owned());
             }
+            let trading =
+                crate::trading::Trading::try_global(cx).ok_or("trading is not running")?;
+            let check = crate::trade_bar::pane_check(c.read(cx), cx);
+            let (id, outcome) =
+                trading.submit_checked(Source::Palette, ev.issued, ev.command.clone(), Some(check));
+            if outcome != crate::trading::SubmitOutcome::Sent {
+                // The chart flashes it too, as for its own orders.
+                c.update(cx, |v, cx| v.order_held(&outcome, &ev, cx));
+                return Err(not_sent(&outcome));
+            }
+            if let Some(act) = crate::trade_bar::group_act(&ev.command) {
+                c.update(cx, |v, cx| {
+                    v.trade().group_sent(id, act);
+                    cx.notify();
+                });
+            }
+            Ok(format!("Sent: {headline}"))
         }
         _ => Err(NO_PANE.into()),
+    }
+}
+
+/// Held (the cross-source check asks for a second press: Ctrl+Enter again, soon, sends the
+/// same order) or refused before it was sent.
+fn not_sent(outcome: &crate::trading::SubmitOutcome) -> String {
+    match outcome {
+        crate::trading::SubmitOutcome::Confirm(why) => {
+            format!("Not sent yet (Ctrl+Enter again confirms): {why}")
+        }
+        crate::trading::SubmitOutcome::Denied(why) => format!("Not sent: {why}"),
+        crate::trading::SubmitOutcome::Sent => "Sent".to_owned(),
     }
 }
 
