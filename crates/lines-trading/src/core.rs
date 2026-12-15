@@ -48,6 +48,7 @@ mod cancels;
 mod flatten;
 mod groups;
 mod position_bracket;
+mod ratchet;
 mod reset;
 mod reverse;
 mod strategy_gate;
@@ -264,6 +265,10 @@ pub struct TradingCore {
     seen_now: UtcMillis,
     /// Guardrails for accounts joining later (`set_join_guardrails`).
     join_guards: JoinGuards,
+    /// Ratchet-only stops: the trigger a person last asked a stop to move to, while the order
+    /// is open (`core/ratchet.rs`): a second modify sent before the broker answers the first is
+    /// judged against it, not the trigger still on the order.
+    ratchet_asked: HashMap<OrderId, Price>,
     /// Triggers on options' underlyings (decision 0029).
     triggers: trigger::Triggers,
     /// Market orders of a Flatten waiting for their contract's cancels (`core/flatten.rs`).
@@ -342,6 +347,7 @@ impl TradingCore {
             news_flattened: HashSet::new(),
             seen_now: UtcMillis(i64::MIN),
             join_guards: JoinGuards::default(),
+            ratchet_asked: HashMap::new(),
             triggers: trigger::Triggers::default(),
             pending_flattens: Vec::new(),
             reverses: Vec::new(),
@@ -945,6 +951,8 @@ impl TradingCore {
                 ..
             } => {
                 let o = self.open_order(&account, order)?;
+                // Ratchet-only stops: a protective stop never moves away from profit.
+                self.ratchet_modify(now, env, &o, qty, price)?;
                 let exempt = self.triggers.exempt;
                 let a = self.accounts.get_mut(&account).expect("checked");
                 if let Some(max) = a.cfg.limits.max_modifies_per_sec.filter(|_| !exempt)
@@ -1126,6 +1134,7 @@ impl TradingCore {
                 if let Some(a) = self.accounts.get_mut(&account) {
                     a.modifies.push_back(now);
                 }
+                self.ratchet_sent(&o, price);
                 if !legs.is_empty()
                     && self.broker.capabilities().oco
                     && self.broker.moves_brackets()
@@ -1163,11 +1172,24 @@ impl TradingCore {
             } => self.set_bracket_mode(env, now, &account, contract, mode, replace),
             Command::CancelOrder { order, .. } => {
                 self.open_order(&account, order)?;
+                // Ratchet-only stops: a position's last stop goes only with the position.
+                self.ratchet_cancel(now, env, &account, order)?;
                 self.send_cancel(env, now, order);
                 Ok(vec![order])
             }
             Command::CancelAll { contract, .. } => {
-                Ok(self.cancel_all(env, now, &account, contract))
+                // Ratchet-only stops: everything else goes, the open positions' stops stay.
+                let Some(keep) = self.ratchet_keeps(now, env, &account) else {
+                    return Ok(self.cancel_all(env, now, &account, contract));
+                };
+                let scope = self.cancel_scope(env.source);
+                let ids = self
+                    .open_orders(&account)
+                    .filter(|o| scope.as_ref().is_none_or(|s| s.contains(&o.id)))
+                    .filter(|o| !keep.contains(&o.id))
+                    .map(|o| o.id)
+                    .collect();
+                Ok(self.cancel_scoped(env, now, &account, contract, Some(ids)))
             }
             Command::SetMaxOrderQty { max, .. } => {
                 if matches!(env.source, Source::Strategy(_)) {
@@ -2470,6 +2492,7 @@ impl TradingCore {
 
     fn finish(&mut self, id: OrderId) {
         self.cancelling.remove(&id);
+        self.ratchet_answered(id, None);
         self.finished.push_back(id);
         while self.finished.len() > KEEP_FINISHED {
             if let Some(old) = self.finished.pop_front() {
@@ -2497,6 +2520,7 @@ impl TradingCore {
             }
             BrokerEvent::Working { id, at } => self.transition(id, OrderState::Working, at),
             BrokerEvent::Rejected { id, reason, at } => {
+                self.ratchet_answered(id, None);
                 if self.cancel_refused(id, &reason, at) {
                     return self.orders.get(&id).map(|o| o.account.clone());
                 }
@@ -2549,6 +2573,15 @@ impl TradingCore {
                 Some(account)
             }
             BrokerEvent::Modified { order } => {
+                let now = match order.kind {
+                    OrderKind::Stop { trigger } | OrderKind::StopLimit { trigger, .. } => {
+                        Some(trigger)
+                    }
+                    _ => None,
+                };
+                if now.is_some() {
+                    self.ratchet_answered(order.id, now);
+                }
                 let o = self.orders.get_mut(&order.id)?;
                 o.qty = order.qty;
                 o.kind = order.kind;

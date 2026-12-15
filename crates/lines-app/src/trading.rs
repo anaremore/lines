@@ -2550,8 +2550,9 @@ pub enum Step {
 /// - `option YYYY-MM-DD STRIKE call|put`: the orders that follow are on that option series;
 /// - `flatten`, `reverse`, `cancelall` (the contract), `account ID`, `tag A,B` (the newest closed trade's
 ///   tags in the journal);
-/// - `guard trades N | streak LOSSES/MINUTES | loss MONEY | position N | close MINUTES`: one
-///   guardrail for the account (roadmap 8b; the others unchanged);
+/// - `guard trades N | streak LOSSES/MINUTES | loss MONEY | position N | close MINUTES |
+///   pause SECONDS | afterloss N | ratchet on|off`: one guardrail for the account (roadmap 8b;
+///   the others unchanged);
 /// - `wait SECONDS` (market time moves on), `print PRICE [QTY]`: a synthetic market trade
 ///   only the trading core sees (resting orders fill, the journal's MAE/MFE move), for
 ///   round trips in a screenshot of a finished replay;
@@ -2792,6 +2793,23 @@ pub fn parse_script(
                     "loss" => g.max_daily_loss = Some(n(value)?),
                     "position" => g.max_position = Some(n(value)?),
                     "close" => g.no_entries_before_close_min = Some(n(value)? as u32),
+                    "pause" | "afterloss" if n(value)? < 1 => {
+                        bail!("guard {key} {value}: at least 1")
+                    }
+                    "pause" => {
+                        g.loss_cooldown_secs = Some(
+                            u32::try_from(n(value)?)
+                                .map_err(|_| anyhow!("guard pause {value}: too long"))?,
+                        )
+                    }
+                    "afterloss" => g.post_loss_max_qty = Some(n(value)?),
+                    "ratchet" => {
+                        g.ratchet_stops = match *value {
+                            "on" => true,
+                            "off" => false,
+                            v => anyhow::bail!("guard ratchet on|off, not {v:?}"),
+                        }
+                    }
                     "news" => {
                         use lines_trading::news::{NewsAction, NewsBlackout};
                         let action = match *value {
@@ -2811,7 +2829,9 @@ pub fn parse_script(
                             cooldown_min: n(m)? as u32,
                         });
                     }
-                    _ => bail!("guard {key:?}: trades, streak, loss, position or close"),
+                    _ => bail!(
+                        "guard {key:?}: trades, streak, loss, position, close, pause, afterloss or ratchet"
+                    ),
                 }
                 out.push(Step::Command(TradeCommand::SetGuardrails {
                     account: account.clone(),
@@ -4539,6 +4559,35 @@ mod tests {
             "{steps:?}"
         );
         assert!(parse_script("guard news loud", &es_product, es(), &a).is_err());
+    }
+
+    /// `guard pause S | afterloss N | ratchet on|off` set the anti-tilt guardrails.
+    #[test]
+    fn scripts_set_the_anti_tilt_guardrails() {
+        let es_product = catalog::get(catalog::ES).unwrap();
+        let a = AccountId::new("paper");
+        let steps = parse_script(
+            "guard pause 30; guard afterloss 1; guard ratchet on",
+            &es_product,
+            es(),
+            &a,
+        )
+        .unwrap();
+        let last = steps
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                Step::Command(TradeCommand::SetGuardrails { guardrails, .. }) => Some(guardrails),
+                _ => None,
+            })
+            .expect("guardrails set");
+        assert_eq!(last.loss_cooldown_secs, Some(30));
+        assert_eq!(last.post_loss_max_qty, Some(1));
+        assert!(last.ratchet_stops);
+        assert!(parse_script("guard ratchet maybe", &es_product, es(), &a).is_err());
+        assert!(parse_script("guard pause soon", &es_product, es(), &a).is_err());
+        assert!(parse_script("guard pause -5", &es_product, es(), &a).is_err());
+        assert!(parse_script("guard afterloss 0", &es_product, es(), &a).is_err());
     }
 
     /// The DOM's switch counts the instances armed on its account: not paused or stopped ones,

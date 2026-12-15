@@ -384,3 +384,148 @@ fn round_trip_steps() {
     assert_eq!(RoundTrip::of(2, -3), RoundTrip::Reverses);
     assert_eq!(RoundTrip::of(-1, 1), RoundTrip::Reverses);
 }
+
+#[test]
+fn the_anti_tilt_fields_tighten_part_by_part() {
+    let a = Guardrails {
+        ratchet_stops: true,
+        loss_cooldown_secs: Some(30),
+        post_loss_max_qty: Some(3),
+        ..Default::default()
+    };
+    let b = Guardrails {
+        loss_cooldown_secs: Some(120),
+        post_loss_max_qty: Some(1),
+        ..Default::default()
+    };
+    let t = a.tightest(&b);
+    assert!(t.ratchet_stops, "on is tighter than off");
+    assert_eq!(t.loss_cooldown_secs, Some(120), "a longer pause");
+    assert_eq!(t.post_loss_max_qty, Some(1), "a smaller size");
+    assert_eq!(b.tightest(&a), t);
+    // Any of them turned off or loosened is a loosening: held for the next trade date.
+    let mut tr = tracker(a.clone());
+    tr.request(Guardrails::default());
+    assert_eq!(tr.active, a);
+    assert_eq!(tr.pending, Some(Guardrails::default()));
+    tr.roll_day(day(10));
+    assert_eq!(tr.active, Guardrails::default());
+}
+
+#[test]
+fn a_loss_pauses_for_seconds_and_the_longer_cooldown_holds() {
+    let mut t = tracker(Guardrails {
+        loss_cooldown_secs: Some(45),
+        losing_streak: Some(LosingStreak {
+            losses: 2,
+            cooldown_min: 3,
+        }),
+        ..Default::default()
+    });
+    round_trip(&mut t, es(), -5, T0);
+    let l = t.lock.clone().unwrap();
+    assert_eq!(l.state, GuardState::Cooldown);
+    assert_eq!(l.reason, "after a losing trade");
+    assert_eq!(l.until, UtcMillis(T0.0 + 45_000));
+    assert_eq!(
+        t.check(T0, &entry(Side::Buy, 1, 0)),
+        Err("Cooldown: after a losing trade, 1 min left".to_owned())
+    );
+    // Exits pass during it.
+    assert_eq!(t.check(T0, &entry(Side::Sell, 1, 1)), Ok(()));
+    // A second loss inside it: the streak's 3 minutes outlast it and take over.
+    round_trip(&mut t, es(), -5, UtcMillis(T0.0 + 10_000));
+    let l = t.lock.clone().unwrap();
+    assert_eq!(l.reason, "2 losses in a row");
+    assert_eq!(l.until, UtcMillis(T0.0 + 10_000 + 3 * MIN));
+    // A later, shorter pause never cuts it short.
+    t.expire(UtcMillis(T0.0 + 20_000));
+    round_trip(&mut t, es(), -5, UtcMillis(T0.0 + 20_000));
+    assert_eq!(t.lock.as_ref().unwrap().until, l.until);
+    t.expire(l.until);
+    assert_eq!(t.state(), GuardState::Active);
+    // A win: no pause.
+    round_trip(&mut t, es(), 10, UtcMillis(l.until.0 + 1));
+    assert_eq!(t.state(), GuardState::Active);
+}
+
+#[test]
+fn a_streak_reached_again_extends_its_cooldown() {
+    let mut t = tracker(Guardrails {
+        losing_streak: Some(LosingStreak {
+            losses: 1,
+            cooldown_min: 15,
+        }),
+        ..Default::default()
+    });
+    // NQ held into the cooldown ES's loss starts.
+    t.on_fill(nq(), 0, 1, Money::ZERO, T0, END);
+    round_trip(&mut t, es(), -5, T0);
+    assert_eq!(t.lock.as_ref().unwrap().until, UtcMillis(T0.0 + 15 * MIN));
+    let later = UtcMillis(T0.0 + 5 * MIN);
+    t.on_fill(nq(), 1, 0, -Money::whole(3), later, END);
+    assert_eq!(
+        t.lock.as_ref().unwrap().until,
+        UtcMillis(later.0 + 15 * MIN),
+        "the later end holds"
+    );
+}
+
+#[test]
+fn a_pause_never_shortens_a_day_lock() {
+    let mut t = tracker(Guardrails {
+        loss_cooldown_secs: Some(30),
+        max_trades_per_day: Some(1),
+        ..Default::default()
+    });
+    round_trip(&mut t, es(), -5, T0);
+    assert_eq!(t.state(), GuardState::Locked);
+    assert_eq!(t.lock.as_ref().unwrap().until, END);
+}
+
+#[test]
+fn after_a_loss_the_size_is_capped_until_a_trade_that_isnt_one() {
+    let mut t = tracker(Guardrails {
+        post_loss_max_qty: Some(2),
+        ..Default::default()
+    });
+    assert_eq!(t.check(T0, &entry(Side::Buy, 5, 0)), Ok(()), "no loss yet");
+    round_trip(&mut t, es(), -5, T0);
+    assert!(t.after_loss);
+    let msg = Err("After a loss: size is capped at 2 until a winning trade".to_owned());
+    assert_eq!(t.check(T0, &entry(Side::Buy, 3, 0)), msg);
+    assert_eq!(t.check(T0, &entry(Side::Buy, 2, 0)), Ok(()));
+    assert_eq!(t.check(T0, &entry(Side::Buy, 1, 2)), msg, "adding past it");
+    assert_eq!(t.check(T0, &entry(Side::Sell, 2, 2)), Ok(()), "an exit");
+    // A reversal: long 2, sell 5 → short 3, past the cap.
+    assert_eq!(t.check(T0, &entry(Side::Sell, 5, 2)), msg);
+    // Open orders count (worst case).
+    let mut e = entry(Side::Buy, 1, 0);
+    e.open_buy = 2;
+    assert_eq!(t.check(T0, &e), msg);
+    // A win clears it.
+    round_trip(&mut t, es(), 5, T0);
+    assert!(!t.after_loss);
+    assert_eq!(t.check(T0, &entry(Side::Buy, 5, 0)), Ok(()));
+    // A loss again, then a new trade date clears it.
+    round_trip(&mut t, nq(), -1, T0);
+    assert!(t.after_loss);
+    t.roll_day(day(10));
+    assert!(!t.after_loss);
+    assert_eq!(t.check(T0, &entry(Side::Buy, 5, 0)), Ok(()));
+}
+
+#[test]
+fn the_after_loss_state_is_saved_and_old_trackers_load() {
+    let mut t = tracker(Guardrails {
+        post_loss_max_qty: Some(1),
+        ..Default::default()
+    });
+    round_trip(&mut t, es(), -5, T0);
+    let s = serde_json::to_string(&t).unwrap();
+    let back: GuardrailTracker = serde_json::from_str(&s).unwrap();
+    assert!(back.after_loss);
+    assert_eq!(back, t);
+    let old: GuardrailTracker = serde_json::from_str(r#"{"trades":2,"streak":1}"#).unwrap();
+    assert!(!old.after_loss);
+}

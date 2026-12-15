@@ -2748,6 +2748,7 @@ impl SettingsWindow {
                 let with_unit = |num: String| match unit {
                     "$" => format!("${num}"),
                     "" => num,
+                    u if unit_shown && num == "1" => format!("1 {}", schema::singular(u)),
                     u if unit_shown => format!("{num} {u}"),
                     _ => num,
                 };

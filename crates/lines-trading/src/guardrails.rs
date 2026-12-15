@@ -16,9 +16,24 @@
 //! - **News blackout** ([`crate::news`]): around scheduled releases, warn, refuse entries, or
 //!   refuse entries and flatten. Checked by the core with the economic calendar; a preset's
 //!   rule and this one combine part by part.
+//! - **Cooldown after a loss** (seconds): any losing round trip pauses entries for N seconds
+//!   (no revenge entry). With the losing streak's cooldown, the one that ends later holds.
+//! - **Size after a loss**: after a losing round trip, entries are capped at N (the position,
+//!   worst case with open orders, as max position) until a winning round trip, or the next
+//!   trade date.
+//! - **Ratchet-only stops**: while a position is open, its protective stops only move toward
+//!   profit and can't be canceled or shrunk below the position. Enforced by the core on
+//!   `ModifyOrder`, `CancelOrder`, Cancel All and position brackets (`core/ratchet.rs`);
+//!   Flatten, Reverse and the core's own cancels are never blocked.
 //!
 //! **Exits are never blocked**: Flatten, Cancel All and cancels never reach the guardrails,
 //! and an order that only shrinks the position (no more than is left to close) always passes.
+//! The one exception is ratchet-only stops: a person's cancel of the last stop protecting an open
+//! position is refused, and Cancel All keeps those stops (Flatten always closes).
+//!
+//! **Cooldowns**: the losing streak's and the pause after a loss share one lockout; a new one
+//! replaces a cooldown in force only if it ends later (a loss during a streak cooldown can
+//! extend it), and never a day lock.
 //!
 //! **Tighten now, loosen tomorrow** ([`GuardrailTracker::request`]): each field of a new
 //! request that is tighter than what is in force applies at once; each looser one waits for
@@ -54,6 +69,16 @@ pub struct Guardrails {
     /// Around scheduled economic releases (roadmap 8b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub news: Option<NewsBlackout>,
+    /// While a position is open, its protective stops only move toward profit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ratchet_stops: bool,
+    /// Seconds entries wait after any losing round trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_cooldown_secs: Option<u32>,
+    /// After a losing round trip, the largest position (worst case with open orders) until a
+    /// winning one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_loss_max_qty: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +125,13 @@ impl Guardrails {
                 (a, b) => a.or(b),
             },
             news: NewsBlackout::tighter(self.news, other.news),
+            ratchet_stops: self.ratchet_stops || other.ratchet_stops,
+            // A longer pause is tighter.
+            loss_cooldown_secs: match (self.loss_cooldown_secs, other.loss_cooldown_secs) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
+            post_loss_max_qty: tighter_max(self.post_loss_max_qty, other.post_loss_max_qty),
         }
     }
 }
@@ -261,6 +293,10 @@ pub struct GuardrailTracker {
     /// date. Optional: older files have none.
     #[serde(default, skip_serializing_if = "crate::types::Money::is_zero")]
     pub carried: crate::types::Money,
+    /// A round trip finished this trade date was a loss and no win has come since: entries are
+    /// held to `post_loss_max_qty`. Optional: older files have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_loss: bool,
 }
 
 impl GuardrailTracker {
@@ -302,6 +338,7 @@ impl GuardrailTracker {
             self.trades = 0;
             self.streak = 0;
             self.carried = crate::types::Money::ZERO;
+            self.after_loss = false;
         }
         self.day = Some(date);
         if self
@@ -338,6 +375,22 @@ impl GuardrailTracker {
             && l.until <= now
         {
             l.until = until.max(UtcMillis(now.0 + 60_000));
+        }
+    }
+
+    /// A cooldown until `until`: never over a day lock, and over another cooldown only if it
+    /// ends later (the longest pause holds).
+    fn cool(&mut self, reason: String, until: UtcMillis) {
+        match &self.lock {
+            Some(l) if l.state == GuardState::Locked || l.until >= until => {}
+            _ => {
+                self.lock = Some(Lockout {
+                    state: GuardState::Cooldown,
+                    reason,
+                    until,
+                    date: None,
+                });
+            }
         }
     }
 
@@ -396,10 +449,17 @@ impl GuardrailTracker {
                 pnl: Money::ZERO,
             });
         }
-        if trade.pnl < Money::ZERO {
+        let lost = trade.pnl < Money::ZERO;
+        if lost {
             self.streak += 1;
         } else {
             self.streak = 0;
+        }
+        // A loss sets the size cap, a win clears it (a trade of exactly zero leaves it).
+        if lost {
+            self.after_loss = true;
+        } else if trade.pnl > Money::ZERO {
+            self.after_loss = false;
         }
         if let Some(max) = self.active.max_trades_per_day
             && self.trades >= max
@@ -412,17 +472,19 @@ impl GuardrailTracker {
             && self.streak >= ls.losses
         {
             self.streak = 0;
-            if self.state() == GuardState::Active {
-                self.lock = Some(Lockout {
-                    state: GuardState::Cooldown,
-                    reason: match ls.losses {
-                        1 => "1 loss in a row".to_owned(),
-                        n => format!("{n} losses in a row"),
-                    },
-                    until: UtcMillis(now.0 + ls.cooldown_min as i64 * 60_000),
-                    date: None,
-                });
-            }
+            self.cool(
+                match ls.losses {
+                    1 => "1 loss in a row".to_owned(),
+                    n => format!("{n} losses in a row"),
+                },
+                UtcMillis(now.0 + ls.cooldown_min as i64 * 60_000),
+            );
+        }
+        if lost && let Some(secs) = self.active.loss_cooldown_secs.filter(|s| *s > 0) {
+            self.cool(
+                "after a losing trade".to_owned(),
+                UtcMillis(now.0 + secs as i64 * 1_000),
+            );
         }
     }
 
@@ -461,6 +523,18 @@ impl GuardrailTracker {
             if worst > max {
                 return Err(format!(
                     "Max position: would be {worst}, your limit is {max}"
+                ));
+            }
+        }
+        if let Some(max) = g.post_loss_max_qty.filter(|_| self.after_loss) {
+            let (buy, sell) = match e.side {
+                Side::Buy => (e.open_buy + e.qty, e.open_sell),
+                Side::Sell => (e.open_buy, e.open_sell + e.qty),
+            };
+            let worst = (e.position + buy).abs().max((e.position - sell).abs());
+            if worst > max {
+                return Err(format!(
+                    "After a loss: size is capped at {max} until a winning trade"
                 ));
             }
         }

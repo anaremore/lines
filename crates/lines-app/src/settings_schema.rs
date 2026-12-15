@@ -804,6 +804,7 @@ pub fn number_step(unit: &str) -> i64 {
     match unit {
         "$" => 100,
         "min" => 5,
+        "s" => 15,
         _ => 1,
     }
 }
@@ -1070,6 +1071,21 @@ guard_field!(g_loss, s_loss, max_daily_loss, i64);
 guard_field!(g_pos, s_pos, max_position, i64);
 guard_field!(g_trades, s_trades, max_trades_per_day, u32);
 guard_field!(g_close, s_close, no_entries_before_close_min, u32);
+
+guard_field!(g_loss_cool, s_loss_cool, loss_cooldown_secs, u32);
+guard_field!(g_post_loss, s_post_loss, post_loss_max_qty, i64);
+
+fn g_ratchet(p: &Prefs, t: &Target, _: &Facts) -> Value {
+    Value::Bool(guard(p, t).is_some_and(|g| g.ratchet_stops))
+}
+fn s_ratchet(p: &mut Prefs, t: &Target, v: Value) -> Result<(), &'static str> {
+    let Value::Bool(b) = v else {
+        return Err("expected on or off");
+    };
+    guard_mut(p, t)?.ratchet_stops = b;
+    drop_empty_guardrails(p, t);
+    Ok(())
+}
 
 /// A new losing streak's cooldown, minutes (also what a reset of the cooldown gives).
 const COOLDOWN_MIN: i64 = 15;
@@ -1982,6 +1998,61 @@ fn table() -> Vec<Setting> {
             ),
             Value::Number(None),
         ),
+        // Anti-tilt: a pause after any loss, a smaller size until a win, stops that only
+        // tighten (the core's `Guardrails`; tighter now, looser at the next session).
+        with_default(
+            s(
+                "guard.loss_cooldown",
+                Sec::Accounts,
+                "Pause after a loss",
+                "Seconds entries wait after any losing trade. Empty: off.",
+                Scope::Account,
+                Trading,
+                Number {
+                    min: 5,
+                    max: 3_600,
+                    optional: true,
+                    unit: "s",
+                },
+                g_loss_cool,
+                Some(s_loss_cool),
+            ),
+            Value::Number(None),
+        ),
+        with_default(
+            s(
+                "guard.post_loss_max_qty",
+                Sec::Accounts,
+                "Size after a loss",
+                "Largest position until a winning trade. Empty: off.",
+                Scope::Account,
+                Trading,
+                Number {
+                    min: 1,
+                    max: 10_000,
+                    optional: true,
+                    // Checked per contract, like Max position ("1 per contract").
+                    unit: "per contract",
+                },
+                g_post_loss,
+                Some(s_post_loss),
+            ),
+            Value::Number(None),
+        ),
+        with_default(
+            s(
+                "guard.ratchet_stops",
+                Sec::Accounts,
+                "Ratchet-only stops",
+                "With a position open, stops only move toward profit.",
+                Scope::Account,
+                Trading,
+                Toggle,
+                g_ratchet,
+                Some(s_ratchet),
+            ),
+            Value::Bool(false),
+        ),
         // Risk: the news blackout (roadmap 8b) around scheduled economic releases.
         with_default(
             s(
@@ -2652,6 +2723,8 @@ impl Setting {
                 match unit {
                     "$" => format!("${n}"),
                     "" => n,
+                    // One of them: "1 contract", "1 trade", "1 loss".
+                    u if n == "1" => format!("1 {}", singular(u)),
                     u => format!("{n} {u}"),
                 }
             }
@@ -2828,6 +2901,10 @@ fn guard_field(key: &str, g: &lines_trading::Guardrails) -> Option<Option<i64>> 
         "guard.losing_streak" => g.losing_streak.map(|s| i64::from(s.losses)),
         "guard.cooldown" => g.losing_streak.map(|s| i64::from(s.cooldown_min)),
         "guard.no_entries_before_close" => g.no_entries_before_close_min.map(i64::from),
+        "guard.loss_cooldown" => g.loss_cooldown_secs.map(i64::from),
+        "guard.post_loss_max_qty" => g.post_loss_max_qty,
+        // A toggle: on is 1, off is none.
+        "guard.ratchet_stops" => g.ratchet_stops.then_some(1),
         "guard.news_before" => g.news.map(|n| i64::from(n.before_min)),
         "guard.news_after" => g.news.map(|n| i64::from(n.after_min)),
         _ => return None,
@@ -2919,9 +2996,13 @@ pub fn status(st: &Setting, p: &Prefs, t: &Target, f: &Facts) -> Option<String> 
     };
     let shown = match (st.get)(p, t, f) {
         Value::Number(n) => n,
+        Value::Bool(b) => b.then_some(1),
         _ => return None,
     };
-    let text = |n: Option<i64>| st.value_text(&Value::Number(n));
+    let text = |n: Option<i64>| match st.kind {
+        Kind::Toggle => st.value_text(&Value::Bool(n.is_some())),
+        _ => st.value_text(&Value::Number(n)),
+    };
     match next {
         Some(next) if next != now => Some(format!(
             "In force {} now · {} from the next session",
@@ -3102,6 +3183,17 @@ pub const MAX_ORDER_KEY: &str = "accounts.max_order";
 /// Settings › About › Roll back (a button, decision 0031).
 pub const ROLLBACK_KEY: &str = "about.rollback";
 
+/// A number's unit for a count of one.
+pub fn singular(unit: &str) -> &str {
+    match unit {
+        "contracts" => "contract",
+        "trades" => "trade",
+        "losses" => "loss",
+        "micros" => "micro",
+        u => u,
+    }
+}
+
 /// Thousands separators: 1500 → "1,500".
 pub fn grouped(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
@@ -3278,6 +3370,9 @@ const ACCOUNTS: &[Group] = &[
                 sub: false,
             },
             line!("guard.no_entries_before_close"),
+            line!("guard.loss_cooldown"),
+            line!("guard.post_loss_max_qty"),
+            line!("guard.ratchet_stops"),
         ],
     ),
     group(
@@ -3700,6 +3795,9 @@ mod tests {
             ("guard.losing_streak", S::Accounts),
             ("guard.cooldown", S::Accounts),
             ("guard.no_entries_before_close", S::Accounts),
+            ("guard.loss_cooldown", S::Accounts),
+            ("guard.post_loss_max_qty", S::Accounts),
+            ("guard.ratchet_stops", S::Accounts),
             ("guard.news", S::Accounts),
             ("guard.news_before", S::Accounts),
             ("guard.news_after", S::Accounts),
@@ -4054,6 +4152,74 @@ mod tests {
             ..old.clone()
         };
         assert!(loosens(&old, &removed), "removing a limit loosens");
+    }
+
+    /// The anti-tilt guardrails: on, longer or smaller is tighter; off, shorter or larger asks.
+    #[test]
+    fn anti_tilt_loosening_is_told_apart() {
+        let old = lines_trading::Guardrails {
+            ratchet_stops: true,
+            loss_cooldown_secs: Some(60),
+            post_loss_max_qty: Some(2),
+            ..Default::default()
+        };
+        let g = |f: fn(&mut lines_trading::Guardrails)| {
+            let mut n = old.clone();
+            f(&mut n);
+            n
+        };
+        assert!(loosens(&old, &g(|n| n.ratchet_stops = false)));
+        assert!(loosens(&old, &g(|n| n.loss_cooldown_secs = Some(30))));
+        assert!(loosens(&old, &g(|n| n.loss_cooldown_secs = None)));
+        assert!(loosens(&old, &g(|n| n.post_loss_max_qty = Some(3))));
+        assert!(loosens(&old, &g(|n| n.post_loss_max_qty = None)));
+        assert!(!loosens(&old, &g(|n| n.loss_cooldown_secs = Some(300))));
+        assert!(!loosens(&old, &g(|n| n.post_loss_max_qty = Some(1))));
+        assert!(!loosens(
+            &lines_trading::Guardrails::default(),
+            &lines_trading::Guardrails {
+                ratchet_stops: true,
+                ..Default::default()
+            }
+        ));
+    }
+
+    /// The ratchet's row sets and clears the account's entry (none left once all is off), and
+    /// its status line reads the core's on / off.
+    #[test]
+    fn the_ratchet_row_saves_and_says_what_is_in_force() {
+        let t = risk_target();
+        let st = by_key("guard.ratchet_stops").unwrap();
+        let mut p = Prefs::default();
+        st.apply(&mut p, &t, Value::Bool(true)).unwrap();
+        assert_eq!((st.get)(&p, &t, &Facts::default()), Value::Bool(true));
+        assert!(p.app.guardrails.values().any(|g| g.ratchet_stops));
+        st.apply(&mut p, &t, Value::Bool(false)).unwrap();
+        assert!(p.app.guardrails.is_empty(), "nothing else set: no entry");
+        let mut f = Facts::default();
+        f.accounts.push(AccountFact {
+            id: "paper-eval".into(),
+            name: "Paper 50K eval".into(),
+            guard_in_force: lines_trading::Guardrails {
+                ratchet_stops: true,
+                ..Default::default()
+            },
+            guard_pending: Some(lines_trading::Guardrails::default()),
+            ..Default::default()
+        });
+        assert_eq!(
+            status(st, &Prefs::default(), &t, &f).as_deref(),
+            Some("In force on now · off from the next session")
+        );
+        let pause = by_key("guard.loss_cooldown").unwrap();
+        assert_eq!(pause.value_text(&Value::Number(Some(30))), "30 s");
+        let size = by_key("guard.post_loss_max_qty").unwrap();
+        assert_eq!(size.value_text(&Value::Number(Some(1))), "1 per contract");
+        let largest = by_key(MAX_ORDER_KEY).unwrap();
+        assert_eq!(largest.value_text(&Value::Number(Some(1))), "1 contract");
+        assert_eq!(largest.value_text(&Value::Number(Some(2))), "2 contracts");
+        assert_eq!(stepped(pause.kind, None, true), Some(Some(15)));
+        assert_eq!(stepped(pause.kind, Some(30), true), Some(Some(45)));
     }
 
     /// Look flags hold for the run; a field the trader sets is saved and drops its flag, the
