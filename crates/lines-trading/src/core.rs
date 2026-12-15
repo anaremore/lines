@@ -45,6 +45,8 @@ pub const EXTERNAL_ORDER: OrderId = OrderId(0);
 mod accounts;
 mod agent_gate;
 mod cancels;
+mod copier_gate;
+pub use copier_gate::{CopierPermissions, FollowerKind};
 mod flatten;
 mod groups;
 mod position_bracket;
@@ -254,6 +256,8 @@ pub struct TradingCore {
     strategy_orders: HashMap<OrderId, StrategyId>,
     /// Agent hard limits, kill-switch state, and owned orders (decision 0040, M2).
     agent: agent_gate::AgentGateState,
+    /// What the owner lets the trade copier trade beyond paper (`core/copier_gate.rs`).
+    copier: copier_gate::CopierPermissions,
     /// Accounts and contracts whose manual trades have one bracket for the position.
     position_brackets: BTreeMap<(AccountId, ContractKey), position_bracket::PositionBracket>,
     /// The economic calendar for news blackouts (`None`: none loaded, never assumed clear).
@@ -342,6 +346,7 @@ impl TradingCore {
             strategies: BTreeMap::new(),
             strategy_orders: HashMap::new(),
             agent: agent_gate::AgentGateState::default(),
+            copier: copier_gate::CopierPermissions::default(),
             position_brackets: BTreeMap::new(),
             econ: Some(lines_feed::econ::bundled()),
             news_flattened: HashSet::new(),
@@ -738,7 +743,11 @@ impl TradingCore {
         // Agent controls (`StopAgent`, `SetAgentLimits`, `ResumeAgent`) and strict
         // `Source::Agent` command allowlist run BEFORE group/account/strategy handlers
         // (decision 0040).
-        let early = match self.agent_control(now, &env) {
+        // The copier's allowlist first: it never sends a control (not even `StopAgent`).
+        let early = match self
+            .copier_control(&env)
+            .or_else(|| self.agent_control(now, &env))
+        {
             Some(r) => Some(r),
             None => match self.group_command(now, &env) {
                 Some(r) => Some(r),
@@ -843,6 +852,8 @@ impl TradingCore {
             self.strategy_gate(now, s, &env.command)?;
         } else if let Source::Agent(a) = env.source {
             self.agent_gate(now, a, &account, &env.command)?;
+        } else if let Source::Copier(_) = env.source {
+            self.copier_gate(&account)?;
         } else if crate::broker::Origin::of(env.source) == crate::broker::Origin::Manual
             && env.command.is_order_action()
         {

@@ -16,6 +16,8 @@
 //!   MAE/MFE, tags and notes, statistics, an append-only file.
 //! - [`strategy`]: strategies as the core sees them (decision 0025):
 //!   `Source::Strategy`, the strategy gate, per-instance limits and states.
+//! - [`copier`]: the trade copier (roadmap 14): a pure engine (events in, follower orders
+//!   out), `Source::Copier` and its gate, the origin journal, drift and "Match leader".
 //! - [`news`]: the news blackout (roadmap 8b) on the economic calendar.
 //! - [`extension`]: the broker extension point (decision 0020): brokers registered from outside
 //!   the public crates, with capabilities and an account source.
@@ -25,6 +27,7 @@
 pub mod agent;
 pub mod broker;
 pub mod command;
+pub mod copier;
 pub mod core;
 pub mod event;
 pub mod extension;
@@ -52,7 +55,9 @@ pub use broker::{
 pub use command::{
     BracketMode, BracketSpec, Command, GroupOrder, OrderSpec, Reject, RejectCode, Source,
 };
-pub use core::{AccountConfig, INTERNAL_COMMAND_IDS, OrderLatency, TradingCore};
+pub use core::{
+    AccountConfig, CopierPermissions, FollowerKind, INTERNAL_COMMAND_IDS, OrderLatency, TradingCore,
+};
 pub use event::{AccountView, Event, FillEvent, PositionView};
 pub use guardrails::{GuardState, GuardrailTracker, Guardrails, LosingStreak, RoundTrip};
 pub use journal::{Journal, JournalObserver, JournalShared, Trade};
@@ -66,4 +71,4 @@ pub use strategy::{
     DAILY_LOSS, HoursWindow, LOSS_CLOSED_TODAY, StrategyConfig, StrategyId, StrategyLimits,
     StrategyState, TradingHours,
 };
-pub use types::{AccountId, CommandId, Money, OrderId, OrderKind, Side};
+pub use types::{AccountId, CommandId, CopyGroupId, Money, OrderId, OrderKind, Side};

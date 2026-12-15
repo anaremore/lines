@@ -501,6 +501,9 @@ pub enum Source {
     Strategy(StrategyId),
     /// A local MCP / in-app agent (decision 0040): automated, held to `AgentLimits` in `TradingCore`.
     Agent(AgentId),
+    /// The trade copier (roadmap 14, `crate::copier`): a follower's copy of its leader, held
+    /// to the copier gate (`core/copier_gate.rs`).
+    Copier(crate::types::CopyGroupId),
 }
 
 /// A command on its way in. `issued` is the input event's time (the click), so the
@@ -551,6 +554,9 @@ pub enum RejectCode {
     /// The agent gate (decision 0040): `AgentLimits`, live-account block, stopped state, or a
     /// forbidden command from `Source::Agent`.
     Agent,
+    /// The copier gate (roadmap 14): a follower account the copier may not trade (a venue
+    /// follower without the owner's permission), or a command the copier never sends.
+    Copier,
 }
 
 impl Reject {

@@ -276,6 +276,11 @@ pub struct RuleStatus {
     /// The best day's share of total profit, percent (if there is a profit).
     pub best_day_pct: Option<u8>,
     pub consistency_ok: Option<bool>,
+    /// Today's P&L: realised + open for the current trade date, fees included (equity minus
+    /// the balance the trade date opened with). Filled whenever a preset applies; read by the
+    /// copier's consistency ceiling (roadmap 14) rather than computed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<Money>,
     /// Breaches so far (drawdown is final; daily loss lasts the trade date).
     pub breaches: Vec<Breach>,
 }
@@ -454,6 +459,7 @@ impl RuleTracker {
                 .consistency
                 .as_ref()
                 .and_then(|c| best_day_pct.map(|p| p <= c.max_best_day_pct)),
+            today: Some(equity - self.day_open_balance),
             breaches,
         }
     }
@@ -637,6 +643,8 @@ mod tests {
         assert_eq!(s.daily_loss_left, Some(Money::whole(800)));
         assert_eq!(s.to_drawdown, Some(Money::whole(1_000)));
         assert_eq!(s.to_profit_target, Some(Money::whole(3_800)));
+        // Today: equity against the day's opening balance, open P&L included.
+        assert_eq!(s.today, Some(Money::whole(-200)));
         assert_eq!(
             (s.micro_contracts_used, s.micro_contracts_max),
             (12, Some(50))
