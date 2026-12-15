@@ -307,9 +307,15 @@ impl TradingCore {
     ) -> Result<Vec<OrderId>, Reject> {
         let i = self.group_index(group)?;
         self.group_members(&members, Some(i))?;
-        // Sizes stay for the members kept.
-        self.groups[i].sizing.retain(|a, _| members.contains(a));
-        self.groups[i].members = members;
+        // Per-member settings stay only for the members kept.
+        let g = &mut self.groups[i];
+        g.sizing.retain(|a, _| members.contains(a));
+        g.maps.retain(|a, _| members.contains(a));
+        g.throttle.retain(|a, _| members.contains(a));
+        if g.leader.as_ref().is_some_and(|l| !members.contains(l)) {
+            g.leader = None;
+        }
+        g.members = members;
         self.publish_groups();
         Ok(Vec::new())
     }

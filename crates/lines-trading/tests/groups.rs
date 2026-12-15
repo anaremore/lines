@@ -1011,4 +1011,21 @@ fn a_group_keeps_venue_members_and_refuses_unknown_new_ones() {
         })
         .unwrap_err();
     assert_eq!(e.code, RejectCode::UnknownAccount);
+
+    // Dropping a member also drops its copy map, throttle, sizing and leader role.
+    let mut g = group("Copy", &["a", "b"]);
+    g.leader = Some(id("a"));
+    g.sizing
+        .insert(id("b"), lines_trading::group::MemberSize { num: 1, den: 2 });
+    g.maps.insert(id("b"), Default::default());
+    g.throttle.insert(id("b"), Default::default());
+    r.core.restore_groups(vec![g]);
+    r.cmd(Command::SetGroupMembers {
+        group: "Copy".into(),
+        members: ids(&["c"]),
+    })
+    .expect("replaced members");
+    let kept = &r.last_groups()[0];
+    assert_eq!(kept.leader, None);
+    assert!(kept.sizing.is_empty() && kept.maps.is_empty() && kept.throttle.is_empty());
 }
