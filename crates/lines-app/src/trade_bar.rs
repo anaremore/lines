@@ -629,10 +629,31 @@ impl PaneTrade {
     /// A paper reset's first press (`crate::paper_reset`): its words, for as long as the second
     /// press is waited for.
     fn confirm(&mut self, msg: impl Into<String>) {
-        // Shown from now until the wait ends (a flash shows for `LOCAL_FLASH` from its time).
-        let wait = crate::paper_reset::CONFIRM.saturating_sub(LOCAL_FLASH);
+        self.confirm_for(msg, crate::paper_reset::CONFIRM);
+    }
+
+    /// A CONFIRM shown from now until `wait` ends (a flash shows for `LOCAL_FLASH` from its
+    /// time).
+    fn confirm_for(&mut self, msg: impl Into<String>, wait: Duration) {
+        let wait = wait.saturating_sub(LOCAL_FLASH);
         self.local_flash = Some((msg.into(), Instant::now() + wait));
         self.local_flash_label = "CONFIRM";
+    }
+
+    /// An order `Trading::submit_checked` held for its second press (CONFIRM, price sanity)
+    /// or refused before sending (DENIED), said on a pane that shows only its own flash (the
+    /// chart): the word leads, as the DOM's header shows it. A CONFIRM lasts as long as the
+    /// second press would still send.
+    pub fn held(&mut self, outcome: &crate::trading::SubmitOutcome) {
+        let (Some(word), Some(msg)) = (outcome.held().map(|h| h.0), outcome.flash_text()) else {
+            return;
+        };
+        if matches!(outcome, crate::trading::SubmitOutcome::Confirm(_)) {
+            self.confirm_for(msg, crate::cross_source::CONFIRM);
+        } else {
+            self.local_flash = Some((msg, Instant::now()));
+            self.local_flash_label = word;
+        }
     }
 
     /// The press a notice asked for has come: it no longer applies.
@@ -757,6 +778,16 @@ pub trait TradePane: Sized + 'static {
     fn shows_size(&self) -> bool;
     /// The pane's feed can't serve its target (nothing to trade).
     fn trade_unavailable(&self) -> bool;
+    /// The pane's feed (its source and whether it follows a product's front month), for the
+    /// cross-source checks (`crate::cross_source`). `None`: not known (tests).
+    fn trade_feed(&self) -> Option<&crate::feeds::PaneFeed> {
+        None
+    }
+    /// The pane's clock is a replay's (its market time is "today"); live, the wall clock is,
+    /// so a contract whose last print came before its roll still rolls on the roll date.
+    fn trade_frozen(&self) -> bool {
+        false
+    }
 }
 
 /// Bumped when a shared order size changes: every pane redraws its size and buttons.
@@ -907,6 +938,120 @@ pub(crate) fn pane_read_only(t: &Trading, pt: &PaneTrade) -> Option<String> {
     t.read_only_reason(pt.account.as_ref()?)
 }
 
+/// The source the pane's prices come from, as named on screen ("Replay"), when its account (or
+/// any member of its group) is a broker's and that isn't the broker's own source (decision 0018's
+/// badge). Never on paper.
+pub fn prices_from<V: TradePane>(v: &V, cx: &App) -> Option<String> {
+    let pt = v.trade_ref();
+    let feed = v.trade_feed();
+    if let Some((_, members)) = &pt.group {
+        return members
+            .iter()
+            .find_map(|m| prices_from_for(Some(m), feed, cx));
+    }
+    prices_from_for(pt.account.as_ref(), feed, cx)
+}
+
+/// [`prices_from`] for a pane's `account` and `feed` (the option chain's too).
+pub fn prices_from_for(
+    account: Option<&AccountId>,
+    feed: Option<&crate::feeds::PaneFeed>,
+    cx: &App,
+) -> Option<String> {
+    let t = Trading::try_global(cx)?;
+    let info = t.account(account?)?;
+    let venue = info.venue?;
+    let pane = feed
+        .and_then(|f| crate::sources::pane_source(f, cx))
+        .unwrap_or_else(|| t.source.clone());
+    crate::cross_source::prices_from(info.paper, true, t.venue_source(venue), &pane)
+        .map(crate::sources::source_label)
+}
+
+/// What a pane's order brings to `Trading::submit_checked` (price sanity on another source).
+pub fn pane_check<V: TradePane>(v: &V, cx: &App) -> crate::trading::PaneCheck {
+    crate::trading::PaneCheck {
+        cross_source: prices_from(v, cx).is_some(),
+        max_ticks: crate::picker_view::settings(cx).cross_source_max_ticks(),
+    }
+}
+
+/// Why a new order on the pane's broker account is held for contract alignment (decisions
+/// 0024, 0042 §3): the venue defines the contract otherwise, or the pane follows its product
+/// and isn't on Lines' front month. Never on paper; Flatten and Cancel all never ask.
+pub fn misaligned<V: TradePane>(v: &V, cx: &App) -> Option<&'static str> {
+    let t = Trading::try_global(cx)?;
+    let pt = v.trade_ref();
+    let follows = v.trade_feed().is_some_and(|f| {
+        matches!(
+            f.config.target,
+            Some(lines_feed::catalog::Target::Product(_))
+        )
+    });
+    if let Some((_, members)) = &pt.group {
+        return members
+            .iter()
+            .filter(|m| t.account(m).is_some_and(|a| a.read_only.is_none()))
+            .find_map(|m| {
+                misaligned_on(
+                    t,
+                    m,
+                    follows,
+                    v.trade_product(),
+                    v.trade_frozen(),
+                    v.trade_store(),
+                )
+            });
+    }
+    let account = pt.account.as_ref()?;
+    misaligned_on(
+        t,
+        account,
+        follows,
+        v.trade_product(),
+        v.trade_frozen(),
+        v.trade_store(),
+    )
+}
+
+/// Why a working order's size increase (`+`, more exposure) is refused before it is sent, as
+/// a new order would be: the feed stale, or the contract misaligned ([`misaligned`]). A
+/// decrease (`grows` false) is never refused here.
+pub fn grow_refusal(
+    grows: bool,
+    stale: bool,
+    misaligned: impl FnOnce() -> Option<&'static str>,
+) -> Option<&'static str> {
+    if !grows {
+        None
+    } else if stale {
+        Some(FEED_STALE)
+    } else {
+        misaligned()
+    }
+}
+
+/// [`misaligned`] for `account` on a pane showing `store`'s contract of `product` (`follows`:
+/// the pane follows the product's front month). "Today" is the pane's: its market time on a
+/// replay (`frozen`), the wall clock live (`crate::pane::today`).
+pub fn misaligned_on(
+    t: &Trading,
+    account: &AccountId,
+    follows: bool,
+    product: &Product,
+    frozen: bool,
+    store: &ChartStore,
+) -> Option<&'static str> {
+    t.account(account)?.venue?;
+    let today = crate::pane::today(frozen, store);
+    // Read under the store's lock now (never a remembered one), released before the venue's.
+    let contract = contract_now(store)?;
+    if let Err(why) = t.alignment(account, contract) {
+        return Some(why);
+    }
+    crate::cross_source::front_drift(product, follows, contract, today).err()
+}
+
 /// What an order from this pane needs: account, contract, quantity, position, bracket, the
 /// inside market (ladder clicks, header buttons and their keys all build from this).
 /// Why a group's new order is refused while its members' positions point different ways.
@@ -929,6 +1074,10 @@ pub fn entry_ctx<V: TradePane>(v: &V, cx: &App) -> Result<dom_trade::EntryCtx, &
     // and cancels don't come through here and stay available).
     if v.trade_store().stale_for().is_some() {
         return Err(FEED_STALE);
+    }
+    // A broker account's contract that its venue or Lines' front month disagrees with.
+    if let Some(why) = misaligned(v, cx) {
+        return Err(why);
     }
     let t = Trading::try_global(cx).ok_or("trading is not running")?;
     let pt = v.trade_ref();
@@ -1378,8 +1527,10 @@ pub fn send<V: TradePane>(
         }
     };
     let act = group_act(&cmd);
-    let id = Trading::try_global(cx)?.submit(source, issued, cmd);
-    if let Some(act) = act {
+    let check = pane_check(v, cx);
+    let (id, outcome) = Trading::try_global(cx)?.submit_checked(source, issued, cmd, Some(check));
+    // Held or refused before it was sent: its flash already says so (never a group's words).
+    if let Some(act) = act.filter(|_| outcome == crate::trading::SubmitOutcome::Sent) {
         v.trade().group_sent(id, act);
     }
     Some(id)
@@ -1917,6 +2068,8 @@ struct BarData {
     read_only: Option<String>,
     /// A broker account's connection, as words, and whether it needs attention.
     venue: Option<(String, bool)>,
+    /// The pane's prices come from this other source (decision 0018's badge), as named.
+    prices_from: Option<String>,
     /// Signed qty, average price (price units), open P&L in ticks (when the mark is known)
     /// and money.
     position: Option<(i64, Option<f64>, Option<f64>, Money)>,
@@ -1985,6 +2138,7 @@ fn empty_data(info: &crate::trading::AccountInfo, t: &Trading) -> BarData {
         badge: info.badge,
         read_only: info.read_only.clone(),
         venue: info.venue.and_then(|i| venue_words(t, i)),
+        prices_from: None,
         venue_warning: info.venue.and_then(|i| t.venue_warning(i)),
         position: None,
         stop: None,
@@ -2010,13 +2164,16 @@ fn gather<V: TradePane>(v: &V, product: &Product, cx: &App) -> Option<BarData> {
         .try_global::<crate::picker_view::AppSettings>()
         .map(|a| a.settings.pnl_display)
         .unwrap_or_default();
-    bar_data(
+    let prices = prices_from(v, cx);
+    let mut data = bar_data(
         Trading::try_global(cx)?,
         v.trade_ref(),
         v.trade_store(),
         product,
         mode,
-    )
+    )?;
+    data.prices_from = prices;
+    Some(data)
 }
 
 /// The panel's data for a pane's trading state (`gather` without the app). One account: it
@@ -2094,6 +2251,7 @@ fn group_baseline() -> BarData {
         badge: "PAPER",
         read_only: None,
         venue: None,
+        prices_from: None,
         venue_warning: None,
         position: None,
         stop: None,
@@ -2411,6 +2569,10 @@ fn blocker<V: TradePane>(
     }
     if is_read_only(v, cx) {
         return Some("read-only".into());
+    }
+    if misaligned(v, cx).is_some() {
+        // The reason itself comes with a refused order's flash.
+        return Some("contract misaligned".into());
     }
     if let Some(quiet) = v.trade_store().stale_for() {
         return Some(format!("feed stale {} s", quiet.as_secs()).into());
@@ -4083,7 +4245,7 @@ pub fn dom_bar<V: TradePane>(
                 .items_center()
                 .gap_2()
                 .h(crate::zoom::ui(HDR_H))
-                .child(account_chip(v, data.as_ref(), t, cx))
+                .child(account_chip(v, data.as_ref(), width < SWITCH_WORDS, t, cx))
                 .when(!rows.card || rules_hidden, |row| {
                     row.child({
                         let mut gap = div().flex_shrink_0().flex().items_center().gap_2();
@@ -5751,9 +5913,11 @@ fn preview_entry<V: TradePane>(v: &V) -> Option<(Price, bool)> {
 }
 
 /// The account name (click: choose another) and the PAPER badge.
+/// `narrow`: the prices badge in its short form (its words in the tooltip).
 fn account_chip<V: TradePane>(
     v: &V,
     data: Option<&BarData>,
+    narrow: bool,
     t: &Theme,
     cx: &mut Context<V>,
 ) -> AnyElement {
@@ -5772,6 +5936,7 @@ fn account_chip<V: TradePane>(
             d.venue.clone(),
         )
     });
+    let prices = data.and_then(|d| d.prices_from.clone());
     let accent = t.accent;
     let open = v.trade_ref().account_menu;
     let menu = account_menu(v, t, cx);
@@ -5794,6 +5959,8 @@ fn account_chip<V: TradePane>(
         .gap_1()
         .min_w_0()
         .child(account_badge(badge_word, t))
+        // Prices from another source: beside the badge, never giving way before the name.
+        .when_some(prices, |d, src| d.child(prices_badge(&src, narrow, t)))
         .child(
             crate::dropdown::dropdown(
                 // The chip is recorded from a wrapper: the chip clips its own children.
@@ -5882,27 +6049,70 @@ fn venue_words(t: &Trading, venue: usize) -> Option<(String, bool)> {
     Some((format!("{label} · {}", s.detail), false))
 }
 
+/// Decision 0018's persistent badge: a broker account trading on prices from another source
+/// ("⚠ prices from Replay"; `narrow`: "⚠ Replay"). Filled `warn` with `on_warn` text, the glyph
+/// and words carrying it (never the color alone); not dismissible, with the whole story in its
+/// tooltip.
+pub fn prices_badge(source_label: &str, narrow: bool, t: &Theme) -> gpui::Stateful<gpui::Div> {
+    let words = crate::cross_source::badge_text(source_label, narrow);
+    let chip = div()
+        .id("prices-from")
+        .flex_shrink_0()
+        .px_1()
+        .rounded_sm()
+        .whitespace_nowrap()
+        .bg(t.warn)
+        .text_color(t.on_warn)
+        .font_weight(FontWeight::BOLD)
+        .relative()
+        .children(crate::layout_rec::text_marker(&words))
+        .child(words);
+    crate::tooltip::tip_div(chip, &crate::cross_source::badge_tip(source_label), None, t)
+}
+
 /// PAPER: an inverted chip with the word (never colour alone).
 pub fn paper_badge(t: &Theme) -> gpui::Div {
     account_badge("PAPER", t)
 }
 
-/// The chart header's account, for the fit model: its chip text ("Name ▾") and whether it's
-/// paper.
-pub fn chart_account<V: TradePane>(v: &V, cx: &gpui::App) -> Option<(String, bool)> {
-    let trading = Trading::try_global(cx)?;
-    if let Some((name, members)) = &v.trade_ref().group {
-        return Some((
-            format!("Group: {name} ({}) ▾", members.len()),
-            group_badge(trading, members) == "PAPER",
-        ));
+/// The chart header's account, for the fit model (`pane::HeaderAccount`): its chip text
+/// ("Name ▾"), its kind's badge and the source its prices come from (another than its
+/// broker's own).
+pub struct ChartAccount {
+    pub name: String,
+    pub badge: &'static str,
+    pub prices: Option<String>,
+}
+
+impl ChartAccount {
+    pub fn header(&self) -> crate::pane::HeaderAccount<'_> {
+        crate::pane::HeaderAccount {
+            name: &self.name,
+            badge: self.badge,
+            prices: self.prices.as_deref(),
+        }
     }
-    let info = v
-        .trade_ref()
-        .account
-        .as_ref()
-        .and_then(|a| trading.account(a))?;
-    Some((format!("{} ▾", info.name), info.paper))
+}
+
+/// The chart header's account, as `chart_chip` draws it.
+pub fn chart_account<V: TradePane>(v: &V, cx: &gpui::App) -> Option<ChartAccount> {
+    let trading = Trading::try_global(cx)?;
+    let pt = v.trade_ref();
+    let (name, badge) = match &pt.group {
+        Some((name, members)) => (
+            format!("Group: {name} ({}) ▾", members.len()),
+            group_badge(trading, members),
+        ),
+        None => {
+            let info = trading.account(pt.account.as_ref()?)?;
+            (format!("{} ▾", info.name), info.badge)
+        }
+    };
+    Some(ChartAccount {
+        name,
+        badge,
+        prices: prices_from(v, cx),
+    })
 }
 
 /// The account's badge as a recorded header word on a chip (never colour alone): PAPER and
@@ -6343,15 +6553,28 @@ pub fn chart_chip<V: TradePane>(
     fits: bool,
     cx: &mut Context<V>,
 ) -> Option<AnyElement> {
-    let data = chip_data(Trading::try_global(cx)?, v.trade_ref())?;
+    let mut data = chip_data(Trading::try_global(cx)?, v.trade_ref())?;
+    let prices = prices_from(v, cx);
     if !fits {
-        return Some(account_badge(data.badge, t).into_any_element());
+        // Paper vs live and another source's prices are never dropped.
+        return Some(
+            div()
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .child(account_badge(data.badge, t))
+                .when_some(prices, |d, src| d.child(prices_badge(&src, true, t)))
+                .into_any_element(),
+        );
     }
+    data.prices_from = prices;
     // Whole or not at all (the header's fit decides): never shrunk and cut.
     Some(
         div()
             .flex_shrink_0()
-            .child(account_chip(v, Some(&data), t, cx))
+            .child(account_chip(v, Some(&data), false, t, cx))
             .into_any_element(),
     )
 }

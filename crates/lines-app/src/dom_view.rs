@@ -207,14 +207,21 @@ impl TradePane for DomView {
         let (plan, Some(t)) = (plan, Trading::try_global(cx)) else {
             return;
         };
+        // More quantity is more exposure: refused as a new order would be (a stale feed, a
+        // misaligned contract); less never is.
+        let grow_refused = trade_bar::grow_refusal(
+            plan.as_ref().is_ok_and(|p| p.grows),
+            self.store.stale_for().is_some(),
+            || trade_bar::misaligned(self, cx),
+        );
         match plan {
             Err(why) => self.trade.flash(why),
             // More quantity is more exposure: the switch, as for a new order.
             Ok(p) if p.grows && !self.trade.arming.is_armed() => {
                 self.trade.flash(dom_trade::ENABLE_TO_TRADE);
             }
-            Ok(p) if p.grows && self.store.stale_for().is_some() => {
-                self.trade.flash(trade_bar::FEED_STALE);
+            Ok(_) if let Some(why) = grow_refused => {
+                self.trade.flash(why);
             }
             Ok(p) => {
                 for leg in p.commands {
@@ -236,6 +243,12 @@ impl TradePane for DomView {
     }
     fn trade_unavailable(&self) -> bool {
         self.feed.unavailable.is_some()
+    }
+    fn trade_feed(&self) -> Option<&crate::feeds::PaneFeed> {
+        Some(&self.feed)
+    }
+    fn trade_frozen(&self) -> bool {
+        self.frozen
     }
 }
 
@@ -839,18 +852,15 @@ impl DomView {
             [None; 2]
         };
         if let Some(cmd) = dom_trade::drag_command(&o, d.to, with_legs) {
-            let id = t.submit(lines_trading::Source::Dom, issued, cmd);
-            self.orders.ghosts.push(Ghost {
-                order: o.id,
-                price: d.to,
-                command: id,
-                qty: None,
-                leg: None,
-            });
-            // Its legs move with it (the setting on): their ghosts too.
+            // A broker account on another source's prices: price sanity (`cross_source`).
+            let check = trade_bar::pane_check(self, cx);
+            let (id, outcome) =
+                t.submit_checked(lines_trading::Source::Dom, issued, cmd, Some(check));
+            // Its legs move with it (the setting on): their ghosts too. Held (CONFIRM: drag
+            // again) or refused before sending: none, so its flash stands.
             self.orders
                 .ghosts
-                .extend(dom_trade::leg_ghosts(legs, o.id, from, d.to, id));
+                .extend(dom_trade::drag_ghosts(&outcome, legs, o.id, from, d.to, id));
         }
     }
 
@@ -1016,6 +1026,12 @@ impl DomView {
             return;
         }
         let k = &ev.keystroke;
+        // Escape drops a price-sanity question (`cross_source`): the next press asks again.
+        if k.key == "escape"
+            && let Some(t) = Trading::try_global(cx)
+        {
+            t.clear_sanity();
+        }
         // Escape aborts an order drag (nothing sent).
         if self.orders.drag.is_some() && k.key == "escape" {
             self.orders.drag = None;

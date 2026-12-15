@@ -617,7 +617,7 @@ fn chart_header_chips_px(
     linked: bool,
     contract: &str,
     timeframe: &str,
-    account: Option<(&str, bool)>,
+    account: Option<HeaderAccount>,
     char_px: f32,
 ) -> f32 {
     let tw = |s: &str| s.chars().count() as f32 * char_px;
@@ -651,18 +651,46 @@ fn header_chip_px(text: &str, tw: TextPx) -> f32 {
     HEADER_GAP + tw(text) + HEADER_CHIP_PAD
 }
 
-/// The badge alone, after a gap: "PAPER", or the bordered "LIVE" (the wider of the two).
-fn header_badge_px(tw: TextPx) -> f32 {
-    HEADER_GAP + tw("PAPER").max(tw("LIVE")) * BOLD + HEADER_CHIP_PAD
+/// The chart header's account as drawn (`trade_bar::chart_chip`): its chip text ("Name ▾"),
+/// its kind's badge (PAPER, SIM or LIVE) and, trading on another source's prices, that
+/// source's name for the prices badge (decision 0018).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeaderAccount<'a> {
+    pub name: &'a str,
+    pub badge: &'a str,
+    pub prices: Option<&'a str>,
 }
 
-/// The account chip (bold), with its PAPER badge.
-fn header_account_px((name, paper): (&str, bool), tw: TextPx) -> f32 {
-    let mut w = HEADER_GAP + tw(name) * BOLD + HEADER_CHIP_PAD;
-    if paper {
-        w += 4.0 + tw("PAPER") * BOLD + 8.0; // gap_1, the badge (px_1)
-    }
-    w
+const BADGE_GAP: f32 = 4.0; // gap_1 between the badge, the prices badge and the chip
+
+/// A kind badge (bold; px_1, and LIVE's 1 px border, counted for every word).
+fn kind_badge_px(word: &str, tw: TextPx) -> f32 {
+    tw(word) * BOLD + HEADER_CHIP_PAD
+}
+
+/// The prices badge ("⚠ prices from Replay"; `narrow`: "⚠ Replay"), bold with px_1, after its
+/// gap_1.
+fn prices_badge_px(source: &str, narrow: bool, tw: TextPx) -> f32 {
+    BADGE_GAP + tw(&crate::cross_source::badge_text(source, narrow)) * BOLD + 8.0
+}
+
+/// What the header keeps when the account chip gives way, after a gap: the kind badge and
+/// the short prices badge (paper vs live, and another source's prices, never drop).
+fn header_badge_px(a: HeaderAccount, tw: TextPx) -> f32 {
+    HEADER_GAP
+        + kind_badge_px(a.badge, tw)
+        + a.prices.map_or(0.0, |src| prices_badge_px(src, true, tw))
+}
+
+/// The whole account chip, after a gap: the kind badge, the full prices badge, then the
+/// (bold) name chip, gap_1 between them.
+fn header_account_px(a: HeaderAccount, tw: TextPx) -> f32 {
+    HEADER_GAP
+        + kind_badge_px(a.badge, tw)
+        + a.prices.map_or(0.0, |src| prices_badge_px(src, false, tw))
+        + BADGE_GAP
+        + tw(a.name) * BOLD
+        + HEADER_CHIP_PAD
 }
 
 /// What the chart header shows whole beside the hover controls' gutter.
@@ -692,7 +720,7 @@ pub fn chart_header_fit(
     contract: &str,
     status: Option<&str>,
     timeframe: &str,
-    account: Option<(&str, bool)>,
+    account: Option<HeaderAccount>,
     menu_open: bool,
     tw: TextPx,
 ) -> HeaderFit {
@@ -704,7 +732,7 @@ pub fn chart_header_fit(
             link: true,
         };
     }
-    let badge = account.map_or(0.0, |_| header_badge_px(tw));
+    let badge = account.map_or(0.0, |a| header_badge_px(a, tw));
     let mut w =
         header_base_px(linked, contract, tw) + badge + status.map_or(0.0, |s| HEADER_GAP + tw(s));
     // Too narrow for the badge and the status word: the link chip goes first.
@@ -913,6 +941,97 @@ mod tests {
         s.chars().count() as f32 * HEADER_CHAR_PX
     }
 
+    /// A header account named `name`: PAPER, else LIVE; on its broker's own prices.
+    fn acct(name: &str, paper: bool) -> HeaderAccount<'_> {
+        HeaderAccount {
+            name,
+            badge: if paper { "PAPER" } else { "LIVE" },
+            prices: None,
+        }
+    }
+
+    /// The chart header as `trade_bar::chart_chip` lays it out, measured from the elements
+    /// (not the fit model's helpers): what fits must never reach the controls' gutter. Every
+    /// kind badge (PAPER, SIM, LIVE) and the prices badge (narrow beside the kind badge when
+    /// the chip gives way; full in the chip) are counted, at 100 % and 150 % UI zoom (the fit
+    /// runs in 100 % units: room and text over the zoom).
+    #[test]
+    fn the_account_badges_never_overflow_the_header() {
+        let contract = "ESZ26";
+        let status = "reconnecting";
+        let tf = "5m ▾";
+        // Bold text, px_1 (4 px a side) and a 1 px border a side, gap_1 / gap_2 between.
+        let bold = |s: &str| tw7(s) * 1.12;
+        let chip = |s: &str| bold(s) + 4.0 * 2.0 + 2.0;
+        let drawn = |a: HeaderAccount, f: HeaderFit| {
+            let mut w = 12.0 + tw7(contract);
+            if f.link {
+                w += 8.0 + 4.0 + tw7("A") + 8.0;
+            }
+            w += 8.0 + chip(a.badge);
+            if let Some(src) = a.prices {
+                w += 4.0 + bold(&crate::cross_source::badge_text(src, !f.account)) + 8.0;
+            }
+            if f.account {
+                w += 4.0 + chip(a.name);
+            }
+            if f.status {
+                w += 8.0 + tw7(status);
+            }
+            if f.timeframe {
+                w += 8.0 + tw7(tf) + 10.0;
+            }
+            w
+        };
+        for badge in ["PAPER", "SIM", "LIVE"] {
+            for prices in [None, Some("Databento"), Some("Replay")] {
+                let a = HeaderAccount {
+                    name: "Eval 50K ▾",
+                    badge,
+                    prices,
+                };
+                for z in [1.0_f32, 1.5] {
+                    for px in (60..1200).map(|w| w as f32) {
+                        let room = px / z;
+                        let f = chart_header_fit(
+                            room,
+                            true,
+                            contract,
+                            Some(status),
+                            tf,
+                            Some(a),
+                            false,
+                            &tw7,
+                        );
+                        // Short of even the badges and the status word: it truncates (all
+                        // else gone) — never more than the badges themselves.
+                        if !f.status {
+                            assert!(!f.account && !f.timeframe && !f.link);
+                            continue;
+                        }
+                        let w = drawn(a, f) * z;
+                        assert!(
+                            w <= px + 0.01,
+                            "{badge} {prices:?} at {z}: {f:?} draws {w} px in {px} px"
+                        );
+                    }
+                }
+            }
+        }
+        // The prices badge is counted in both forms, and so is LIVE/SIM in the full chip.
+        let live = acct("Eval 50K ▾", false);
+        let cross = HeaderAccount {
+            prices: Some("Databento"),
+            ..live
+        };
+        assert!(header_badge_px(cross, &tw7) > header_badge_px(live, &tw7) + tw7("⚠ Databento"));
+        assert!(
+            header_account_px(cross, &tw7)
+                > header_account_px(live, &tw7) + tw7("⚠ prices from Databento")
+        );
+        assert!(header_account_px(live, &tw7) > 8.0 + chip("Eval 50K ▾") + chip("LIVE"));
+    }
+
     /// A DOM or T&S header drops its source tag first: it shows only when everything else
     /// fits with it; the contract is never what gives way.
     #[test]
@@ -968,8 +1087,8 @@ mod tests {
     /// room the tag alone would fill (less than nothing left is not "not laid out").
     #[test]
     fn a_chart_drops_its_source_tag_first() {
-        let fit_at = |r: f32| fit(r, Some(("Paper", true)), false);
-        let all = need(Some(("Paper", true)), true, true);
+        let fit_at = |r: f32| fit(r, Some(acct("Paper", true)), false);
+        let all = need(Some(acct("Paper", true)), true, true);
         let tag = tw7("(Coinbase)") + HEADER_GAP;
         let (f, shown) = chart_fit_with_tag(all + tag, Some(tag), fit_at);
         assert!(shown && f.account && f.timeframe && f.status && f.link);
@@ -984,7 +1103,7 @@ mod tests {
         assert!(!chart_fit_with_tag(all + tag, None, fit_at).1);
     }
 
-    fn fit(room: f32, account: Option<(&str, bool)>, menu_open: bool) -> HeaderFit {
+    fn fit(room: f32, account: Option<HeaderAccount>, menu_open: bool) -> HeaderFit {
         chart_header_fit(
             room,
             true,
@@ -998,13 +1117,13 @@ mod tests {
     }
 
     /// Width at which exactly the given items fit (link, contract, badge, "ended", the rest).
-    fn need(account: Option<(&str, bool)>, chip: bool, tf: bool) -> f32 {
+    fn need(account: Option<HeaderAccount>, chip: bool, tf: bool) -> f32 {
         let mut w = header_base_px(true, "ESZ26", &tw7) + HEADER_GAP + tw7("ended");
         if let Some(a) = account {
             w += if chip {
                 header_account_px(a, &tw7)
             } else {
-                header_badge_px(&tw7)
+                header_badge_px(a, &tw7)
             };
         }
         if tf {
@@ -1023,7 +1142,7 @@ mod tests {
     #[test]
     fn header_gives_way_in_order_timeframe_account_chip_status() {
         for paper in [true, false] {
-            let a = Some(("Eval 50K ▾", paper));
+            let a = Some(acct("Eval 50K ▾", paper));
             let wide = need(a, true, true);
             assert_eq!(fit(wide, a, false), ALL);
             // Just short of everything: the timeframe chip goes first.
@@ -1051,7 +1170,7 @@ mod tests {
 
     #[test]
     fn header_without_an_account_or_width_shows_what_fits() {
-        assert_eq!(fit(0.0, Some(("A ▾", false)), false), ALL);
+        assert_eq!(fit(0.0, Some(acct("A ▾", false)), false), ALL);
         let tf = need(None, false, true);
         assert_eq!(fit(tf, None, false), ALL);
         assert!(!fit(tf - 1.0, None, false).timeframe);
@@ -1061,7 +1180,7 @@ mod tests {
     /// the palette is never invisible) and the account chip gives way to it instead.
     #[test]
     fn open_timeframe_list_keeps_its_chip() {
-        let a = Some(("Eval 50K ▾", true));
+        let a = Some(acct("Eval 50K ▾", true));
         let f = fit(need(a, true, true) - 1.0, a, true);
         assert!(!f.account && f.timeframe);
         assert!(fit(10.0, None, true).timeframe);
@@ -1230,7 +1349,7 @@ mod tests {
                         true,
                         &contract,
                         &tf,
-                        Some((&format!("{account} ▾"), true)),
+                        Some(acct(&format!("{account} ▾"), true)),
                         CHAR,
                     );
                     assert!(
@@ -1289,7 +1408,7 @@ mod tests {
                 "MNQZ26",
                 status,
                 &chip,
-                Some(("Paper 50K eval ▾", true)),
+                Some(acct("Paper 50K eval ▾", true)),
                 false,
                 &tw7,
             );

@@ -1621,6 +1621,19 @@ impl ChartTradeState {
         }
     }
 
+    /// `Trading::submit_checked` held a chart order for its second press (`confirm`: CONFIRM)
+    /// or refused it before sending (DENIED): what was pressed can be pressed again. A staged
+    /// order goes back on the chart; a strip limit's `pick` is armed again for a CONFIRM, so
+    /// the second click on the plot sends it.
+    pub fn order_held(&mut self, confirm: bool, staged: bool, pick: Option<StripOrder>) {
+        if staged {
+            self.place_refused();
+        }
+        if confirm && pick.is_some() {
+            self.strip_pick = pick;
+        }
+    }
+
     /// The chart's account, each poll: a group's list on another account closes. Whether it did.
     pub fn account_changed(&mut self, account: Option<&AccountId>) -> bool {
         let stale = self
@@ -3108,6 +3121,31 @@ mod tests {
         st.place_sent();
         st.place_refused();
         assert!(st.staged.is_none() && st.placing.is_none());
+    }
+
+    /// Place held for its second press (CONFIRM) or refused before sending (DENIED): the
+    /// staged order is back on the chart, so Place (Enter) can be pressed again; a strip
+    /// limit's pick is armed again only for a CONFIRM.
+    #[test]
+    fn a_held_place_puts_the_staged_order_back() {
+        let c = menu_ctx(0, true);
+        for confirm in [true, false] {
+            let mut st = ChartTradeState {
+                staged: Some(stage(buy_at(6010.00), Offer::of(&c), &c).unwrap()),
+                ..ChartTradeState::default()
+            };
+            let was = st.staged;
+            st.placed();
+            assert!(st.staged.is_none());
+            st.order_held(confirm, true, None);
+            assert_eq!(st.staged, was, "confirm {confirm}");
+            assert!(st.placing.is_none());
+            assert_eq!(st.strip_pick, None);
+            // A strip limit's pick (no staged order): armed again for a CONFIRM only.
+            st.order_held(confirm, false, Some(StripOrder::BuyLimit));
+            assert_eq!(st.strip_pick, confirm.then_some(StripOrder::BuyLimit));
+            assert_eq!(st.staged, was, "an unstaged order never touches it");
+        }
     }
 
     #[test]

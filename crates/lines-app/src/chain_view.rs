@@ -4725,6 +4725,8 @@ impl ChainView {
                 .and_then(|t| t.account(a))
                 .map(|i| (i.name, i.badge))
         });
+        // Decision 0018's badge: a broker account on prices from another source.
+        let prices = trade_bar::prices_from_for(self.trade.account.as_ref(), Some(&self.feed), cx);
         let one_click = self.one_click;
         let size = self.size(cx);
         let account_list = self.account_list_el(cx);
@@ -4871,6 +4873,9 @@ impl ChainView {
                             .cursor_pointer()
                             .text_color(t.text_main)
                             .child(trade_bar::account_badge(badge, &t))
+                            .when_some(prices, |d, src| {
+                                d.child(trade_bar::prices_badge(&src, narrow, &t))
+                            })
                             // Narrow: the badge alone, as before (the feed's word keeps its room).
                             .when(!narrow, |d| {
                                 d.px_1()

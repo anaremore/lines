@@ -466,6 +466,18 @@ fn current<'a>(sources: &'a Sources, feed: &'a crate::feeds::PaneFeed) -> &'a st
     sources.own(feed.source_doc.as_deref())
 }
 
+/// The pane's source's name in this run ("mock", "replay", an extension's name): the source of
+/// the feed delivering its prices now, else its saved one's; `None` without the workspace
+/// (tests).
+pub fn pane_source(feed: &crate::feeds::PaneFeed, cx: &gpui::App) -> Option<String> {
+    crate::workspace::try_env(cx).map(|env| {
+        env.sources
+            .name_of(&feed.config.source)
+            .unwrap_or_else(|| current(&env.sources, feed))
+            .to_owned()
+    })
+}
+
 /// Whether this pane's source is the run's replay (its clock is the pane's): without the
 /// sources (tests), a run with a replay is taken as all replay.
 pub fn on_replay(feed: &crate::feeds::PaneFeed, cx: &gpui::App) -> bool {
