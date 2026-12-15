@@ -475,6 +475,9 @@ pub struct PaletteVoice {
     endpoint: Arc<Mutex<Option<EndpointEvent>>>,
     /// Screenshots: fixed bars.
     fixed_level: Option<f32>,
+    /// When a take's words last filled the query (no key typed since): Enter on a command row
+    /// waits [`crate::palette_order::AI_SETTLE`] after it, like a spoken ticket.
+    arrived: Option<Instant>,
 }
 
 impl Default for PaletteVoice {
@@ -493,7 +496,21 @@ impl PaletteVoice {
             level: Arc::new(AtomicU32::new(0)),
             endpoint: Arc::new(Mutex::new(None)),
             fixed_level: None,
+            arrived: None,
         }
+    }
+
+    /// A take's words just filled the query (after `palette_set_query`).
+    pub fn delivered(&mut self, now: Instant) {
+        self.arrived = Some(now);
+    }
+
+    /// Why Enter on a command row must wait at `now`: a take's words filled the query less
+    /// than [`crate::palette_order::AI_SETTLE`] ago and nothing was typed since.
+    pub fn settling(&self, now: Instant) -> Option<&'static str> {
+        let at = self.arrived?;
+        (now.saturating_duration_since(at) < crate::palette_order::AI_SETTLE)
+            .then_some(crate::palette_order::VOICE_JUST_ARRIVED)
     }
 
     /// A take is opening, recording or transcribing.
@@ -643,6 +660,7 @@ impl PaletteVoice {
     /// The query was edited by hand: a take still listening or transcribing is cancelled (its
     /// words would overwrite the typing), and a notice no longer applies.
     pub fn edited(&mut self) {
+        self.arrived = None;
         if self.busy() || matches!(self.phase, Phase::Notice { .. }) {
             self.cancel();
         }
@@ -1282,5 +1300,21 @@ mod tests {
         }));
         stamp_arrival(&mut refused, now);
         assert_eq!(refused.unwrap().arrived, None);
+    }
+
+    #[test]
+    fn spoken_words_settle_before_enter_runs_a_command_row() {
+        use crate::palette_order::{AI_SETTLE, VOICE_JUST_ARRIVED};
+        let mut v = PaletteVoice::with_recorder(Arc::new(PttRecorder::new()));
+        let now = Instant::now();
+        assert_eq!(v.settling(now), None);
+        v.delivered(now);
+        assert_eq!(v.settling(now), Some(VOICE_JUST_ARRIVED));
+        assert_eq!(v.settling(now + AI_SETTLE / 2), Some(VOICE_JUST_ARRIVED));
+        assert_eq!(v.settling(now + AI_SETTLE), None);
+        // Typing since: the row was chosen by hand.
+        v.delivered(now);
+        v.edited();
+        assert_eq!(v.settling(now), None);
     }
 }

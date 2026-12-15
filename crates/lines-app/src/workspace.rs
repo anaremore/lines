@@ -3184,6 +3184,13 @@ impl WindowView {
             }) if crate::palette_order::ticket_has_focus(true, *ticket_focused, shown.len()) => {
                 self.palette_order(false, cx)
             }
+            // Spoken words that just filled the query: the row they rank first is seen before
+            // Enter runs it (a spoken "sell market" never runs on an Enter already on its way).
+            Some(Prompt::Palette { voice, error, .. })
+                if voice.settling(Instant::now()).is_some() =>
+            {
+                *error = voice.settling(Instant::now()).map(str::to_owned);
+            }
             Some(Prompt::Palette {
                 shown,
                 selected,
@@ -3823,8 +3830,9 @@ impl WindowView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // No capture: a cancel already took it.
                     let Some(capture) = rec.stop().map_err(|e| e.to_string())? else {
-                        return Ok(String::new());
+                        return Err(crate::voice_input::CANCELLED.to_owned());
                     };
                     if rec.cancelled_since(capture.cancel_generation) {
                         return Err(crate::voice_input::CANCELLED.to_owned());
@@ -3878,9 +3886,12 @@ impl WindowView {
         };
         if let Some(crate::voice_input::Done::Query(q)) = voice.finished(generation, result, raw) {
             self.palette_set_query(q, cx);
-            // A spoken ticket arrived without a key typed: Enter waits until it has been seen.
-            if let Some(Prompt::Palette { order, .. }) = self.prompt.as_mut() {
-                crate::voice_input::stamp_arrival(order, Instant::now());
+            // Spoken words arrived without a key typed: Enter waits until they have been seen
+            // (after `palette_set_query`, whose retyping clears both stamps).
+            if let Some(Prompt::Palette { order, voice, .. }) = self.prompt.as_mut() {
+                let now = Instant::now();
+                crate::voice_input::stamp_arrival(order, now);
+                voice.delivered(now);
             }
         }
         cx.notify();

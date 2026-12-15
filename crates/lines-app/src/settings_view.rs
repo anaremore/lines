@@ -3283,6 +3283,7 @@ impl SettingsWindow {
 
     /// Download voice model, or Cancel it.
     fn voice_pack_press(&mut self, cx: &mut Context<Self>) {
+        crate::voice_input::note_mode(crate::picker_view::settings(cx).voice_mode);
         if crate::voice_input::installing() {
             crate::voice_input::cancel_install();
         } else if crate::voice_input::pack_status().can_download() {
