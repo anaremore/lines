@@ -179,7 +179,11 @@ pub fn bindable() -> Vec<Command> {
 /// A command's group in Settings › Keys (its chip).
 pub fn group(c: Command) -> &'static str {
     match c {
-        Command::Trade(_) | Command::Order(_) | Command::CyclePnl | Command::SetPnl(_) => "Trading",
+        Command::Trade(_)
+        | Command::Order(_)
+        | Command::Copy(_)
+        | Command::CyclePnl
+        | Command::SetPnl(_) => "Trading",
         Command::Strategy(_) => "Strategies",
         Command::Draw(_) => "Drawing",
         Command::Replay(_) => "Replay",
@@ -224,7 +228,10 @@ pub const GROUPS: [&str; 6] = [
 /// A command that trades (or sends, starts or stops a strategy): its keys keep Ctrl+Shift or
 /// Ctrl+Alt (Alt alone types on macOS and moves focus; Shift alone types).
 pub fn trades(c: Command) -> bool {
-    matches!(c, Command::Trade(_) | Command::Strategy(_))
+    matches!(
+        c,
+        Command::Trade(_) | Command::Strategy(_) | Command::Copy(_)
+    )
 }
 
 /// Flatten, Cancel all and Stop all strategies: never left without a key.

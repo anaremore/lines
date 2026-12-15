@@ -94,6 +94,23 @@ impl TradingCore {
         }
     }
 
+    /// A group's copy settings, whole (`Command::SetCopy`). A throttle is checked against the
+    /// account's own prop rules when this core holds it, by its shape alone otherwise (a
+    /// venue's account: its venue's core holds its rules).
+    fn set_copy(
+        &mut self,
+        group: &str,
+        settings: group::CopySettings,
+    ) -> Result<Vec<OrderId>, Reject> {
+        let i = self.group_index(group)?;
+        settings.check(&self.groups[i].members, |a| {
+            self.accounts.get(a).map(|acc| acc.cfg.rules.clone())
+        })?;
+        settings.apply(&mut self.groups[i]);
+        self.publish_groups();
+        Ok(Vec::new())
+    }
+
     /// A group command's result (`None`: not a group command). Its `Event::Command` is the
     /// caller's to push.
     pub(super) fn group_command(
@@ -119,6 +136,7 @@ impl TradingCore {
                 Vec::new()
             }),
             Command::SetGroupMembers { group, members } => self.set_group_members(&group, members),
+            Command::SetCopy { group, settings } => self.set_copy(&group, settings),
             Command::GroupCancelAll { group, contract } => {
                 self.group_each(now, env, &group, |account, _| {
                     Ok(Command::CancelAll { account, contract })
@@ -312,6 +330,7 @@ impl TradingCore {
         g.sizing.retain(|a, _| members.contains(a));
         g.maps.retain(|a, _| members.contains(a));
         g.throttle.retain(|a, _| members.contains(a));
+        g.paused_followers.retain(|a| members.contains(a));
         if g.leader.as_ref().is_some_and(|l| !members.contains(l)) {
             g.leader = None;
         }

@@ -653,13 +653,18 @@ fn header_chip_px(text: &str, tw: TextPx) -> f32 {
 
 /// The chart header's account as drawn (`trade_bar::chart_chip`): its chip text ("Name ▾"),
 /// its kind's badge (PAPER, SIM or LIVE) and, trading on another source's prices, that
-/// source's name for the prices badge (decision 0018).
+/// source's name for the prices badge (decision 0018), and whether it follows a copy group's
+/// leader (the COPY badge, roadmap 14).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeaderAccount<'a> {
     pub name: &'a str,
     pub badge: &'a str,
     pub prices: Option<&'a str>,
+    pub copy: bool,
 }
+
+/// The COPY badge's words (`trade_bar::copy_badge`): beside the kind badge on a follower's pane.
+pub const COPY_BADGE: &str = "⇉ COPY";
 
 const BADGE_GAP: f32 = 4.0; // gap_1 between the badge, the prices badge and the chip
 
@@ -674,11 +679,22 @@ fn prices_badge_px(source: &str, narrow: bool, tw: TextPx) -> f32 {
     BADGE_GAP + tw(&crate::cross_source::badge_text(source, narrow)) * BOLD + 8.0
 }
 
+/// The COPY badge after its gap_1 (bold, px_1 and a 1 px border; never dropped: a follower's
+/// pane always says so).
+fn copy_badge_px(a: HeaderAccount, tw: TextPx) -> f32 {
+    if a.copy {
+        BADGE_GAP + kind_badge_px(COPY_BADGE, tw)
+    } else {
+        0.0
+    }
+}
+
 /// What the header keeps when the account chip gives way, after a gap: the kind badge and
 /// the short prices badge (paper vs live, and another source's prices, never drop).
 fn header_badge_px(a: HeaderAccount, tw: TextPx) -> f32 {
     HEADER_GAP
         + kind_badge_px(a.badge, tw)
+        + copy_badge_px(a, tw)
         + a.prices.map_or(0.0, |src| prices_badge_px(src, true, tw))
 }
 
@@ -687,6 +703,7 @@ fn header_badge_px(a: HeaderAccount, tw: TextPx) -> f32 {
 fn header_account_px(a: HeaderAccount, tw: TextPx) -> f32 {
     HEADER_GAP
         + kind_badge_px(a.badge, tw)
+        + copy_badge_px(a, tw)
         + a.prices.map_or(0.0, |src| prices_badge_px(src, false, tw))
         + BADGE_GAP
         + tw(a.name) * BOLD
@@ -947,6 +964,7 @@ mod tests {
             name,
             badge: if paper { "PAPER" } else { "LIVE" },
             prices: None,
+            copy: false,
         }
     }
 
@@ -969,6 +987,9 @@ mod tests {
                 w += 8.0 + 4.0 + tw7("A") + 8.0;
             }
             w += 8.0 + chip(a.badge);
+            if a.copy {
+                w += 4.0 + chip(COPY_BADGE);
+            }
             if let Some(src) = a.prices {
                 w += 4.0 + bold(&crate::cross_source::badge_text(src, !f.account)) + 8.0;
             }
@@ -983,12 +1004,16 @@ mod tests {
             }
             w
         };
-        for badge in ["PAPER", "SIM", "LIVE"] {
+        for (badge, copy) in ["PAPER", "SIM", "LIVE"]
+            .into_iter()
+            .flat_map(|b| [(b, false), (b, true)])
+        {
             for prices in [None, Some("Databento"), Some("Replay")] {
                 let a = HeaderAccount {
                     name: "Eval 50K ▾",
                     badge,
                     prices,
+                    copy,
                 };
                 for z in [1.0_f32, 1.5] {
                     for px in (60..1200).map(|w| w as f32) {
@@ -1012,7 +1037,7 @@ mod tests {
                         let w = drawn(a, f) * z;
                         assert!(
                             w <= px + 0.01,
-                            "{badge} {prices:?} at {z}: {f:?} draws {w} px in {px} px"
+                            "{badge} copy {copy} {prices:?} at {z}: {f:?} draws {w} px in {px} px"
                         );
                     }
                 }
@@ -1030,6 +1055,12 @@ mod tests {
                 > header_account_px(live, &tw7) + tw7("⚠ prices from Databento")
         );
         assert!(header_account_px(live, &tw7) > 8.0 + chip("Eval 50K ▾") + chip("LIVE"));
+        // COPY is counted in both forms, past its gap.
+        let follower = HeaderAccount { copy: true, ..live };
+        let copy_w = 4.0 + chip(COPY_BADGE);
+        let more = |f: fn(HeaderAccount, TextPx) -> f32| f(follower, &tw7) - f(live, &tw7);
+        assert!(more(header_badge_px) + 0.01 >= copy_w);
+        assert!(more(header_account_px) + 0.01 >= copy_w);
     }
 
     /// A DOM or T&S header drops its source tag first: it shows only when everything else

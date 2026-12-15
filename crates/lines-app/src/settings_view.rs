@@ -788,6 +788,17 @@ pub fn open_groups(start: crate::groups_view::Start, cx: &mut App) {
     }
 }
 
+/// Settings › Groups with `group` chosen (the copier's commands).
+pub fn open_group(group: String, cx: &mut App) {
+    open_section(schema::Section::Groups, cx);
+    if let Some(h) = cx.try_global::<SettingsWindowGlobal>().and_then(|g| g.0) {
+        let _ = h.update(cx, |v, _, cx| {
+            v.groups.selected = Some(group);
+            cx.notify();
+        });
+    }
+}
+
 /// [`open`] at a given size (screenshots; the app opens at [`SIZE`]).
 fn open_sized(at: Option<usize>, size: (f32, f32), cx: &mut App) {
     if let Some(h) = cx.try_global::<SettingsWindowGlobal>().and_then(|g| g.0) {
@@ -986,6 +997,13 @@ fn commit(
         let mut app = after.app.clone();
         app.appearance = saved_look;
         update_settings(cx, move |s| *s = app);
+    }
+    // Copying to Sim accounts (the copier thread tells every venue core).
+    if after.app.copier_sim != before.app.copier_sim
+        && let Some(t) = crate::trading::Trading::try_global(cx)
+    {
+        t.copier()
+            .set_sim_permission(after.app.copier_sim == Some(true));
     }
     // The size an open pane shows and sends: every pane redraws its buttons now, so none says
     // an old size while a click would send the new one.
@@ -1255,7 +1273,7 @@ impl SettingsWindow {
             t.accounts()
                 .iter()
                 .map(|a| t.cache.revision(&a.id))
-                .fold(0u64, u64::wrapping_add)
+                .fold(t.copier().revision(), u64::wrapping_add)
         })
     }
 
@@ -3910,11 +3928,10 @@ impl SettingsWindow {
 
     /// A press on the Groups page.
     pub(crate) fn groups_action(&mut self, a: crate::groups_view::Action, cx: &mut Context<Self>) {
-        let armed = self.groups.delete_armed_at();
+        let armed = (self.groups.delete_armed_at(), self.groups.resume_armed_at());
         self.groups.press(a, cx);
-        if let Some(at) = self.groups.delete_armed_at()
-            && Some(at) != armed
-        {
+        let now = (self.groups.delete_armed_at(), self.groups.resume_armed_at());
+        if (now.0.is_some() && now.0 != armed.0) || (now.1.is_some() && now.1 != armed.1) {
             // Delete group's second-press window: redraw when it ends.
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -3924,6 +3941,12 @@ impl SettingsWindow {
             })
             .detach();
         }
+        cx.notify();
+    }
+
+    /// A row of the Groups page's open copy list clicked.
+    pub(crate) fn groups_copy_row(&mut self, k: usize, cx: &mut Context<Self>) {
+        self.groups.copy_row(Some(k), None, cx);
         cx.notify();
     }
 
@@ -4527,7 +4550,9 @@ impl Render for SettingsWindow {
                         }
                         // Settings › Groups: the groups and new paper accounts.
                         k if k == schema::GROUPS_LIST => {
-                            out.push(crate::groups_view::list(&v.groups, &v.theme, cx))
+                            let narrow =
+                                content_line_w(v.win_w, crate::zoom::get()) < GROUPS_NARROW;
+                            out.push(crate::groups_view::list(&v.groups, &v.theme, narrow, cx))
                         }
                         _ => {}
                     }
@@ -4913,6 +4938,9 @@ fn inline_text(s: &str) -> bool {
 /// column's padding (px_3 each side), the line's edge slot, its three gaps (gap_2), its right
 /// padding (pr_2), ● and ↺. All of it scales with the UI zoom.
 const LINE_CHROME_W: f32 = NAV_W + 1.0 + 2.0 * 12.0 + 2.0 + 3.0 * 8.0 + 8.0 + DOT_W + RESET_W;
+
+/// Below this line width (100 % px) the Groups page's copy states drop their cause.
+const GROUPS_NARROW: f32 = 520.0;
 
 /// The width a line's controls get on a line of their own (100 % px), in a window `win_w`
 /// logical px wide at UI zoom `z` (0: not laid out yet, the default size).

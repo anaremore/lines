@@ -66,6 +66,11 @@ const JOURNAL_TAGS_SCRIPT: &str = "buy 1 mkt; ack; print 6011.50; wait 10; sell 
 /// last three after the second loss).
 const JOURNAL_WHAT_IF_SCRIPT: &str = "print 6010.00; buy 1 mkt; ack; print 6004.00; wait 10; sell 1 mkt; ack; buy 1 mkt; ack; print 6000.00; wait 10; sell 1 mkt; ack; buy 1 mkt; ack; print 6009.00; wait 10; sell 1 mkt; ack; buy 1 mkt; ack; print 6015.00; wait 10; sell 1 mkt; ack; buy 1 mkt; ack; print 6011.00; wait 10; sell 1 mkt; ack";
 
+/// A copy group (roadmap 14): Paper leads; Paper 50K eval copies at 1:1 with drawdown tiers and
+/// holds one more contract of its own (drift −1), Funded A copies at 1:2 under a 30 % ceiling,
+/// Funded B is paused by hand (+2). Each `ack` settles the copier's orders too.
+const COPIER_SCRIPT: &str = "new-account Funded_A preset 2; new-account Funded_B preset 2; group Prop_Fleet paper,paper-eval,paper-funded-a,paper-funded-b; copy Prop_Fleet paper ratio:paper-funded-a:1/2 ceiling:paper-funded-a:30:target:pause tiers:paper-eval pause:paper-funded-b; ack; account paper; buy 2 mkt; ack; ack; ack; account paper-eval; buy 1 mkt; ack";
+
 /// The scenes. `dir` holds the workspace files some of them use.
 pub fn scenes(dir: &Path) -> Vec<Scene> {
     let ws = |f: &str| dir.join(f).display().to_string();
@@ -460,6 +465,41 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
         set.windows = 2;
         v.push(set);
     }
+    // The trade copier (roadmap 14): Settings › Groups with one follower drifting −1 with tiers
+    // (Match leader live), one in line at 1:2 with a ceiling, one paused by hand (+2); dark,
+    // light colorblind, and narrow at 150 % (causes dropped, state words kept). Then a
+    // follower's panes: COPY beside PAPER on the chart and the DOM.
+    for (name, quick, rest) in [
+        (
+            "settings-groups-copier",
+            true,
+            "--theme dark --settings-size 860x820",
+        ),
+        (
+            "settings-groups-copier-light-cb",
+            false,
+            "--theme light --palette cb --settings-size 860x820",
+        ),
+        (
+            "settings-groups-copier-narrow-150",
+            false,
+            "--theme dark --ui-zoom 150 --settings-size 640x1500",
+        ),
+    ] {
+        let mut a = args(&format!(
+            "--layout trading --size 1400x800 --settings groups --settings-set groups:select=Prop_Fleet {rest}"
+        ));
+        a.extend(["--paper".into(), COPIER_SCRIPT.into()]);
+        let mut set = s(name, quick, end, a);
+        set.windows = 2;
+        v.push(set);
+    }
+    let mut follower = args("--layout trading --size 1600x900 --theme dark");
+    follower.extend([
+        "--paper".into(),
+        format!("account paper-eval; {COPIER_SCRIPT}"),
+    ]);
+    v.push(s("copier-follower-panes", false, end, follower));
     // The trading panel's Qty and Bracket lists: anchored under their field, as wide as their
     // content (never the window's width).
     v.push(s(

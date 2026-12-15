@@ -191,6 +191,8 @@ pub enum Command {
     Trade(TradeCmd),
     /// The app-wide P&L display: the next mode (off, ticks, currency, both).
     CyclePnl,
+    /// The trade copier (roadmap 14): pause, resume, match leader (palette; no default keys).
+    Copy(CopyCmd),
     /// Settings › Groups, typing a new account group's name (palette only).
     NewGroup,
     /// Settings › Groups with the new paper account's form open (palette only).
@@ -313,6 +315,22 @@ pub enum StrategyCmd {
     Stop,
     /// The focused chart: show or hide strategy markers (entries, exits, skipped signals).
     ToggleMarks,
+}
+
+/// The trade copier's commands, on the focused DOM's or chart's account: a follower's own
+/// copying, a leader's group, or (any other account, or none) every copy group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyCmd {
+    /// Hold new entries (exits still follow).
+    Pause,
+    /// Lift a person's pause; past a consistency ceiling, Settings › Groups asks first.
+    Resume,
+    /// Bring a follower in line with its leader at market (else Settings › Groups, its drift).
+    MatchLeader,
+}
+
+impl CopyCmd {
+    pub const ALL: [CopyCmd; 3] = [CopyCmd::Pause, CopyCmd::Resume, CopyCmd::MatchLeader];
 }
 
 impl StrategyCmd {
@@ -835,7 +853,10 @@ pub fn repeats(cmd: Command) -> bool {
     // Nor play/pause: a held Space would flip it on every repeat.
     !matches!(
         cmd,
-        Command::Trade(_) | Command::Strategy(_) | Command::Replay(ReplayCmd::PlayPause)
+        Command::Trade(_)
+            | Command::Strategy(_)
+            | Command::Copy(_)
+            | Command::Replay(ReplayCmd::PlayPause)
     )
 }
 
@@ -1013,6 +1034,12 @@ pub fn label(c: Command) -> String {
         Command::CyclePnl => "P&L display: next (off, ticks, currency, both)".into(),
         Command::SetPnl(m) => format!("P&L display: {}", m.label()),
         Command::Settings | Command::SettingsAt(_) => "Settings…".into(),
+        Command::Copy(c) => match c {
+            CopyCmd::Pause => "Copier: pause copying",
+            CopyCmd::Resume => "Copier: resume copying",
+            CopyCmd::MatchLeader => "Copier: match leader",
+        }
+        .into(),
         Command::NewGroup => "Accounts: new group…".into(),
         Command::NewPaperAccount => "Accounts: new paper account…".into(),
         Command::ZoomIn => "Zoom in".into(),
@@ -1267,6 +1294,7 @@ pub fn palette() -> Vec<Command> {
     v.extend([Command::ZoomIn, Command::ZoomOut, Command::ZoomReset]);
     v.extend(Timeframe::ALL.map(Command::Timeframe));
     v.extend(DrawCmd::ALL.map(Command::Draw));
+    v.extend(CopyCmd::ALL.map(Command::Copy));
     v.extend([Command::NewGroup, Command::NewPaperAccount]);
     // Settings last: an existing command's words pick it first.
     v.push(Command::Settings);

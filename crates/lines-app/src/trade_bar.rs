@@ -3444,6 +3444,9 @@ fn switch_px(width: f32) -> f32 {
 
 /// The PAPER / SIM / LIVE badge's room on the account row (by estimate).
 const BADGE_W: f32 = 52.0;
+/// The COPY badge's room after its gap on a follower's account row (by estimate: six bold
+/// characters at 7.5 px, its padding and edges, gap_1).
+const COPY_W: f32 = 64.0;
 
 /// The room the switch may take on the account row at `width`: past the badge, the account's
 /// least room (a hit target), the Keys chip where it sits in the header, and their gaps.
@@ -4231,10 +4234,11 @@ pub fn dom_bar<V: TradePane>(
     }
     if rows.account {
         // Keys on with the status line gone: here, unless it would cut the switch or the account.
+        let copy_w = if copies(v, cx) { COPY_W } else { 0.0 };
         let keys_here = !keys_in_header(width)
             && pt.hotkeys
             && !rows.status
-            && account_row_room(width, &switch_words, true) >= 0.0;
+            && account_row_room(width, &switch_words, true) - copy_w >= 0.0;
         pt.keys_shown
             .set(keys_chip_on_account_row(width, rows.status, keys_here));
         let rules_hidden = !rows.meters && data.as_ref().is_some_and(|d| !d.rules.is_empty());
@@ -4261,7 +4265,7 @@ pub fn dom_bar<V: TradePane>(
                                 width,
                                 &switch_words,
                                 keys_in_header(width) || keys_here,
-                            );
+                            ) - copy_w;
                             let fit = fit_items(
                                 room,
                                 &[
@@ -5959,6 +5963,8 @@ fn account_chip<V: TradePane>(
         .gap_1()
         .min_w_0()
         .child(account_badge(badge_word, t))
+        // Copies a leader: beside the kind badge, never giving way.
+        .when(copies(v, cx), |d| d.child(copy_badge(t)))
         // Prices from another source: beside the badge, never giving way before the name.
         .when_some(prices, |d, src| d.child(prices_badge(&src, narrow, t)))
         .child(
@@ -6082,6 +6088,8 @@ pub struct ChartAccount {
     pub name: String,
     pub badge: &'static str,
     pub prices: Option<String>,
+    /// A follower of a copy group's leader (the COPY badge).
+    pub copy: bool,
 }
 
 impl ChartAccount {
@@ -6090,6 +6098,7 @@ impl ChartAccount {
             name: &self.name,
             badge: self.badge,
             prices: self.prices.as_deref(),
+            copy: self.copy,
         }
     }
 }
@@ -6112,7 +6121,36 @@ pub fn chart_account<V: TradePane>(v: &V, cx: &gpui::App) -> Option<ChartAccount
         name,
         badge,
         prices: prices_from(v, cx),
+        copy: copies(v, cx),
     })
+}
+
+/// Whether the pane's single account follows a copy group's leader (a group pane: never).
+fn copies<V: TradePane>(v: &V, cx: &gpui::App) -> bool {
+    let pt = v.trade_ref();
+    pt.group.is_none()
+        && pt
+            .account
+            .as_ref()
+            .zip(Trading::try_global(cx))
+            .is_some_and(|(a, t)| t.is_follower(a))
+}
+
+/// COPY: the account copies a leader (outlined in the accent on the selected fill, with the
+/// word and ⇉: never colour alone). Beside the kind badge, never dropped.
+pub fn copy_badge(t: &Theme) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(t.accent)
+        .bg(t.element_selected)
+        .text_color(t.text_main)
+        .font_weight(FontWeight::BOLD)
+        .relative()
+        .children(crate::layout_rec::text_marker(crate::pane::COPY_BADGE))
+        .child(crate::pane::COPY_BADGE)
 }
 
 /// The account's badge as a recorded header word on a chip (never colour alone): PAPER and
@@ -6565,6 +6603,7 @@ pub fn chart_chip<V: TradePane>(
                 .items_center()
                 .gap_1()
                 .child(account_badge(data.badge, t))
+                .when(copies(v, cx), |d| d.child(copy_badge(t)))
                 .when_some(prices, |d, src| d.child(prices_badge(&src, true, t)))
                 .into_any_element(),
         );

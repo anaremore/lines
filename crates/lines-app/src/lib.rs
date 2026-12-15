@@ -20,6 +20,8 @@ mod commands;
 mod connections;
 mod connections_view;
 mod console;
+mod copier_host;
+mod copy_view;
 mod cross_source;
 mod data_dir;
 #[cfg(feature = "screenshot")]
@@ -2900,6 +2902,10 @@ where
             }
             cx.set_global(download_env);
             cx.set_global(Feeds(registry));
+            // The Sim copier switch as saved (off unless turned on in Settings).
+            trading
+                .copier()
+                .set_sim_permission(settings.settings.copier_sim == Some(true));
             cx.set_global(trading);
             if let Some(r) = replay {
                 cx.set_global(r);

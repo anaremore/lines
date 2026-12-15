@@ -22,6 +22,7 @@ use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, SharedString, Styled, div, prelude::FluentBuilder,
 };
+use lines_trading::group::{AccountGroup, CopySettings};
 use lines_trading::{AccountId, Command as TradeCommand, CommandId, RulePreset, Source};
 
 use crate::drop_list::{DropList, Entry, Outcome};
@@ -114,6 +115,16 @@ enum Sent {
     Members(String),
     Deleted(String),
     Account(String),
+    /// The group's copy settings (`Command::SetCopy`).
+    Copy(String),
+}
+
+/// A copy list open (`crate::copy_view`): which, its rows, its scroll and the rows on now.
+pub(crate) struct OpenCopy {
+    pub(crate) which: crate::copy_view::CopyList,
+    pub(crate) list: DropList,
+    pub(crate) scroll: gpui::ScrollHandle,
+    pub(crate) checked: Vec<usize>,
 }
 
 /// One account's row under a group's members.
@@ -196,6 +207,13 @@ pub(crate) struct GroupPage {
     focus: Cell<usize>,
     /// The page's controls in drawing order, as last drawn (what ↑/↓ and Enter act on).
     controls: RefCell<Vec<Action>>,
+    /// A copy list open.
+    pub(crate) copy_open: Option<OpenCopy>,
+    /// "Resume…" pressed once on a follower (group, follower, when): a second press within
+    /// [`DELETE_CONFIRM`] resumes it.
+    resume_armed: Option<(String, AccountId, std::time::Instant)>,
+    /// Requests to the copier's thread (Resume, Match leader) waiting for their answers.
+    host_waiting: Vec<u64>,
 }
 
 /// What a press on the page asks for (`SettingsWindow::groups_action` does it).
@@ -218,6 +236,8 @@ pub(crate) enum Action {
     Create,
     /// Close the form (or a field being typed).
     Cancel,
+    /// The copy part's controls (`crate::copy_view`).
+    Copy(crate::copy_view::CopyAction),
     /// A control that can't act now: keeps its place in the keyboard's order.
     Nothing,
 }
@@ -235,6 +255,8 @@ impl GroupPage {
     pub(crate) fn leave(&mut self) {
         self.typing = None;
         self.preset_open = None;
+        self.copy_open = None;
+        self.resume_armed = None;
         self.focus.set(0);
     }
 
@@ -254,7 +276,7 @@ impl GroupPage {
 
     /// Whether a field is being typed or a list is open (they take every key).
     pub(crate) fn busy(&self) -> bool {
-        self.typing.is_some() || self.preset_open.is_some()
+        self.typing.is_some() || self.preset_open.is_some() || self.copy_open.is_some()
     }
 
     /// The group being edited, as the core has it now.
@@ -283,14 +305,14 @@ impl GroupPage {
 
     /// The core's answers to what was sent from here. `true`: something changed (redraw).
     pub(crate) fn check(&mut self, cx: &App) -> bool {
+        let mut changed = self.check_host(cx);
         if self.waiting.is_empty() {
-            return false;
+            return changed;
         }
         let Some(cache) = crate::trading::Trading::try_global(cx).and_then(|t| t.cache.try_read())
         else {
-            return false;
+            return changed;
         };
-        let mut changed = false;
         let mut left = Vec::new();
         for (id, sent) in std::mem::take(&mut self.waiting) {
             let Some(result) = cache.result(id) else {
@@ -321,6 +343,7 @@ impl GroupPage {
                             self.form = None;
                             format!("Added the paper account {n}")
                         }
+                        Sent::Copy(n) => format!("{n}: copy settings saved"),
                     };
                     (text, false)
                 }
@@ -328,6 +351,176 @@ impl GroupPage {
         }
         self.waiting = left;
         changed
+    }
+
+    /// The copier thread's answers to Resume and Match leader. `true`: one came (redraw).
+    fn check_host(&mut self, cx: &App) -> bool {
+        if self.host_waiting.is_empty() {
+            return false;
+        }
+        let Some(t) = crate::trading::Trading::try_global(cx) else {
+            return false;
+        };
+        let snap = t.copier().snapshot();
+        let mut changed = false;
+        self.host_waiting.retain(|r| match snap.reply(*r) {
+            None => true,
+            Some(a) => {
+                changed = true;
+                self.msg = Some(match a {
+                    Ok(s) => (s.clone(), false),
+                    Err(e) => (capitalized(e), true),
+                });
+                false
+            }
+        });
+        changed
+    }
+
+    /// Whether "Resume…" on `follower` of `group` waits for its second press.
+    pub(crate) fn resume_asks(&self, group: &str, follower: &AccountId) -> bool {
+        self.resume_armed
+            .as_ref()
+            .is_some_and(|(g, f, at)| g == group && f == follower && at.elapsed() < DELETE_CONFIRM)
+    }
+
+    /// When Resume was last armed (its first press), if it is.
+    pub(crate) fn resume_armed_at(&self) -> Option<std::time::Instant> {
+        self.resume_armed.as_ref().map(|(_, _, at)| *at)
+    }
+
+    /// A copy press on the chosen group.
+    fn copy_press(&mut self, a: crate::copy_view::CopyAction, g: AccountGroup, cx: &mut App) {
+        use crate::copy_view::{self as cv, CopyAction as C};
+        if !matches!(a, C::Resume(_)) {
+            self.resume_armed = None;
+        }
+        match a {
+            C::Open(which) => {
+                if self.copy_open.as_ref().is_some_and(|o| o.which == which) {
+                    self.copy_open = None;
+                    return;
+                }
+                let accounts = crate::trading::Trading::try_global(cx)
+                    .map(|t| t.accounts())
+                    .unwrap_or_default();
+                let name = |id: &AccountId| {
+                    accounts
+                        .iter()
+                        .find(|a| &a.id == id)
+                        .map_or_else(|| id.0.clone(), |a| a.name.clone())
+                };
+                let rules = |id: &AccountId| {
+                    accounts
+                        .iter()
+                        .find(|a| &a.id == id)
+                        .and_then(|a| a.rules.clone())
+                };
+                let (entries, multi, custom, current) = cv::entries(&which, &g, &name, &rules);
+                let checked = cv::checked(&which, &g, current);
+                let list = DropList::new(entries, multi, custom, current);
+                let scroll = gpui::ScrollHandle::new();
+                crate::drop_view::reveal(&scroll, &list, true);
+                self.copy_open = Some(OpenCopy {
+                    which,
+                    list,
+                    scroll,
+                    checked,
+                });
+            }
+            C::Mode(m) => {
+                let mut s = CopySettings::of(&g);
+                if s.copy.unwrap_or_default() == m {
+                    return;
+                }
+                s.copy = Some(m);
+                self.send_copy(&g, s, cx);
+            }
+            C::PauseGroup(on) => self.send_copy(&g, cv::paused(&g, None, on), cx),
+            C::PauseFollower(f, on) => self.send_copy(&g, cv::paused(&g, Some(&f), on), cx),
+            C::Resume(f) => {
+                if !self.resume_asks(&g.name, &f) {
+                    self.resume_armed = Some((g.name.clone(), f, std::time::Instant::now()));
+                    return;
+                }
+                if self
+                    .resume_armed
+                    .as_ref()
+                    .is_some_and(|(_, _, at)| at.elapsed() < DELETE_AFTER)
+                {
+                    return;
+                }
+                self.resume_armed = None;
+                if let Some(t) = crate::trading::Trading::try_global(cx) {
+                    self.host_waiting.push(t.copier().resume(&g.name, &f));
+                }
+            }
+            C::Match(f, contract) => {
+                if let Some(t) = crate::trading::Trading::try_global(cx) {
+                    self.host_waiting
+                        .push(t.copier().match_leader(&g.name, &f, contract));
+                }
+            }
+        }
+    }
+
+    fn send_copy(&mut self, g: &AccountGroup, settings: CopySettings, cx: &App) {
+        self.msg = None;
+        self.send(
+            TradeCommand::SetCopy {
+                group: g.name.clone(),
+                settings,
+            },
+            Sent::Copy(g.name.clone()),
+            cx,
+        );
+    }
+
+    /// A row of the open copy list picked or toggled (`k`), or its "Custom…" text submitted.
+    pub(crate) fn copy_row(&mut self, k: Option<usize>, typed: Option<String>, cx: &mut App) {
+        use crate::copy_view as cv;
+        let groups: Vec<AccountGroup> = crate::trading::Trading::try_global(cx)
+            .map(|t| t.cache.read().groups().to_vec())
+            .unwrap_or_default();
+        let Some(g) = self.chosen(&groups).cloned() else {
+            self.copy_open = None;
+            return;
+        };
+        let Some(open) = self.copy_open.as_mut() else {
+            return;
+        };
+        let which = open.which.clone();
+        if let Some(text) = typed {
+            match cv::typed(&which, &g, &text) {
+                Ok(s) => {
+                    self.copy_open = None;
+                    self.send_copy(&g, s, cx);
+                }
+                Err(why) => self.msg = Some((why, true)),
+            }
+            return;
+        }
+        let Some(k) = k else { return };
+        match open.list.choose(k) {
+            Outcome::Pick(k) => {
+                self.copy_open = None;
+                if let Some(s) = cv::picked(&which, &g, k) {
+                    self.send_copy(&g, s, cx);
+                }
+            }
+            Outcome::Toggle(k) => {
+                // Several picks: the list stays open, its checks follow the toggle at once.
+                if let Some(at) = open.checked.iter().position(|c| *c == k) {
+                    open.checked.remove(at);
+                } else {
+                    open.checked.push(k);
+                }
+                if let Some(s) = cv::picked(&which, &g, k) {
+                    self.send_copy(&g, s, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// When Delete group was last armed (its first press), if it is.
@@ -346,6 +539,9 @@ impl GroupPage {
     pub(crate) fn press(&mut self, a: Action, cx: &mut App) {
         if a != Action::Presets {
             self.preset_open = None;
+        }
+        if !matches!(a, Action::Copy(crate::copy_view::CopyAction::Open(_))) {
+            self.copy_open = None;
         }
         let groups: Vec<lines_trading::group::AccountGroup> =
             crate::trading::Trading::try_global(cx)
@@ -372,8 +568,16 @@ impl GroupPage {
         if a != Action::Delete {
             self.delete_armed = None;
         }
+        if !matches!(a, Action::Copy(crate::copy_view::CopyAction::Resume(_))) {
+            self.resume_armed = None;
+        }
         match a {
             Action::Nothing => {}
+            Action::Copy(c) => {
+                if let Some(g) = chosen {
+                    self.copy_press(c, g, cx);
+                }
+            }
             Action::Select(name) => {
                 self.typing = None;
                 // A group being created no longer takes the selection when it answers.
@@ -561,6 +765,21 @@ impl GroupPage {
             }
             return true;
         }
+        if let Some(o) = self.copy_open.as_mut() {
+            match o
+                .list
+                .key(&k.key, k.key_char.as_deref(), std::time::Instant::now())
+            {
+                Outcome::Pick(i) | Outcome::Toggle(i) => {
+                    // `copy_row` chooses it again (an unavailable row stays unpicked there).
+                    self.copy_row(Some(i), None, cx);
+                }
+                Outcome::Submit(text) => self.copy_row(None, Some(text), cx),
+                Outcome::Close => self.copy_open = None,
+                Outcome::None => {}
+            }
+            return true;
+        }
         if let Some((field, buf)) = self.typing.as_mut() {
             let field = *field;
             let (max, allow) = limits(field);
@@ -707,13 +926,13 @@ fn capitalized(s: &str) -> String {
 
 /// Registers the page's controls in drawing order (for the keyboard) and says which one has
 /// the keyboard.
-struct Ctl<'a> {
+pub(crate) struct Ctl<'a> {
     page: &'a GroupPage,
     next: usize,
 }
 
 impl Ctl<'_> {
-    fn take(&mut self, a: &Action) -> bool {
+    pub(crate) fn take(&mut self, a: &Action) -> bool {
         self.page.controls.borrow_mut().push(a.clone());
         let focused = self.next == self.page.focus.get();
         self.next += 1;
@@ -721,7 +940,7 @@ impl Ctl<'_> {
     }
 }
 
-fn press(
+pub(crate) fn press(
     a: Action,
     cx: &mut Context<SettingsWindow>,
 ) -> impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut App) + 'static {
@@ -845,7 +1064,7 @@ fn field_box(
 }
 
 /// A kind chip (PAPER, SIM, LIVE): the badge's words in a box, never color alone.
-fn chip(text: &'static str, t: &Theme) -> AnyElement {
+pub(crate) fn chip(text: &'static str, t: &Theme) -> AnyElement {
     div()
         .flex_none()
         .px_1()
@@ -858,7 +1077,7 @@ fn chip(text: &'static str, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn small(text: impl Into<SharedString>, t: &Theme) -> gpui::Div {
+pub(crate) fn small(text: impl Into<SharedString>, t: &Theme) -> gpui::Div {
     div()
         .text_size(crate::zoom::ui(11.0))
         .text_color(t.text_dim)
@@ -866,7 +1085,13 @@ fn small(text: impl Into<SharedString>, t: &Theme) -> gpui::Div {
 }
 
 /// The page.
-pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>) -> AnyElement {
+/// `narrow`: the copy part's state lines drop their cause (the state word stays).
+pub(crate) fn list(
+    page: &GroupPage,
+    t: &Theme,
+    narrow: bool,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
     page.controls.borrow_mut().clear();
     let mut ctl = Ctl { page, next: 0 };
     let Some(trading) = crate::trading::Trading::try_global(cx) else {
@@ -879,6 +1104,11 @@ pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>
         .map(|c| c.groups().to_vec())
         .unwrap_or_default();
     let chosen = page.chosen(&groups).cloned();
+    let snap = trading.copier().snapshot();
+    let pnl = cx
+        .global::<crate::picker_view::AppSettings>()
+        .settings
+        .pnl_display;
     let typing = |f: Field| {
         page.typing
             .as_ref()
@@ -930,8 +1160,27 @@ pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>
                 .child(
                     div()
                         .flex_none()
-                        .text_color(t.text_dim)
-                        .child(g.members.len().to_string()),
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        // A follower drifting, paused or not connected: a "!" (its words are
+                        // on the follower's row).
+                        .when(crate::copy_view::needs_attention(g, &snap), |d| {
+                            d.child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(t.warn)
+                                    .text_color(t.on_warn)
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("!"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_color(t.text_dim)
+                                .child(g.members.len().to_string()),
+                        ),
                 ),
         );
     }
@@ -1069,6 +1318,29 @@ pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>
                     .when_some(a.badge, |d, b| d.child(chip(b, t))),
             );
         }
+        // Copying: a leader, how, and each follower's state and policy.
+        let rules = |id: &AccountId| {
+            accounts
+                .iter()
+                .find(|a| &a.id == id)
+                .and_then(|a| a.rules.clone())
+        };
+        let data = crate::copy_view::Data {
+            g,
+            accounts: &accounts,
+            snap: &snap,
+            rules: &rules,
+            pnl,
+            narrow,
+        };
+        editor = editor.child(
+            div()
+                .pt_2()
+                .text_size(crate::zoom::ui(11.0))
+                .text_color(t.text_dim)
+                .child("COPYING"),
+        );
+        editor = editor.child(crate::copy_view::editor(page, &data, &mut ctl, t, cx));
     }
     // The new paper account: a button, or its form.
     match &page.form {

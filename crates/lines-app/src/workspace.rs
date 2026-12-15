@@ -2091,6 +2091,23 @@ impl WindowView {
             }
             Command::Settings => crate::settings_view::open(None, cx),
             Command::SettingsAt(s) => crate::settings_view::open_section(s, cx),
+            Command::Copy(c) => {
+                let account = match self.tab().focused_handle() {
+                    Some(PaneHandle::Dom(d)) => crate::trade_bar::TradePane::trade_ref(d.read(cx))
+                        .account
+                        .clone(),
+                    Some(PaneHandle::Chart(h)) => {
+                        crate::trade_bar::TradePane::trade_ref(h.read(cx))
+                            .account
+                            .clone()
+                    }
+                    _ => None,
+                };
+                match crate::copy_view::run(c, account.as_ref(), cx) {
+                    Ok(text) => notice(text, cx),
+                    Err(e) => self.refuse(&e, cx),
+                }
+            }
             Command::NewGroup => {
                 crate::settings_view::open_groups(crate::groups_view::Start::NewGroup, cx)
             }

@@ -1333,6 +1333,7 @@ impl TradingCore {
             | Command::RenameGroup { .. }
             | Command::DeleteGroup { .. }
             | Command::SetGroupMembers { .. }
+            | Command::SetCopy { .. }
             | Command::GroupCancelAll { .. }
             | Command::GroupPlace { .. }
             | Command::GroupFlatten { .. }

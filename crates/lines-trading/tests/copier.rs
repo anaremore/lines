@@ -1303,3 +1303,196 @@ fn opposite_working_mirrors_keep_their_size_lock() {
     r.wait();
     assert_eq!(r.engine.locked_size("Copy", &id("f"), nq()), None);
 }
+
+// ---- copy settings from Settings › Groups (brief B8) ---------------------------------------
+
+/// `SetCopy` replaces a group's copy settings whole, checked against its members and the
+/// follower's own prop rules; it answers with `Event::Groups`, so the engine follows at once.
+/// A strategy or the copier can't send it.
+#[test]
+fn set_copy_is_checked_and_reaches_the_engine() {
+    use lines_trading::group::CopySettings;
+    let mut r = Rig::new(AccountGroup {
+        name: "Copy".into(),
+        members: vec![id("l"), id("f"), id("g")],
+        ..Default::default()
+    });
+    assert!(
+        r.engine.group_id("Copy").is_err(),
+        "no leader: not a copy group"
+    );
+    let send = |r: &mut Rig, source: Source, s: CopySettings| {
+        let cid = r.core.submit(
+            r.now(),
+            source,
+            Instant::now(),
+            Command::SetCopy {
+                group: "copy".into(),
+                settings: s,
+            },
+        );
+        r.pump();
+        r.events
+            .iter()
+            .find_map(|e| match e {
+                Event::Command { id, result, .. } if *id == cid => Some(result.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut s = CopySettings {
+        leader: Some(id("l")),
+        copy: Some(CopyMode::Fills),
+        ..Default::default()
+    };
+    s.sizing.insert(id("f"), MemberSize { num: 1, den: 2 });
+    s.maps.insert(
+        id("g"),
+        ContractMap([("NQ".to_owned(), "MNQ".to_owned())].into()),
+    );
+    s.throttle.insert(
+        id("f"),
+        FollowerPolicy {
+            buffer_tiers: Tier::defaults(),
+            ..Default::default()
+        },
+    );
+    assert!(send(&mut r, Source::Palette, s.clone()).is_ok());
+    let g = r.core.groups()[0].clone();
+    assert_eq!(g.leader, Some(id("l")));
+    assert_eq!(g.size_of(&id("f")), MemberSize { num: 1, den: 2 });
+    assert!(
+        r.engine.group_id("Copy").is_ok(),
+        "the engine follows Event::Groups"
+    );
+
+    // Refused whole: a leader that isn't a member, a zero ratio, a map no product allows, a
+    // ceiling outside 1 to 100 %, a ceiling for an account with no profit target (the leader
+    // here has no prop rules).
+    let mut bad = s.clone();
+    bad.leader = Some(id("nobody"));
+    assert!(send(&mut r, Source::Palette, bad).is_err());
+    let mut bad = s.clone();
+    bad.sizing.insert(id("g"), MemberSize { num: 0, den: 1 });
+    assert!(send(&mut r, Source::Palette, bad).is_err());
+    let mut bad = s.clone();
+    bad.maps.insert(
+        id("f"),
+        ContractMap([("NQ".to_owned(), "ZB".to_owned())].into()),
+    );
+    let e = send(&mut r, Source::Palette, bad).unwrap_err();
+    assert!(
+        e.message.contains("no mapping from NQ to ZB"),
+        "{}",
+        e.message
+    );
+    let ceiling = |pct| FollowerPolicy {
+        consistency_ceiling: Some(Ceiling {
+            pct,
+            of: CeilingBase::ProfitTarget,
+            on_reach: OnReach::Pause,
+        }),
+        ..Default::default()
+    };
+    let mut bad = s.clone();
+    bad.throttle.insert(id("g"), ceiling(0));
+    assert!(send(&mut r, Source::Palette, bad).is_err());
+    let mut bad = s.clone();
+    bad.throttle.insert(id("l"), ceiling(28));
+    let e = send(&mut r, Source::Palette, bad).unwrap_err();
+    assert!(e.message.contains("profit target"), "{}", e.message);
+    assert_eq!(r.core.groups()[0], g, "nothing refused was kept");
+
+    // Never from a strategy or the copier.
+    let e = send(
+        &mut r,
+        Source::Strategy(lines_trading::StrategyId(1)),
+        s.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, RejectCode::Strategy);
+    let e = send(&mut r, Source::Copier(CopyGroupId(1)), s.clone()).unwrap_err();
+    assert_eq!(e.code, RejectCode::Copier);
+
+    // No leader: back to a plain group, nothing copied.
+    let off = CopySettings {
+        leader: None,
+        ..s.clone()
+    };
+    assert!(send(&mut r, Source::Palette, off).is_ok());
+    assert!(r.engine.group_id("Copy").is_err());
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("g", nq()), 0);
+}
+
+/// "Pause copying" (a person's, saved with the group): no follower gets new entries, exits
+/// still follow so nothing is stranded; one follower can be paused alone; "Resume copying"
+/// lifts it, and Match leader can then close the gap the pause left.
+#[test]
+fn a_persons_pause_holds_entries_and_lets_exits_through() {
+    use lines_trading::group::CopySettings;
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 1);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (1, 1));
+    let set = |r: &mut Rig, f: &dyn Fn(&mut CopySettings)| {
+        let mut s = CopySettings::of(&r.core.groups()[0]);
+        f(&mut s);
+        r.core.submit(
+            r.now(),
+            Source::Palette,
+            Instant::now(),
+            Command::SetCopy {
+                group: "Copy".into(),
+                settings: s,
+            },
+        );
+        r.pump();
+    };
+    // The whole group paused: the leader adds, nobody follows.
+    set(&mut r, &|s| s.paused = true);
+    assert_eq!(
+        r.status("f").paused.as_deref(),
+        Some(lines_trading::copier::PAUSED_GROUP)
+    );
+    r.leader_market(Side::Buy, 1);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (1, 1));
+    // Exits still follow: the leader closes, both followers close.
+    r.leader_market(Side::Sell, 2);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 0));
+    // One follower paused alone: g copies, f doesn't.
+    set(&mut r, &|s| {
+        s.paused = false;
+        s.paused_followers.insert(id("f"));
+    });
+    assert_eq!(
+        r.status("f").paused.as_deref(),
+        Some(lines_trading::copier::PAUSED_FOLLOWER)
+    );
+    assert_eq!(r.status("g").paused, None);
+    r.leader_market(Side::Buy, 1);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 1));
+    // Match leader won't open while paused.
+    assert!(r.engine.match_leader("Copy", &id("f"), nq()).is_err());
+    // Resumed: Match leader closes the gap.
+    set(&mut r, &|s| s.paused_followers.clear());
+    assert_eq!(r.status("f").paused, None);
+    r.engine.match_leader("Copy", &id("f"), nq()).unwrap();
+    r.pump();
+    r.wait();
+    assert_eq!(r.pos("f", nq()), 1);
+    // A pause names only members: removing f from the group drops its pause.
+    set(&mut r, &|s| {
+        s.paused_followers.insert(id("f"));
+    });
+    r.core.submit(
+        r.now(),
+        Source::Palette,
+        Instant::now(),
+        Command::SetGroupMembers {
+            group: "Copy".into(),
+            members: vec![id("l"), id("g")],
+        },
+    );
+    r.pump();
+    assert!(r.core.groups()[0].paused_followers.is_empty());
+}

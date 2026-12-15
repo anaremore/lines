@@ -46,6 +46,11 @@ use drift::{Drift, DriftView, split};
 use origins::{CopyResult, LeaderCause, OriginRecord};
 use policy::CeilingLevel;
 
+/// Why entries wait while a person paused the whole group ("Pause copying").
+pub const PAUSED_GROUP: &str = "Paused: copying paused for the group";
+/// Why entries wait while a person paused this follower ("Pause copying").
+pub const PAUSED_FOLLOWER: &str = "Paused: copying paused for this account";
+
 /// A follower action's copy-origin id (one per action; [`origins::next_origin`] continues
 /// them after a restart).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -450,6 +455,18 @@ impl CopierEngine {
             .copied()
     }
 
+    /// Whether the follower's copies on the leader's `contract` work or wait for an answer
+    /// (Match leader waits until they end: its answer would count twice).
+    pub fn copies_working(&self, group: &str, follower: &AccountId, contract: ContractKey) -> bool {
+        let Ok(id) = self.group_id(group) else {
+            return false;
+        };
+        let Some(g) = self.groups.get(&id) else {
+            return false;
+        };
+        Self::contracts(g, follower, contract).is_ok_and(|(fc, ..)| self.busy(id, follower, fc))
+    }
+
     /// A follower's drift on the leader's `contract` (unknown while either account isn't
     /// loaded or its venue is down), with the newest failure that may explain it.
     pub fn drift(
@@ -645,6 +662,13 @@ impl CopierEngine {
         f: &Follower,
         date: CivilDate,
     ) -> Option<String> {
+        // A person's pause first: it holds whatever the throttles say.
+        if g.paused {
+            return Some(PAUSED_GROUP.into());
+        }
+        if g.paused_followers.contains(follower) {
+            return Some(PAUSED_FOLLOWER.into());
+        }
         let p = g.throttle.get(follower);
         let ceiling = p.is_some_and(|p| p.consistency_ceiling.is_some());
         let any = ceiling || p.is_some_and(|p| !p.buffer_tiers.is_empty());
