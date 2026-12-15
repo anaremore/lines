@@ -14,6 +14,24 @@ pub enum SizeStep {
     Up,
     /// A typed size: what should be left.
     To(i64),
+    /// − (`up` false) or + from `left`, the size a resize still awaiting the broker asks for:
+    /// quick clicks step on from it (5 → 6 → 7 → 8), never send the same size again.
+    From {
+        up: bool,
+        left: i64,
+    },
+}
+
+impl SizeStep {
+    /// This step taken from `pending`, the size left once a resize still in flight lands (none:
+    /// as asked). A typed size stays as typed.
+    pub fn after(self, pending: Option<i64>) -> SizeStep {
+        match (self, pending) {
+            (SizeStep::Up, Some(left)) => SizeStep::From { up: true, left },
+            (SizeStep::Down, Some(left)) => SizeStep::From { up: false, left },
+            (step, _) => step,
+        }
+    }
 }
 
 /// A piece of the − / size / + control.
@@ -83,26 +101,37 @@ pub fn plan(
         return Err(why.to_owned());
     }
     let left = o.remaining().0;
-    let target = match step {
-        SizeStep::Down => left - 1,
-        SizeStep::Up => left + 1,
-        SizeStep::To(q) => q,
+    let (shown, target) = match step {
+        SizeStep::Down => (left, left - 1),
+        SizeStep::Up => (left, left + 1),
+        SizeStep::To(q) => (left, q),
+        SizeStep::From {
+            up: true,
+            left: from,
+        } => (from, from + 1),
+        SizeStep::From {
+            up: false,
+            left: from,
+        } => (from, from - 1),
     };
     if target < 1 {
-        return Err(format!("{left} left: cancel the order to remove it"));
+        return Err(format!("{shown} left: cancel the order to remove it"));
     }
     // A typed size is for the pair. A step moves the other leg only when the two are equal: one
     // click never takes a larger stop down to a smaller target's size.
     let together = |s: &&Order| match step {
         SizeStep::To(_) => true,
-        SizeStep::Down | SizeStep::Up => s.remaining() == o.remaining(),
+        SizeStep::Down | SizeStep::Up | SizeStep::From { .. } => s.remaining() == o.remaining(),
     };
     let legs =
         std::iter::once(o).chain(sibling.filter(|s| !one_leg && s.is_open()).filter(together));
     let mut commands = Vec::with_capacity(2);
     let mut grows = false;
+    // From a size in flight, even one equal to what the order shows now goes out: it
+    // replaces the size on its way (6 then back to 5 must end at 5).
+    let from_pending = matches!(step, SizeStep::From { .. });
     for leg in legs {
-        if target == leg.remaining().0 {
+        if target == leg.remaining().0 && !from_pending {
             continue;
         }
         if target > leg.remaining().0 {
@@ -210,6 +239,36 @@ mod tests {
         done.state = OrderState::Filled;
         let alone = plan(&stop, Some(&done), false, 4, SizeStep::To(2), false).unwrap();
         assert_eq!(qtys(&alone), vec![(1, 2)]);
+    }
+
+    /// Quick clicks over a broker link: each steps on from the size still in flight, not from
+    /// what the order shows until the broker answers.
+    #[test]
+    fn quick_steps_go_on_from_a_resize_in_flight() {
+        let o = order(1, Role::Single, 5, 0);
+        // Nothing in flight: as asked.
+        assert_eq!(SizeStep::Up.after(None), SizeStep::Up);
+        assert_eq!(SizeStep::To(3).after(Some(7)), SizeStep::To(3));
+        let mut pending = None;
+        for want in [6, 7, 8] {
+            let p = plan(&o, None, false, 0, SizeStep::Up.after(pending), false).unwrap();
+            assert_eq!((qtys(&p), p.grows), (vec![(1, want)], true));
+            pending = Some(want);
+        }
+        // Back down to what it shows: still sent (it replaces the 8 on its way).
+        let p = plan(&o, None, false, 0, SizeStep::Down.after(Some(6)), false).unwrap();
+        assert_eq!((qtys(&p), p.grows), (vec![(1, 5)], false));
+        // Down from 1 in flight says what will be left.
+        let err = plan(&o, None, false, 0, SizeStep::Down.after(Some(1)), false).unwrap_err();
+        assert!(err.starts_with("1 left"), "{err}");
+        // A part-filled order: the size in flight is what's left; the total keeps the fills.
+        let part = order(1, Role::Single, 5, 2);
+        let p = plan(&part, None, false, 0, SizeStep::Up.after(Some(4)), false).unwrap();
+        assert_eq!(qtys(&p), vec![(1, 7)], "2 filled + 5 left");
+        // An exit never past the position, from a size in flight either.
+        let mut stop = order(1, Role::Single, 2, 0);
+        stop.reduce_only = true;
+        assert!(plan(&stop, None, false, 3, SizeStep::Up.after(Some(3)), false).is_err());
     }
 
     #[test]

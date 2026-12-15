@@ -1329,6 +1329,28 @@ pub fn render(
                 let b = (!warnings.is_empty()).then(|| warning_box(t, warnings));
                 match fixed_slot(e, row.label) {
                     // A drag holds the slot at its height, empty too when the warnings go.
+                    // Warnings taller than the slot (one appearing mid-drag, the slot empty at
+                    // the press) float over what is below it, on the panel, rather than be cut
+                    // off: the contrast the drag just crossed is read at once, and nothing
+                    // moves.
+                    Some(slot) if b.is_some() && room > slot.drawn + 0.5 => {
+                        group = group.child(
+                            div()
+                                .flex_none()
+                                .relative()
+                                .h(crate::zoom::ui(slot.drawn))
+                                .child(gpui::deferred(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .occlude()
+                                        .bg(t.panel)
+                                        .children(b),
+                                )),
+                        );
+                    }
                     Some(slot) => {
                         group = group.child(
                             div()

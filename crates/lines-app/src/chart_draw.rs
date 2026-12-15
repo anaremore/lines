@@ -118,6 +118,10 @@ pub struct ChartDrawings {
     measure_drag: Option<MeasureDrag>,
     /// A note being typed at an anchor.
     note: Option<(Anchor, TextEdit)>,
+    /// The placed note whose text `note` is editing (Enter on a selected note, or its menu's
+    /// "Edit text…"): Enter writes it back (one undo step), Esc leaves it as it was. None
+    /// while a new note is typed.
+    note_editing: Option<DrawingId>,
     /// A brush stroke being drawn.
     stroke: Option<Stroke>,
     /// Each tool's style for new drawings (the saved defaults; the restyle keys change them
@@ -179,6 +183,7 @@ impl ChartDrawings {
             quick_at: None,
             measure_drag: None,
             note: None,
+            note_editing: None,
             stroke: None,
             defaults: tool_defaults(),
             editor: None,
@@ -367,7 +372,7 @@ impl ChartDrawings {
 
     /// Whether Enter or Esc has a drawing gesture to act on, so it goes there before a staged
     /// order (`chart_trade::staged_takes_key`): Esc backs out of a tool, a placement, a measure
-    /// or a drag; Enter pins a measure. A selection alone doesn't hold Esc: it stays on screen
+    /// or a drag; Enter pins a measure or edits the selected note. A selection alone doesn't hold Esc: it stays on screen
     /// after the gesture, and the staged order is the more recent thing to back out of.
     pub fn wants(&self, key: &str) -> bool {
         self.typing()
@@ -380,7 +385,9 @@ impl ChartDrawings {
                         || self.measure.is_some()
                         || self.drag.is_some()
                 }
-                "enter" => self.measure.is_some(),
+                // A measure to pin, or a selected note to edit: never a staged order sent by
+                // an Enter meant for the note.
+                "enter" => self.measure.is_some() || self.can_edit_note(),
                 _ => false,
             }
     }
@@ -397,6 +404,7 @@ impl ChartDrawings {
         self.measure_drag = None;
         self.pending = None;
         self.note = None;
+        self.note_editing = None;
         self.stroke = None;
         self.measure = None;
         self.tool = (self.tool != Some(tool)).then_some(tool);
@@ -413,6 +421,7 @@ impl ChartDrawings {
             self.tool = None;
             self.pending = None;
             self.note = None;
+            self.note_editing = None;
             self.stroke = None;
             self.measure = None;
             self.measure_drag = None;
@@ -769,6 +778,7 @@ impl ChartDrawings {
             self.tool = None;
             self.pending = None;
             self.note = None;
+            self.note_editing = None;
         } else if self.confirm_clear {
             self.confirm_clear = false;
         } else if let Some(md) = self.measure_drag.take() {
@@ -867,6 +877,7 @@ impl ChartDrawings {
                 }
                 (1, _) if tool == Tool::Note => {
                     self.note = Some((at, TextEdit::default()));
+                    self.note_editing = None;
                     self.tool = None;
                 }
                 (1, _) => {
@@ -1025,8 +1036,27 @@ impl ChartDrawings {
     }
 
     fn commit_note(&mut self) {
+        let editing = self.note_editing.take();
         if let Some((at, text)) = self.note.take() {
             let text = text.text().trim();
+            // A placed note's new text: written back (one undo step); emptied, the note goes
+            // (Undo brings it back).
+            if let Some(id) = editing {
+                let Some(mut d) = self.data.lock().get(id).cloned() else {
+                    return;
+                };
+                if text.is_empty() {
+                    self.data.change(|s| (s.remove(id), ()));
+                    if self.selected == Some(id) {
+                        self.selected = None;
+                    }
+                } else {
+                    d.text = text.chars().take(MAX_NOTE).collect();
+                    self.data.change(|s| (s.edit(d), ()));
+                    self.selected = Some(id);
+                }
+                return;
+            }
             if !text.is_empty() {
                 let mut d = Drawing::new(Tool::Note, at, at, self.default_style(Tool::Note));
                 d.text = text.chars().take(MAX_NOTE).collect();
@@ -1060,7 +1090,10 @@ impl ChartDrawings {
         if let Some((_, s)) = self.note.as_mut() {
             match key {
                 "enter" => self.commit_note(),
-                "escape" => self.note = None,
+                "escape" => {
+                    self.note = None;
+                    self.note_editing = None;
+                }
                 _ => {
                     s.key(k, MAX_NOTE, |_| true);
                 }
@@ -1070,9 +1103,48 @@ impl ChartDrawings {
         match key {
             "escape" if self.cancel() => Key::Handled,
             "enter" if self.pin_measure() => Key::Handled,
+            "enter" if self.edit_note() => Key::Handled,
             "delete" | "backspace" if self.delete_selected() => Key::Handled,
             _ => Key::Ignored,
         }
+    }
+
+    /// Whether the selection is a placed note the trader can edit (shown, not being typed).
+    pub fn can_edit_note(&self) -> bool {
+        !self.hidden
+            && self.note.is_none()
+            && self.selected.is_some_and(|id| {
+                self.data
+                    .lock()
+                    .get(id)
+                    .is_some_and(|d| d.tool == Tool::Note)
+            })
+    }
+
+    /// Edit the selected note's text: typed in place, at its anchor, with its text so far
+    /// (Enter keeps it, Esc leaves it as it was). False with no note selected.
+    pub fn edit_note(&mut self) -> bool {
+        if !self.can_edit_note() {
+            return false;
+        }
+        let Some(id) = self.selected else {
+            return false;
+        };
+        let Some((at, text)) = self.data.lock().get(id).map(|d| (d.a, d.text.clone())) else {
+            return false;
+        };
+        self.end_quick();
+        self.tool = None;
+        self.pending = None;
+        self.drag = None;
+        self.note = Some((at, TextEdit::new(text)));
+        self.note_editing = Some(id);
+        true
+    }
+
+    /// The placed note being edited (the chart draws the text being typed in its place).
+    pub fn note_editing(&self) -> Option<DrawingId> {
+        self.note_editing.filter(|_| self.note.is_some())
     }
 
     /// Keep the temporary measure as a drawing.
