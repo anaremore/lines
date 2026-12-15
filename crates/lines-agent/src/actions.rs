@@ -37,6 +37,13 @@ pub struct StageOrderArgs {
     pub qty: String,
     pub price: Option<String>,
     pub stop_price: Option<String>,
+    /// Optional bracket stop loss: an exact price (`"7690.00"`) or an offset from the entry
+    /// (`"10pt"`, `"40t"`). With either leg the order goes as one bracket.
+    #[serde(default)]
+    pub stop_loss: Option<String>,
+    /// Optional bracket take profit, as `stop_loss`.
+    #[serde(default)]
+    pub take_profit: Option<String>,
     pub ttl_secs: Option<u64>,
     pub max_drift_ticks: Option<u32>,
 }
@@ -53,6 +60,12 @@ pub struct OrderProposal {
     pub qty: String,
     pub price: Option<String>,
     pub stop_price: Option<String>,
+    /// The bracket's stop loss, resolved to an exact price on the product's tick grid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_loss: Option<String>,
+    /// The bracket's take profit, resolved to an exact price on the product's tick grid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub take_profit: Option<String>,
     pub reference_price: Option<f64>,
     pub max_drift_ticks: u32,
     pub ttl_secs: u64,
@@ -230,6 +243,26 @@ impl ActionProvider for ReadOnlyActionProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_order_args_take_optional_bracket_legs() {
+        let plain: StageOrderArgs = serde_json::from_value(serde_json::json!({
+            "account": "paper", "symbol": "MES", "side": "buy", "kind": "limit",
+            "qty": "1", "price": "7700.00", "stop_price": null,
+            "ttl_secs": null, "max_drift_ticks": null
+        }))
+        .unwrap();
+        assert_eq!((plain.stop_loss, plain.take_profit), (None, None));
+        let bracket: StageOrderArgs = serde_json::from_value(serde_json::json!({
+            "account": "paper", "symbol": "MES", "side": "buy", "kind": "limit",
+            "qty": "1", "price": "7700.00", "stop_price": null,
+            "stop_loss": "10pt", "take_profit": "7710.00",
+            "ttl_secs": null, "max_drift_ticks": null
+        }))
+        .unwrap();
+        assert_eq!(bracket.stop_loss.as_deref(), Some("10pt"));
+        assert_eq!(bracket.take_profit.as_deref(), Some("7710.00"));
+    }
 
     #[tokio::test]
     async fn order_gate_approves_denies_and_expires() {

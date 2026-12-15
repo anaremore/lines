@@ -67,13 +67,16 @@ mod layout;
 mod layout_rec;
 mod legend;
 mod levels_layer;
+mod local_ai;
 mod logs;
 mod menu;
 mod notice;
 mod option_estimate;
 mod order_group_view;
+mod order_intent;
 mod order_resize;
 mod palette_lists;
+mod palette_order;
 mod palette_rank;
 mod pane;
 mod pane_columns;
@@ -2894,7 +2897,14 @@ where
                 agent_endpoint_override,
             );
             agent_runtime.set_paper_acting(settings.settings.agent_paper_trading);
-            if !settings.settings.agent_allowed_products.is_empty() {
+            agent_runtime.set_sizes(
+                settings.settings.agent_max_order_qty,
+                settings.settings.agent_max_position,
+            );
+            if !settings.settings.agent_allowed_products.is_empty()
+                || settings.settings.agent_max_order_qty.is_some()
+                || settings.settings.agent_max_position.is_some()
+            {
                 agent_runtime.set_allowed_products(&settings.settings.agent_allowed_products);
             }
             if agent_enabled && let Err(e) = agent_runtime.set_enabled(true) {

@@ -10,9 +10,8 @@ use lines_feed::catalog;
 use lines_trading::extension::AccountKind;
 use lines_trading::{
     AccountConfig, AccountId, AgentId, AgentLimits, AgentState, BracketSpec, Command, Guardrails,
-    MarketInput,
-    Money, OrderKind, OrderSpec, PaperBroker, PaperConfig, RejectCode, Side, Source, StrategyId,
-    TradingCore,
+    MarketInput, Money, OrderKind, OrderSpec, PaperBroker, PaperConfig, RejectCode, Side, Source,
+    StrategyId, TradingCore,
 };
 
 fn es_contract() -> ContractKey {

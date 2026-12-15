@@ -6168,7 +6168,7 @@ pub fn account_badge(word: &'static str, t: &Theme) -> gpui::Div {
 }
 
 /// The badge chip itself (in menus: not recorded as header text).
-fn badge(word: &'static str, t: &Theme) -> gpui::Div {
+pub(crate) fn badge(word: &'static str, t: &Theme) -> gpui::Div {
     let chip = div()
         .flex_shrink_0()
         .px_1()

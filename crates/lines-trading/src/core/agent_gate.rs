@@ -85,13 +85,21 @@ fn check_bracket_sides(b: &BracketSpec) -> Result<(), Reject> {
         Side::Sell => "sell",
     };
     if !stop_ok {
-        let want = if b.entry.side == Side::Buy { "below" } else { "above" };
+        let want = if b.entry.side == Side::Buy {
+            "below"
+        } else {
+            "above"
+        };
         return Err(deny(format!(
             "bracket stop loss must be {want} the entry price for a {side}"
         )));
     }
     if !target_ok {
-        let want = if b.entry.side == Side::Buy { "above" } else { "below" };
+        let want = if b.entry.side == Side::Buy {
+            "above"
+        } else {
+            "below"
+        };
         return Err(deny(format!(
             "bracket take profit must be {want} the entry price for a {side}"
         )));

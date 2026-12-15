@@ -1222,6 +1222,21 @@ const HOLLOWS: &[&str] = &["Up candles", "Down candles"];
 const PNL: &[&str] = &["Off", "Ticks", "Currency", "Both"];
 const TAG_SIDES: &[&str] = &["Right", "Left"];
 const UNITS: &[&str] = &["Ticks", "Points"];
+/// Agent limits (decision 0040): the core's defaults, up to 100 and 200.
+const AGENT_QTY_DEFAULT: i64 = 1;
+const AGENT_POSITION_DEFAULT: i64 = 2;
+const AGENT_QTY: Kind = Number {
+    min: 1,
+    max: 100,
+    optional: false,
+    unit: "contracts",
+};
+const AGENT_POSITION: Kind = Number {
+    min: 1,
+    max: 200,
+    optional: false,
+    unit: "contracts",
+};
 
 fn pnl_modes() -> [crate::pnl::PnlDisplay; 4] {
     use crate::pnl::PnlDisplay as P;
@@ -1314,6 +1329,78 @@ fn table() -> Vec<Setting> {
                 }),
             ),
             Value::List(Vec::new()),
+        ),
+        with_default(
+            s(
+                "general.agent_max_order_qty",
+                Sec::General,
+                "Agent max order qty",
+                "Largest single order an agent may stage.",
+                Scope::App,
+                Trading,
+                AGENT_QTY,
+                |p, _, _| {
+                    Value::Number(Some(p.app.agent_max_order_qty.unwrap_or(AGENT_QTY_DEFAULT)))
+                },
+                Some(|p, _, v| {
+                    let Value::Number(n) = v else {
+                        return Err("expected a number");
+                    };
+                    let n = check_number(AGENT_QTY, n)?.unwrap_or(AGENT_QTY_DEFAULT);
+                    if n > p.app.agent_max_position.unwrap_or(AGENT_POSITION_DEFAULT) {
+                        return Err("at most the agent max position");
+                    }
+                    p.app.agent_max_order_qty = (n != AGENT_QTY_DEFAULT).then_some(n);
+                    Ok(())
+                }),
+            ),
+            Value::Number(Some(AGENT_QTY_DEFAULT)),
+        ),
+        with_default(
+            s(
+                "general.agent_max_position",
+                Sec::General,
+                "Agent max position",
+                "Largest position an agent may build per contract.",
+                Scope::App,
+                Trading,
+                AGENT_POSITION,
+                |p, _, _| {
+                    Value::Number(Some(
+                        p.app.agent_max_position.unwrap_or(AGENT_POSITION_DEFAULT),
+                    ))
+                },
+                Some(|p, _, v| {
+                    let Value::Number(n) = v else {
+                        return Err("expected a number");
+                    };
+                    let n = check_number(AGENT_POSITION, n)?.unwrap_or(AGENT_POSITION_DEFAULT);
+                    if n < p.app.agent_max_order_qty.unwrap_or(AGENT_QTY_DEFAULT) {
+                        return Err("at least the agent max order qty");
+                    }
+                    p.app.agent_max_position = (n != AGENT_POSITION_DEFAULT).then_some(n);
+                    Ok(())
+                }),
+            ),
+            Value::Number(Some(AGENT_POSITION_DEFAULT)),
+        ),
+        with_default(
+            s(
+                "general.local_ai",
+                Sec::General,
+                "Local AI order parser",
+                "Reads typed orders the grammar can't, on this computer only.",
+                Scope::App,
+                Normal,
+                Choice(&crate::local_ai::LocalAiMode::LABELS),
+                |p, _, _| Value::Choice(p.app.local_ai.index()),
+                Some(|p, _, v| {
+                    let i = want_choice(v, crate::local_ai::LocalAiMode::ALL.len())?;
+                    p.app.local_ai = crate::local_ai::LocalAiMode::ALL[i];
+                    Ok(())
+                }),
+            ),
+            Value::Choice(0),
         ),
         // Appearance.
         with_default(
@@ -2824,10 +2911,12 @@ pub fn loosening(
         },
         // Copying to Sim accounts turned on.
         COPIER_SIM_KEY => matches!((old, new), (Value::Bool(false), Value::Bool(true))),
-        "trading.default_qty" => matches!(
-            (old, new),
-            (Value::Number(Some(a)), Value::Number(Some(b))) if b > a
-        ),
+        "trading.default_qty" | "general.agent_max_order_qty" | "general.agent_max_position" => {
+            matches!(
+                (old, new),
+                (Value::Number(Some(a)), Value::Number(Some(b))) if b > a
+            )
+        }
         // A paper account's largest order raised or removed (decision 0021: raising max size).
         MAX_ORDER_KEY => match (old, new) {
             (Value::Number(Some(a)), Value::Number(Some(b))) => b > a,
@@ -3356,6 +3445,9 @@ const GENERAL: &[Group] = &[group(
         line!("general.agent_access"),
         line!("general.agent_paper_trading"),
         line!("general.agent_allowed_products"),
+        line!("general.agent_max_order_qty"),
+        line!("general.agent_max_position"),
+        line!("general.local_ai"),
     ],
 )];
 const APPEARANCE: &[Group] = &[group(
@@ -3919,6 +4011,9 @@ mod tests {
                 "general.agent_access",
                 "general.agent_paper_trading",
                 "general.agent_allowed_products",
+                "general.agent_max_order_qty",
+                "general.agent_max_position",
+                "general.local_ai",
                 "appearance.light_palette",
                 "appearance.ui_font",
                 "charts.trades",

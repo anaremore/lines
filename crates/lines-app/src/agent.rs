@@ -892,6 +892,36 @@ impl ActionProvider for AppActionProvider {
                 ));
             }
         }
+        // Bracket legs: exact prices on the product's tick grid, on the protective side of the
+        // entry (a market entry's from the touch now), through the Commands menu's resolver.
+        let (stop_loss, take_profit) = if args.stop_loss.is_some() || args.take_profit.is_some() {
+            let market = {
+                let data = store.read();
+                crate::order_intent::Market {
+                    bid: data.book.best_bid().map(|b| b.0).or(data.bid),
+                    ask: data.book.best_ask().map(|a| a.0).or(data.ask),
+                    last: data.last_trade,
+                }
+            };
+            let intent = crate::order_intent::ParsedOrderIntent {
+                symbol: prod.symbol.to_owned(),
+                side: side.to_owned(),
+                kind: kind.clone(),
+                qty: args.qty.clone(),
+                entry_price: match kind.as_str() {
+                    "limit" => args.price.clone(),
+                    "stop" => args.stop_price.clone(),
+                    _ => None,
+                },
+                stop_leg: args.stop_loss.clone(),
+                target_leg: args.take_profit.clone(),
+            };
+            let t = crate::order_intent::resolve(&intent, &prod, contract, market)?;
+            let exact = |p: Option<Price>| p.map(|p| crate::order_intent::exact_decimal(p, &prod));
+            (exact(t.stop), exact(t.target))
+        } else {
+            (None, None)
+        };
         let ttl_secs = args
             .ttl_secs
             .unwrap_or(DEFAULT_ORDER_TTL_SECS)
@@ -905,8 +935,15 @@ impl ActionProvider for AppActionProvider {
             "stop" => format!("STP @ {}", args.stop_price.as_deref().unwrap_or("")),
             _ => kind.clone(),
         };
+        let mut legs = String::new();
+        if let Some(sl) = &stop_loss {
+            legs.push_str(&format!(" · SL {sl}"));
+        }
+        if let Some(tp) = &take_profit {
+            legs.push_str(&format!(" · TP {tp}"));
+        }
         let summary = format!(
-            "{} {} {} {} on {} [{}]",
+            "{} {} {} {}{legs} on {} [{}]",
             side.to_uppercase(),
             qty_str,
             contract_label,
@@ -924,6 +961,8 @@ impl ActionProvider for AppActionProvider {
             qty: qty_str,
             price: args.price.clone(),
             stop_price: args.stop_price.clone(),
+            stop_loss,
+            take_profit,
             reference_price: ref_price,
             max_drift_ticks,
             ttl_secs,
@@ -934,10 +973,18 @@ impl ActionProvider for AppActionProvider {
     fn prepare_action(&self, proposal: &ActionProposal) -> Result<String, String> {
         match proposal {
             ActionProposal::PlaceOrder(p) => Ok(format!(
-                "{} {} {} [{}]",
+                "{} {} {}{}{} [{}]",
                 p.side.to_uppercase(),
                 p.qty,
                 p.contract,
+                p.stop_loss
+                    .as_deref()
+                    .map(|v| format!(" · SL {v}"))
+                    .unwrap_or_default(),
+                p.take_profit
+                    .as_deref()
+                    .map(|v| format!(" · TP {v}"))
+                    .unwrap_or_default(),
                 p.account_badge
             )),
             ActionProposal::CancelOrder { account, order_id } => {
@@ -1030,16 +1077,31 @@ impl ActionProvider for AppActionProvider {
                     }
                     other => return Err(format!("unsupported order kind '{other}'")),
                 };
-                let cmd_id = self.trading_handle.submit(
-                    TradeSource::Agent(AgentId(1)),
-                    TradeCommand::PlaceOrder(OrderSpec {
-                        account: AccountId::new(&p.account),
-                        contract,
-                        side,
-                        qty,
-                        kind,
-                    }),
-                );
+                let leg = |v: &Option<String>| {
+                    v.as_deref()
+                        .map(|v| crate::order_intent::parse_price(v, &prod))
+                        .transpose()
+                };
+                let (stop_loss, take_profit) = (leg(&p.stop_loss)?, leg(&p.take_profit)?);
+                let entry = OrderSpec {
+                    account: AccountId::new(&p.account),
+                    contract,
+                    side,
+                    qty,
+                    kind,
+                };
+                let command = if stop_loss.is_some() || take_profit.is_some() {
+                    TradeCommand::PlaceBracket(lines_trading::BracketSpec {
+                        entry,
+                        take_profit,
+                        stop_loss,
+                    })
+                } else {
+                    TradeCommand::PlaceOrder(entry)
+                };
+                let cmd_id = self
+                    .trading_handle
+                    .submit(TradeSource::Agent(AgentId(1)), command);
                 Ok(serde_json::json!({
                     "submitted": true,
                     "command_id": cmd_id.0,
@@ -1047,7 +1109,9 @@ impl ActionProvider for AppActionProvider {
                     "contract": p.contract,
                     "side": p.side,
                     "qty": p.qty,
-                    "kind": p.kind
+                    "kind": p.kind,
+                    "stop_loss": p.stop_loss,
+                    "take_profit": p.take_profit
                 }))
             }
             ActionProposal::CancelOrder { account, order_id } => {
@@ -1125,6 +1189,8 @@ pub struct AgentRuntime {
     control: Arc<ControlLayer>,
     paper_acting: Arc<AtomicBool>,
     allowed_products: Arc<RwLock<Vec<ProductId>>>,
+    /// Settings' agent max order qty and max position (absent: the core's defaults).
+    sizes: RwLock<(Option<i64>, Option<i64>)>,
     trading_handle: TradingHandle,
     strategies: Arc<RwLock<Option<Arc<dyn StrategySource>>>>,
     workspace: Arc<RwLock<WorkspaceSummary>>,
@@ -1186,6 +1252,7 @@ impl AgentRuntime {
             control,
             paper_acting,
             allowed_products,
+            sizes: RwLock::new((None, None)),
             trading_handle,
             strategies: strategies_slot,
             workspace: workspace_slot,
@@ -1225,6 +1292,8 @@ impl AgentRuntime {
         }
     }
 
+    /// Allowed products changed (Settings › General): sent with the configured sizes, so a
+    /// change here never resets them.
     pub fn set_allowed_products(&self, symbols: &[String]) {
         let ids: Vec<ProductId> = symbols
             .iter()
@@ -1233,11 +1302,34 @@ impl AgentRuntime {
         *self
             .allowed_products
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = ids.clone();
-        let limits = AgentLimits {
-            allowed_products: ids,
-            ..AgentLimits::default()
-        };
+            .unwrap_or_else(|e| e.into_inner()) = ids;
+        self.send_limits();
+    }
+
+    /// The agent's largest order and position (Settings › General; absent: the core's
+    /// defaults). Kept here and sent with every limits change.
+    pub fn set_sizes(&self, max_order_qty: Option<i64>, max_position: Option<i64>) {
+        *self.sizes.write().unwrap_or_else(|e| e.into_inner()) = (max_order_qty, max_position);
+    }
+
+    /// The limits as configured: allowed products and sizes, the rest the core's defaults.
+    pub fn limits(&self) -> AgentLimits {
+        agent_limits(
+            self.allowed_products
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            *self.sizes.read().unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Send the configured limits to the core (a human's change: `Origin::Manual`).
+    fn send_limits(&self) {
+        let limits = self.limits();
+        if let Err(e) = limits.validate() {
+            tracing::warn!(error = %e, "agent limits not sent");
+            return;
+        }
         let _ = self.trading_handle.submit(
             TradeSource::Palette,
             TradeCommand::SetAgentLimits { limits },
@@ -1316,6 +1408,28 @@ impl AgentRuntime {
             rt.set_allowed_products(symbols);
         }
     }
+
+    pub fn apply_limits(cx: &mut App, max_order_qty: Option<i64>, max_position: Option<i64>) {
+        if let Some(rt) = cx.try_global::<AgentRuntime>() {
+            rt.set_sizes(max_order_qty, max_position);
+            rt.send_limits();
+        }
+    }
+}
+
+/// [`AgentLimits`] from the settings: `allowed` products and the sizes (absent: the core's
+/// defaults, 1 and 2); everything else the core's fail-closed defaults.
+pub(crate) fn agent_limits(
+    allowed: Vec<ProductId>,
+    (max_order_qty, max_position): (Option<i64>, Option<i64>),
+) -> AgentLimits {
+    let d = AgentLimits::default();
+    AgentLimits {
+        allowed_products: allowed,
+        max_order_qty: max_order_qty.unwrap_or(d.max_order_qty),
+        max_position: max_position.unwrap_or(d.max_position),
+        ..d
+    }
 }
 
 #[cfg(test)]
@@ -1323,6 +1437,21 @@ mod tests {
     use super::*;
     use lines_agent::{ClientKind, PeerInfo, Scope, protocol::Request};
     use serde_json::json;
+
+    /// Settings' sizes ride with every limits change: changing allowed products never resets
+    /// them to the core's defaults, and absent sizes are the defaults.
+    #[test]
+    fn agent_limits_keep_the_configured_sizes() {
+        let l = agent_limits(vec![catalog::MES], (Some(10), Some(20)));
+        assert_eq!(l.allowed_products, vec![catalog::MES]);
+        assert_eq!((l.max_order_qty, l.max_position), (10, 20));
+        assert_eq!(l.validate(), Ok(()));
+        let d = agent_limits(Vec::new(), (None, None));
+        assert_eq!(d, AgentLimits::default());
+        // Rebuilt after an allowed-products change from the same sizes: unchanged.
+        let again = agent_limits(vec![catalog::MES, catalog::ES], (Some(10), Some(20)));
+        assert_eq!((again.max_order_qty, again.max_position), (10, 20));
+    }
 
     #[test]
     fn fmt_qty_formats_futures_and_fractional_crypto() {
