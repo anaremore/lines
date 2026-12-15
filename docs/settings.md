@@ -83,7 +83,7 @@ Every Settings row shows a brief description, always (at most 60 characters; own
 
 ## Groups
 
-- **Account groups**: Groups of paper accounts to act on at once; each account keeps its own prop rules, risk limits and guardrails. New group, members (a box per paper account), Rename and Delete group (its accounts are untouched). "+ New paper account…" adds one: a name, a starting balance and prop rules (a preset sets the balance to its account size). Groups and accounts are kept in the paper trading file, not in settings.json.
+- **Account groups**: Groups of accounts to act on at once, paper and broker venues' alike; each account keeps its own prop rules, risk limits and guardrails. New group, members (a box per account, with its kind; a member whose broker isn't connected now stays, dimmed, as "name · not connected"), Rename and Delete group (its accounts are untouched). "+ New paper account…" adds one: a name, a starting balance and prop rules (a preset sets the balance to its account size). Groups and accounts are kept in the paper trading file, not in settings.json.
 
 ## Connections
 

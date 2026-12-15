@@ -145,8 +145,9 @@ pub struct PaneTrade {
     /// the first member, for what is one account's: bracket presets, the rule strip's
     /// settings). `None`: one account.
     pub group: Option<(String, Vec<AccountId>)>,
-    /// Group commands sent from here, waiting for their per-member results.
-    group_sent: Vec<(lines_trading::CommandId, GroupAct, Instant)>,
+    /// Group commands sent from here, waiting for their per-member results, with the words
+    /// last said for one (a split group's answer comes again when a late venue answers).
+    group_sent: Vec<(lines_trading::CommandId, GroupAct, Instant, Option<String>)>,
     /// A stack's move sent from here (`move_stack`): each order's modify and account, waiting
     /// for every answer to say how it went ("Moved 1 of 2 · …").
     stack_sent: Vec<StackSent>,
@@ -179,7 +180,12 @@ pub fn group_words(
         let _ = write!(out, " · {group}");
     }
     let mut others = 0;
-    for m in results {
+    // Members whose outcome isn't known yet are named first: never lost in "N more".
+    let pending_first = results
+        .iter()
+        .filter(|m| m.pending)
+        .chain(results.iter().filter(|m| !m.pending));
+    for m in pending_first {
         let why = match &m.result {
             // Not known yet (a venue that hasn't answered): never a refusal, never "nothing".
             _ if m.pending => crate::trading::NO_ANSWER.to_owned(),
@@ -351,7 +357,7 @@ impl PaneTrade {
 
     /// A group command sent from this pane: its result is said when it comes.
     pub fn group_sent(&mut self, id: lines_trading::CommandId, act: GroupAct) {
-        self.group_sent.push((id, act, Instant::now()));
+        self.group_sent.push((id, act, Instant::now(), None));
     }
 
     /// The pane's group as the core has it now: members followed; a group deleted (or
@@ -433,14 +439,19 @@ impl PaneTrade {
                 .unwrap_or_else(|| id.0.clone())
         };
         let mut said = None;
-        self.group_sent.retain(|(id, act, at)| {
+        self.group_sent.retain_mut(|(id, act, at, last)| {
             // An answer the cache no longer keeps (the pane hidden a long while): dropped.
             if at.elapsed() > GROUP_ANSWER_WAIT {
                 return false;
             }
             if let Some((group, results)) = c.group_result(*id) {
-                said = Some((false, group_words(*act, group, results, name)));
-                return false;
+                let words = group_words(*act, group, results, name);
+                if last.as_deref() != Some(words.as_str()) {
+                    said = Some((false, words.clone()));
+                    *last = Some(words);
+                }
+                // A venue that hasn't answered yet: kept, so its late answer is said too.
+                return results.iter().any(|m| m.pending);
             }
             match c.result(*id) {
                 Some(Err(r)) => {
@@ -2142,10 +2153,31 @@ fn group_data(
 ) {
     let member_name = |a: &AccountId| t.account(a).map_or_else(|| a.0.clone(), |i| i.name);
     data.account_name = format!("Group: {name} ({})", members.len());
-    // Its most real member's kind: a group may span paper and venues (never understated).
-    data.badge = crate::footer::group_word(members.iter().map(|m| t.account(m).map(|a| a.badge)));
-    data.read_only = None;
-    data.venue = None;
+    {
+        let list = t.account_list();
+        let list = list.read().unwrap_or_else(|e| e.into_inner());
+        let info = |m: &AccountId| list.iter().find(|a| &a.id == m);
+        // Its most real member's kind: a group may span paper and venues (never understated).
+        data.badge = crate::footer::group_word(members.iter().map(|m| info(m).map(|a| a.badge)));
+        data.read_only = None;
+        // The first member whose venue needs attention (not connected, stale, disconnected),
+        // by name: the group trades on, without that member.
+        data.venue = members.iter().find_map(|m| match info(m) {
+            None => Some((
+                format!("{} {}", m.0, crate::groups_view::NOT_CONNECTED),
+                true,
+            )),
+            Some(a) if a.read_only.as_deref() == Some(crate::trading::NOT_LISTED) => Some((
+                format!("{} {}", a.name, crate::groups_view::NOT_CONNECTED),
+                true,
+            )),
+            Some(a) => a
+                .venue
+                .and_then(|v| venue_words(t, v))
+                .filter(|(_, warn)| *warn)
+                .map(|(w, _)| (format!("{}: {w}", a.name), true)),
+        });
+    }
     data.rules.clear();
     data.guard = None;
     data.position = None;
@@ -6836,11 +6868,16 @@ mod tests {
         // A venue that hasn't answered: said as such, never "nothing open" or a refusal.
         let mut unknown = m("v", Ok(vec![]));
         unknown.pending = true;
-        let mixed = [m("a", Ok(vec![OrderId(1)])), unknown];
+        let mixed = [m("a", Ok(vec![OrderId(1)])), unknown.clone()];
         assert_eq!(
             group_words(GroupAct::Flatten, "Copy", &mixed, name),
             "Flattened 1 of 2 · Copy · V: no answer from the venue yet"
         );
+        // Named first, never lost in "N more".
+        let mut late = many.clone();
+        late.push(unknown);
+        let w = group_words(GroupAct::Place, "G", &late, name);
+        assert!(w.starts_with("Placed on 0 of 6 · G · V: no answer"), "{w}");
     }
 
     /// On a group, new orders become one per member and Flatten / Cancel all the group's; a

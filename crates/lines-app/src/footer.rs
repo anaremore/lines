@@ -489,8 +489,15 @@ pub(crate) fn accounts(
                     });
                     return match members {
                         Some(m) => {
+                            // One read of the list for every member (no copy per member).
+                            let list = trading.map(|t| t.account_list());
+                            let list = list
+                                .as_ref()
+                                .map(|l| l.read().unwrap_or_else(|e| e.into_inner()));
                             Some(group_word(m.iter().map(|m| {
-                                trading.and_then(|t| t.account(m)).map(|a| a.badge)
+                                list.as_ref()
+                                    .and_then(|l| l.iter().find(|a| &a.id == m))
+                                    .map(|a| a.badge)
                             })))
                         }
                         // Not known this instant (the cache busy): paper only while no broker
