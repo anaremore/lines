@@ -273,10 +273,11 @@ fn rec(origin: u64, day: u8, result: CopyResult, reason: Option<&str>) -> Origin
     }
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("lines-copier-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir.join("copier").join("origins.jsonl")
+/// A scratch folder (removed when dropped) and the journal's path in it.
+fn scratch(name: &str) -> (lines_core::scratch::Scratch, std::path::PathBuf) {
+    let dir = lines_core::scratch::Scratch::new(name);
+    let path = dir.join("copier").join("origins.jsonl");
+    (dir, path)
 }
 
 #[test]
@@ -294,7 +295,7 @@ fn origin_records_have_the_briefs_shape() {
 /// refused and left as it is.
 #[test]
 fn the_origin_journal_survives_a_torn_tail_and_refuses_newer_versions() {
-    let path = scratch("torn");
+    let (_dir, path) = scratch("copier-torn");
     {
         let (mut s, l) = OriginStore::open(path.clone()).unwrap();
         assert_eq!(l.records, vec![]);
@@ -330,14 +331,13 @@ fn the_origin_journal_survives_a_torn_tail_and_refuses_newer_versions() {
     std::fs::write(&path, &newer).unwrap();
     assert!(OriginStore::open(path.clone()).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), newer);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
 
 /// Pruning keeps the newest 30 trade dates, rewritten through a temporary file, and appending
 /// carries on after it.
 #[test]
 fn pruning_keeps_the_newest_trade_dates() {
-    let path = scratch("prune");
+    let (_dir, path) = scratch("copier-prune");
     let (mut s, _) = OriginStore::open(path.clone()).unwrap();
     let base = d(1);
     let recs: Vec<OriginRecord> = (0..40u64)
@@ -359,5 +359,4 @@ fn pruning_keeps_the_newest_trade_dates() {
     assert_eq!(l.records[0].date, base.add_days(10));
     assert!(!path.with_extension("jsonl.tmp").exists());
     drop(s);
-    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
