@@ -11,7 +11,18 @@
 //!
 //! Typing a symbol (or Ctrl+K) opens the symbol picker, as on the chart. A slim header row names
 //! the columns (time, price, size, side); its dividers resize them (drag, double-click to fit)
-//! and right-clicking it shows or hides them (`crate::pane_columns`).
+//! and right-clicking it shows or hides them (`crate::pane_columns`). The time sits beside the
+//! price, right-aligned in the column that takes the leftover width: no gap between them.
+//!
+//! - **Sweeps** (on unless turned off): prints of one millisecond with the same known aggressor
+//!   are one row of their total size, at the price the sweep reached (`lines_core::RowRule`), so a
+//!   50 lot through twenty-five resting 2s reads, and highlights, as the 50 it was.
+//! - **The header's `large ≥ N ▾`** is a field: its list sets the large-print size, a least
+//!   size below which rows are left out (`min ≥ N` then shows beside it), and sweeps on or off.
+//! - **Scrollback:** the wheel goes back through the ring (8,192 prints). The rows then hold
+//!   still as prints arrive, under a `SCROLLBACK · N newer (Home / Live)` bar in the warning
+//!   color, so a paused tape never reads as live (`docs/design.md` §7); Home, a press on the bar,
+//!   or the wheel back to the top goes live again.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -21,8 +32,8 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Styled,
     Window, canvas, div, fill, point, prelude::*, px, size,
 };
-use lines_core::tape::write_tape_time;
-use lines_core::{Aggressor, FixedStr, Print, Product, Qty};
+use lines_core::tape::{RowRule, TapeRow, write_tape_time};
+use lines_core::{Aggressor, FixedStr, Product, Qty};
 use lines_feed::catalog::Target;
 use lines_feed::store::ChartStore;
 
@@ -82,7 +93,22 @@ pub struct TapeView {
     product: Product,
     large: Qty,
     custom_large: Option<Qty>,
-    prints: Vec<Print>,
+    /// The rows in view (capacity [`MAX_ROWS`]: filling never allocates).
+    prints: Vec<TapeRow>,
+    /// How prints become rows: sweeps combined, the least size shown.
+    rule: RowRule,
+    /// Scrollback: prints back from the newest when it began (`back`), and the ring's count of
+    /// prints then (`anchor`): the rows hold still as prints arrive. `None`: live.
+    anchor: Option<u64>,
+    back: usize,
+    /// Prints back from the newest, as last painted (0: live).
+    skip: usize,
+    wheel: crate::popover::WheelCarry,
+    /// The header field's list (large print, least size, sweeps) is open.
+    list_open: bool,
+    /// The scrollback bar's bottom, as last painted (window y; 0: none): a press there goes
+    /// live.
+    banner_bottom: f32,
     glyphs: Glyphs,
     /// Column widths and visibility, and this frame's layout.
     cols: Columns,
@@ -132,12 +158,21 @@ impl Pane for TapeView {
     fn set_feed(&mut self, feed: PaneFeed, cx: &mut Context<Self>) {
         self.picker.close();
         self.store = feed.store().clone();
-        self.product = self.store.read().product.clone();
+        let product = self.store.read().product.clone();
+        // A large-print size is in the last product's units too: another product starts on its
+        // own default.
+        if product.symbol != self.product.symbol {
+            self.custom_large = None;
+        }
+        self.product = product;
         self.large = self
             .custom_large
             .unwrap_or_else(|| default_large_print(&self.product));
         self.feed = feed;
         self.prints.clear();
+        self.go_live();
+        // A least size is in the last product's units: it doesn't carry over.
+        self.rule.min_qty = Qty(0);
         self.seen_revision = u64::MAX;
         cx.notify();
     }
@@ -174,6 +209,13 @@ impl TapeView {
             custom_large: opts.large_print,
             product,
             prints: Vec::with_capacity(MAX_ROWS),
+            rule: RowRule::default(),
+            anchor: None,
+            back: 0,
+            skip: 0,
+            wheel: crate::popover::WheelCarry::default(),
+            list_open: false,
+            banner_bottom: 0.0,
             glyphs: Glyphs::new(TEXT_PX),
             cols: Columns::new(Table::Tape),
             bounds: Bounds::default(),
@@ -205,6 +247,217 @@ impl TapeView {
         &self.cols
     }
 
+    /// Back to the newest prints, following them.
+    fn go_live(&mut self) {
+        self.anchor = None;
+        self.back = 0;
+        self.skip = 0;
+    }
+
+    /// The wheel: back through the ring a row a notch, or toward the newest; at the newest it
+    /// is live again.
+    fn on_wheel(&mut self, ev: &gpui::ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_open() {
+            return;
+        }
+        let n = match ev.delta {
+            gpui::ScrollDelta::Lines(l) => self.wheel.lines(l.y),
+            gpui::ScrollDelta::Pixels(p) => self.wheel.pixels(f(p.y), row_h()),
+        };
+        if n == 0 {
+            return;
+        }
+        let Some(d) = self.store.try_read() else {
+            return;
+        };
+        // From where the rows are now, prints that came since the last paint included.
+        let skip = self.skip_now(d.tape.pushed(), d.tape.len());
+        let to = if n > 0 {
+            skip + d.tape.prints_older(skip, self.rule, n as usize)
+        } else {
+            skip - d.tape.prints_newer(skip, self.rule, n.unsigned_abs())
+        }
+        .min(d.tape.len().saturating_sub(1));
+        let pushed = d.tape.pushed();
+        drop(d);
+        if to == 0 {
+            self.go_live();
+        } else {
+            self.anchor = Some(pushed);
+            self.back = to;
+            self.skip = to;
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// How many prints the rows start back from: the scroll plus every print since it, so the
+    /// rows hold still as prints arrive. Live: 0.
+    fn skip_now(&self, pushed: u64, len: usize) -> usize {
+        match self.anchor {
+            Some(a) => (self.back as u64)
+                .saturating_add(pushed.saturating_sub(a))
+                .min(len.saturating_sub(1) as u64) as usize,
+            None => 0,
+        }
+    }
+
+    /// Open or close the header field's list.
+    fn toggle_list(&mut self, cx: &mut Context<Self>) {
+        if self.list_open {
+            return self.close_list(cx);
+        }
+        self.list_open = true;
+        crate::popover::opened(
+            cx,
+            crate::popover::Kind::Menu,
+            |v: &mut Self, cx| v.close_list(cx),
+            |v: &Self| v.list_open,
+        );
+        cx.notify();
+    }
+
+    fn close_list(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.list_open) {
+            crate::popover::closed(cx, crate::popover::Kind::Menu);
+            cx.notify();
+        }
+    }
+
+    /// The large-print size (`None`: the product's default). Saved with the pane.
+    fn set_large(&mut self, q: Option<Qty>) {
+        self.custom_large = q;
+        self.large = q.unwrap_or_else(|| default_large_print(&self.product));
+    }
+
+    /// The header field's list: the large-print size, the least size shown, sweeps.
+    fn list(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.list_open {
+            return None;
+        }
+        let t = self.theme;
+        let unit = default_large_print(&self.product).0;
+        let qf = self.product.qty;
+        let row_h = crate::zoom::ui(22.0);
+        let words = |q: i64| {
+            let mut s = FixedStr::<32>::new();
+            let _ = qf.write(Qty(q), &mut s);
+            s.as_str().to_owned()
+        };
+        let section = |title: &'static str| {
+            div()
+                .px_2()
+                .pt(crate::zoom::ui(4.0))
+                .pb(crate::zoom::ui(2.0))
+                .text_size(crate::zoom::ui(11.0))
+                .text_color(t.text_dim)
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(title)
+        };
+        let row = |id: gpui::SharedString, on: bool, label: String| {
+            div()
+                .id(id)
+                .h(row_h)
+                .flex_none()
+                .px_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .text_color(t.text_main)
+                .when(on, |d| d.border_l_2().border_color(t.accent))
+                .hover(move |d| d.bg(t.ghost_hover))
+                .child(
+                    div()
+                        .w(crate::zoom::ui(12.0))
+                        .child(if on { "✓" } else { "" }),
+                )
+                .child(label)
+        };
+        let default = default_large_print(&self.product);
+        let mut list = div()
+            .id("tape-list")
+            .block_mouse_except_scroll()
+            .w(crate::zoom::ui(200.0))
+            .flex()
+            .flex_col()
+            .py_1()
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.accent)
+            .rounded_sm()
+            .text_size(crate::zoom::ui(12.0))
+            .child(section("Large print"));
+        for m in [1, 2, 5, 10, 25] {
+            let q = Qty(unit * m);
+            let label = if q == default {
+                format!("≥ {} (default)", words(q.0))
+            } else {
+                format!("≥ {}", words(q.0))
+            };
+            list = list.child(
+                row(format!("tape-large-{m}").into(), self.large == q, label).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.set_large((q != default).then_some(q));
+                        this.close_list(cx);
+                    }),
+                ),
+            );
+        }
+        list = list.child(section("Show sizes"));
+        for m in [0, 2, 5, 10] {
+            let q = Qty(if m == 0 {
+                0
+            } else {
+                unit * m / if unit > 1 { 10 } else { 1 }
+            });
+            let label = if m == 0 {
+                "All".to_owned()
+            } else {
+                format!("≥ {} only", words(q.0))
+            };
+            list = list.child(
+                row(
+                    format!("tape-min-{m}").into(),
+                    self.rule.min_qty == q,
+                    label,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.rule.min_qty = q;
+                        this.go_live();
+                        this.close_list(cx);
+                    }),
+                ),
+            );
+        }
+        list = list
+            .child(div().my_1().h(crate::zoom::ui(1.0)).bg(t.axis_line))
+            .child(
+                row(
+                    "tape-sweeps".into(),
+                    self.rule.sweeps,
+                    "Combine sweeps".to_owned(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.rule.sweeps = !this.rule.sweeps;
+                        this.go_live();
+                        this.close_list(cx);
+                    }),
+                ),
+            );
+        Some(list.into_any_element())
+    }
+
     /// A window position in table coordinates (from the header row's top-left).
     fn table_xy(&self, p: Point<Pixels>) -> (f32, f32) {
         (f(p.x - self.bounds.origin.x), f(p.y - self.bounds.origin.y))
@@ -214,6 +467,16 @@ impl TapeView {
         self.focus.focus(window, cx);
         if self.picker.close() {
             cx.notify();
+        }
+        // The scrollback bar: back to live.
+        if self.anchor.is_some()
+            && f(ev.position.y) >= f(self.bounds.origin.y) + header_row_h()
+            && f(ev.position.y) < self.banner_bottom
+        {
+            self.go_live();
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
         let (x, y) = self.table_xy(ev.position);
         match self.cols.hit(x, y, ev.click_count) {
@@ -266,6 +529,17 @@ impl TapeView {
         }
         let k = &ev.keystroke;
         let m = k.modifiers;
+        if self.list_open && k.key == "escape" {
+            self.close_list(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !self.picker.is_open() && k.key == "home" && self.anchor.is_some() {
+            self.go_live();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.picker.is_open() {
             let today = pane::today(self.frozen, &self.store);
             let outcome = self
@@ -317,13 +591,18 @@ impl TapeView {
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         self.common.paints += 1;
         self.bounds = bounds;
-        let rows = (((f(bounds.size.height) - header_row_h()) / row_h()).floor() as usize)
+        let mut rows = (((f(bounds.size.height) - header_row_h()) / row_h()).floor() as usize)
             .clamp(1, MAX_ROWS);
         if let Some(d) = self.store.try_read() {
-            self.prints.clear();
-            for p in d.tape.iter_newest().take(rows) {
-                self.prints.push(*p); // within capacity: no allocation
+            // Scrolled back: the rows hold still as prints arrive (they're counted as newer).
+            self.skip = self.skip_now(d.tape.pushed(), d.tape.len());
+            // The bar takes the first row's place.
+            if self.skip > 0 {
+                rows = rows.saturating_sub(1).max(1);
             }
+            // Within capacity: no allocation.
+            d.tape
+                .rows_into(self.skip, self.rule, rows, &mut self.prints);
         }
         self.draw(bounds, rows, window, cx);
         pane::paint_stale_veil(&self.store, bounds, &self.theme, window);
@@ -347,13 +626,13 @@ impl TapeView {
         self.cols.name_zone(
             self.prints
                 .first()
-                .map_or_else(lines_feed::now_utc, |p| p.time),
+                .map_or_else(lines_feed::now_utc, |p| p.print.time),
         );
         self.cols
             .measure_headers(&mut self.glyphs, &t, pad(), window);
         let n = self.prints.len().min(rows);
         for i in 0..n {
-            let p = self.prints[i];
+            let p = self.prints[i].print;
             s.clear();
             let _ = write_tape_time(p.time, &zone, &mut s);
             let tw = self.glyphs.width(s.as_str(), t.text_dim, false, window);
@@ -378,7 +657,8 @@ impl TapeView {
             &t,
             bounds,
             pad(),
-            &[true, false, false, false],
+            // The time beside the price, as its cells are (no gap between them).
+            &[false, false, false, false],
             window,
             cx,
         );
@@ -389,11 +669,44 @@ impl TapeView {
             cell(TapeCol::Size),
             cell(TapeCol::Side),
         );
-        let oy = top + header_row_h();
+        let mut oy = top + header_row_h();
         let body = Bounds::new(point(px(ox), px(oy)), size(px(w), px(h - header_row_h())));
-        if self.prints.is_empty() {
+        self.banner_bottom = 0.0;
+        if self.skip > 0 {
+            // Paused: never looks live (`docs/design.md` §7).
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox), px(oy)), size(px(w), px(row_h()))),
+                t.warn,
+            ));
+            s.clear();
+            let _ = write!(s, "SCROLLBACK · {} newer (Home / Live)", self.skip);
+            let fits = self.glyphs.width(s.as_str(), t.on_warn, true, window) + 2.0 * pad() <= w;
+            if !fits {
+                s.clear();
+                let _ = write!(s, "SCROLLBACK · {} newer", self.skip);
+            }
             self.glyphs.paint(
-                "no trades yet",
+                s.as_str(),
+                ox + pad(),
+                oy,
+                row_h(),
+                t.on_warn,
+                true,
+                window,
+                cx,
+            );
+            oy += row_h();
+            self.banner_bottom = oy;
+        }
+        if self.prints.is_empty() {
+            // Filtered to nothing is not "no trades": it says which.
+            let empty = if self.rule.min_qty.0 > 0 {
+                "no prints at this size"
+            } else {
+                "no trades yet"
+            };
+            self.glyphs.paint(
+                empty,
                 ox + pad(),
                 oy + 4.0,
                 row_h(),
@@ -405,7 +718,7 @@ impl TapeView {
             return;
         }
         for i in 0..n {
-            let p = self.prints[i];
+            let p = self.prints[i].print;
             let y = oy + i as f32 * row_h();
             let large = p.qty >= self.large;
             if large {
@@ -419,12 +732,13 @@ impl TapeView {
                 Some(Aggressor::Sell) => (t.down, "▼"),
                 None => (t.text_main, "·"),
             };
-            if let Some((x, _)) = time {
+            if let Some((x, cw)) = time {
                 s.clear();
                 let _ = write_tape_time(p.time, &zone, &mut s);
-                self.glyphs.paint(
+                // Right-aligned: beside the price however wide the column is.
+                self.glyphs.paint_right(
                     s.as_str(),
-                    x + pad(),
+                    x + cw - pad(),
                     y,
                     row_h(),
                     t.text_dim,
@@ -483,7 +797,7 @@ impl TapeView {
         self.cols.paint_rules(&t, body, window);
     }
 
-    fn header(&self, window: &Window, cx: &App) -> impl IntoElement {
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let mut left = String::with_capacity(48);
         let mut word = None;
@@ -506,7 +820,13 @@ impl TapeView {
         if let Some(n) = pane::adopted_note(&self.feed) {
             let _ = write!(right, "{n}  ·  ");
         }
-        let _ = write!(right, "large ≥ {q}");
+        // The least size shown, when there is one: a filtered tape says so.
+        if self.rule.min_qty.0 > 0 {
+            let mut m = FixedStr::<32>::new();
+            let _ = self.product.qty.write(self.rule.min_qty, &mut m);
+            let _ = write!(right, "min ≥ {m}  ·  ");
+        }
+        let _ = write!(right, "large ≥ {q} ▾");
         // A narrow header drops the source tag first; the contract and words never.
         let tw = pane::text_px(window, crate::zoom::ui(12.0));
         // A narrow pane shows only ⋯, so its header keeps only that gutter free.
@@ -616,8 +936,33 @@ impl TapeView {
                             }))
                             .children(pane::stale_badge(&self.store, &t)),
                     )
-                    // Whole or not at all, never cut to a bare "l…".
-                    .child(pane::whole_or_none(right, t.text_dim, true)),
+                    // Whole or not at all, never cut to a bare "l…". A field: its list sets the
+                    // large-print size, the least size shown and sweeps.
+                    .child(
+                        crate::dropdown::dropdown(
+                            div()
+                                .id("tape-field")
+                                .flex()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .rounded_sm()
+                                .when(self.list_open, |d| d.bg(t.element_selected))
+                                .hover(move |d| d.bg(t.element_hover))
+                                .child(pane::whole_or_none(right, t.text_dim, true))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_list(cx);
+                                    }),
+                                ),
+                            self.list(cx),
+                        )
+                        .on_dismiss(Box::new(cx.listener(
+                            |this: &mut Self, _: &MouseDownEvent, _, cx| this.close_list(cx),
+                        )))
+                        .lint_trigger("large ≥"),
+                    ),
             )
     }
 }
@@ -675,10 +1020,12 @@ impl Render for TapeView {
             .child(self.header(window, cx))
             .child(
                 div()
+                    .id("tape-body")
                     .relative()
                     .flex_1()
                     .size_full()
                     .track_focus(&self.focus)
+                    .on_scroll(cx.listener(Self::on_wheel))
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))

@@ -738,3 +738,76 @@ fn a_sell_through_flat_is_refused_in_the_cores_words() {
     r.send(command(account(), flat, Side::Sell, 1, Price(100), false));
     assert_eq!(r.position(flat), -1);
 }
+
+/// Sizes past the DOM's presets: Shift+Up/Down step on (15, 25, 50 contracts), and down again
+/// to 1; a typed size takes digits only, 1 to the most.
+#[test]
+fn sizes_step_past_ten_and_type_whole() {
+    assert_eq!(step_size(10, true), 15);
+    assert_eq!(step_size(15, true), 20);
+    assert_eq!(step_size(4, true), 5, "a typed size rejoins the steps");
+    assert_eq!(step_size(100, true), 150);
+    assert_eq!(step_size(MAX_SIZE, true), MAX_SIZE);
+    assert_eq!(step_size(150, false), 100);
+    assert_eq!(step_size(130, false), 100);
+    assert_eq!(step_size(15, false), 10);
+    assert_eq!(step_size(1, false), 1);
+    assert_eq!(type_size("", '2').as_deref(), Some("2"));
+    assert_eq!(type_size("2", '5').as_deref(), Some("25"));
+    assert_eq!(type_size("", '0'), None, "no leading zero");
+    assert_eq!(type_size("2", 'x'), None);
+    assert_eq!(type_size("1234", '5'), None, "four digits at most");
+    assert_eq!(typed_size("25"), Some(25));
+    assert_eq!(typed_size(""), None);
+    assert_eq!(typed_size("0"), None);
+    // A refused digit or point is still the size's: never typed into the price.
+    for c in ['5', '0', '.', ','] {
+        assert!(size_keeps(c));
+    }
+    assert!(!size_keeps('x') && !size_keeps(' '));
+}
+
+/// A press that would send while a size is being typed sets that size and doesn't send: the
+/// ticket read `2▏`, so an order at the old size would be a surprise.
+#[test]
+fn a_send_while_typing_a_size_only_sets_it() {
+    assert_eq!(size_before_send(None), None, "nothing typed: it sends");
+    assert_eq!(size_before_send(Some("2")), Some(Some(2)));
+    assert_eq!(
+        size_before_send(Some("")),
+        Some(None),
+        "empty: unchanged, no send"
+    );
+}
+
+/// Pending, working and partly filled never read alike (`docs/design.md` §3); an order of no
+/// known outcome isn't drawn as working.
+#[test]
+fn order_states_have_their_own_looks() {
+    use lines_trading::OrderState as S;
+    assert_eq!(order_look(&S::Submitted, 0), Some(OrderLook::Pending));
+    assert_eq!(order_look(&S::Acked, 0), Some(OrderLook::Working));
+    assert_eq!(order_look(&S::Working, 0), Some(OrderLook::Working));
+    assert_eq!(order_look(&S::Working, 2), Some(OrderLook::Partial));
+    assert_eq!(order_look(&S::PartiallyFilled, 2), Some(OrderLook::Partial));
+    assert_eq!(order_look(&S::Unresolved, 0), None);
+    assert_eq!(order_look(&S::Filled, 3), None);
+    assert_eq!(order_look(&S::Cancelled, 0), None);
+}
+
+/// The press that brings the window forward never sends with One-click, even when its
+/// activation repainted the pane first; a press a moment later can.
+#[test]
+fn a_press_just_after_activation_is_not_aimed() {
+    let now = Instant::now();
+    assert!(!just_activated(None, now));
+    assert!(just_activated(Some(now), now));
+    assert!(just_activated(
+        Some(now),
+        now + ACTIVATION_GUARD - std::time::Duration::from_millis(1)
+    ));
+    assert!(!just_activated(Some(now), now + ACTIVATION_GUARD));
+    // With the guard on, `click_sends` never sees an aimed pane.
+    let aimed = !just_activated(Some(now), now);
+    assert!(!click_sends(true, aimed, 1));
+}

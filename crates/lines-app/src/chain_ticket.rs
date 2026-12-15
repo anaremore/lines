@@ -26,6 +26,93 @@ pub fn click_sends(one_click: bool, focused: bool, clicks: usize) -> bool {
     one_click && focused && clicks <= 1
 }
 
+/// How long after the window comes forward a press is still the one that brought it: never an
+/// aimed One-click, even when the activation repainted the pane before the press arrived.
+pub const ACTIVATION_GUARD: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Whether a press at `now` came just after the window became active (`at`).
+pub fn just_activated(at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    at.is_some_and(|a| now.saturating_duration_since(a) < ACTIVATION_GUARD)
+}
+
+/// The ticket's sizes: the DOM's presets, then on past them (an option order of 15, 25 or 50
+/// contracts is normal). Shift+Up/Down step through these; a typed size rejoins them.
+pub const SIZE_STEPS: [i64; 13] = [1, 2, 3, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100];
+/// The largest size a step or a typed size reaches (the guard has the real limit).
+pub const MAX_SIZE: i64 = 9999;
+
+/// The next (or previous) size from `q`: [`SIZE_STEPS`], then by 50 past the last.
+pub fn step_size(q: i64, up: bool) -> i64 {
+    let last = SIZE_STEPS[SIZE_STEPS.len() - 1];
+    if up {
+        if q >= last {
+            return (q + 50).min(MAX_SIZE);
+        }
+        SIZE_STEPS.iter().copied().find(|&p| p > q).unwrap_or(last)
+    } else {
+        if q > last {
+            return (q - 50).max(last);
+        }
+        SIZE_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < q)
+            .unwrap_or(SIZE_STEPS[0])
+    }
+}
+
+/// A size being typed, with `c` added: digits only, at most four (`None`: not taken).
+pub fn type_size(typed: &str, c: char) -> Option<String> {
+    (c.is_ascii_digit() && typed.len() < 4 && !(typed.is_empty() && c == '0')).then(|| {
+        let mut s = typed.to_owned();
+        s.push(c);
+        s
+    })
+}
+
+/// Whether a key typed while a size is being typed belongs to the size even when refused (a
+/// fifth digit, a leading zero, a point): it must never reach the limit price.
+pub fn size_keeps(c: char) -> bool {
+    c.is_ascii_digit() || c == '.' || c == ','
+}
+
+/// A typed size, if it is one: 1 to [`MAX_SIZE`].
+pub fn typed_size(typed: &str) -> Option<i64> {
+    crate::dom_trade::parse_qty(typed).filter(|q| *q <= MAX_SIZE)
+}
+
+/// What a press that would send does while a size is being typed: `None`, nothing is being
+/// typed and it sends; `Some(Some(q))`, it only sets `q`; `Some(None)`, it only drops the typing.
+/// Never a send at the old size while the ticket shows the new one.
+pub fn size_before_send(typing: Option<&str>) -> Option<Option<i64>> {
+    typing.map(typed_size)
+}
+
+/// How an order reads on its row and in the strip (`docs/design.md` §3): pending, working and
+/// partially filled never borrow each other's look.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OrderLook {
+    /// Sent, not acknowledged: outlined.
+    Pending,
+    /// Working: filled.
+    Working,
+    /// Partly filled and still working: filled, its words saying how much is left of how many.
+    Partial,
+}
+
+/// The look of an open order in `state` (`None`: not open, or of no known outcome).
+pub fn order_look(state: &lines_trading::OrderState, filled: i64) -> Option<OrderLook> {
+    use lines_trading::OrderState as S;
+    match state {
+        S::Submitted => Some(OrderLook::Pending),
+        S::Acked | S::Working if filled > 0 => Some(OrderLook::Partial),
+        S::Acked | S::Working => Some(OrderLook::Working),
+        S::PartiallyFilled => Some(OrderLook::Partial),
+        S::Filled | S::Cancelled | S::Rejected { .. } | S::Unresolved => None,
+    }
+}
+
 /// Whether a quote is past its expiry's limit: nothing about it can be used (nor shown as live).
 pub fn quote_stale(q: &OptionQuote, contract: ContractKey, now: lines_core::UtcMillis) -> bool {
     now.0 - q.time.0 > lines_trading::risk::option_quote_stale_ms(contract, now)
@@ -632,16 +719,22 @@ fn side_letter(side: Side) -> char {
     }
 }
 
-/// A working order on its row: `S 2 @ 1.60`, `B 1 @ 2.40`.
-pub fn write_order(
+/// An order on its row as its look says: `S 2 @ 1.60`; partly filled, filled of its size as the
+/// DOM writes it (`dom_trade::mark_text`), after what's left: `B 3 2/5 @ 1.60`.
+pub fn write_order_look(
     out: &mut impl std::fmt::Write,
     product: &Product,
     side: Side,
     open: i64,
+    qty: i64,
+    look: OrderLook,
     p: Option<Price>,
 ) -> std::fmt::Result {
     out.write_char(side_letter(side))?;
     write!(out, " {open}")?;
+    if look == OrderLook::Partial && qty > open {
+        write!(out, " {}/{qty}", qty - open)?;
+    }
     if let Some(p) = p {
         out.write_str(" @ ")?;
         product.price.write(p, out)?;
@@ -1101,11 +1194,29 @@ mod tests {
         write_position(&mut s, &p, -1, Some(88.0)).unwrap();
         assert_eq!(s, "-1 @ 0.88");
         s.clear();
-        write_order(&mut s, &p, Side::Sell, 2, Some(Price(160))).unwrap();
+        let w = OrderLook::Working;
+        write_order_look(&mut s, &p, Side::Sell, 2, 2, w, Some(Price(160))).unwrap();
         assert_eq!(s, "S 2 @ 1.60");
         s.clear();
-        write_order(&mut s, &p, Side::Buy, 1, Some(Price(240))).unwrap();
+        write_order_look(&mut s, &p, Side::Buy, 1, 1, w, Some(Price(240))).unwrap();
         assert_eq!(s, "B 1 @ 2.40");
+        // Partly filled: what's left of how many; pending reads as working does, its chip
+        // outlined instead.
+        s.clear();
+        write_order_look(
+            &mut s,
+            &p,
+            Side::Buy,
+            3,
+            5,
+            OrderLook::Partial,
+            Some(Price(160)),
+        )
+        .unwrap();
+        assert_eq!(s, "B 3 2/5 @ 1.60");
+        s.clear();
+        write_order_look(&mut s, &p, Side::Sell, 2, 2, OrderLook::Pending, None).unwrap();
+        assert_eq!(s, "S 2");
         assert_eq!(size_key("SPY"), "SPY options");
         // A position with orders, and the narrow row's mark.
         s.clear();
