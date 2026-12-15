@@ -9,6 +9,12 @@
 //! Re-attach: the "re-attach" header control, Ctrl+Shift+O, the context menu, or closing the
 //! window (a pane is never lost by closing its window). "Dock beside chart" (Ctrl+Shift+B)
 //! moves it next to the chart that last had focus instead.
+//!
+//! A first-class window for its pane: the same one-row safety footer as main windows
+//! (`footer_view`), the pane's own menu (`pane_menu::items`, with Re-attach and Dock beside
+//! chart for the tab's layout rows), its column menu, and the chart's keys (drawings, studies,
+//! links, the P&L display), run through the main window that owns the pane
+//! (`workspace::run_on_pane`) exactly as for a focused pane there.
 
 use anyhow::Result;
 use gpui::{
@@ -19,6 +25,7 @@ use gpui::{
 
 use crate::commands::{self, Command};
 use crate::menu::{Menu, MenuItem, MenuKey};
+use crate::pane_columns::ColumnMenu;
 use crate::theme::Theme;
 use crate::workspace::{
     self, PaneHandle, PaneId, Workspace, dock_beside_chart, header_controls, reattach_pane,
@@ -35,6 +42,8 @@ pub struct PaneWindow {
     /// The size it was opened at (screenshots: a hidden window reports no size).
     opened: (f32, f32),
     menu: Option<Menu>,
+    /// A one-second redraw is scheduled (the footer's REC time).
+    rec_tick: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -43,19 +52,18 @@ pub struct PaneWindow {
 fn command(cmd: Command) -> Option<Command> {
     match cmd {
         Command::PopOut | Command::Reattach => Some(Command::Reattach),
-        Command::DockBesideChart
-        | Command::Menu
-        | Command::Settings
-        | Command::SettingsAt(_) => Some(cmd),
-        // A chart's drawing style editor, and deleting the selected drawing (its menu's
-        // Delete; the rest of the drawing keys: main windows).
-        Command::Draw(
-            crate::commands::DrawCmd::Style
-            | crate::commands::DrawCmd::DeleteSelected
-            // The measure's menu: its parts and Remove.
-            | crate::commands::DrawCmd::MeasurePart(_)
-            | crate::commands::DrawCmd::RemoveMeasure,
-        ) => Some(cmd),
+        Command::DockBesideChart | Command::Menu | Command::Settings | Command::SettingsAt(_) => {
+            Some(cmd)
+        }
+        // A chart's drawings: every tool key (Alt+H/T/Z/N/L/U, Alt+Shift+H/T), Ctrl+Z / Ctrl+Y,
+        // the style editor, the menus' rows.
+        Command::Draw(_) => Some(cmd),
+        // The pane's column menu (a DOM's, tape's, journal's, calendar's header row).
+        Command::Columns(_) => Some(cmd),
+        // A chart's or DOM's own commands, run as for a focused pane in a main window
+        // (`DELEGATED`): studies (Ctrl+I, Ctrl+Shift+I/L/M), the magnet (Ctrl+Shift+G), links
+        // (Ctrl+L), the P&L display (Ctrl+Alt+P), and the pane menu's rows.
+        c if DELEGATED(c) => Some(c),
         // Stop all strategies works from every window (decision 0025's kill switch).
         Command::Strategy(
             crate::commands::StrategyCmd::StopAll
@@ -95,13 +103,62 @@ fn command(cmd: Command) -> Option<Command> {
     }
 }
 
-/// `items` without the rows this window can't run (`command`), and without separators left
-/// at an end or doubled.
+/// The commands a popped-out pane runs through the main window that owns it, as that window
+/// runs them for its focused pane (`workspace::run_on_pane`).
+#[allow(non_snake_case)]
+fn DELEGATED(cmd: Command) -> bool {
+    matches!(
+        cmd,
+        Command::Studies
+            | Command::ToggleStudies
+            | Command::ToggleStudyLabels
+            | Command::CleanChart
+            | Command::ToggleMagnet
+            | Command::ToggleOrderStrip
+            | Command::SeparateStudies
+            | Command::TickBarsContinuous
+            | Command::Timeframe(_)
+            | Command::ToggleLevels
+            | Command::ToggleLevelLabels
+            | Command::LevelLabelPlace(_)
+            | Command::ProfileLabel(_)
+            | Command::CycleLink
+            | Command::SetLink(_)
+            | Command::CyclePnl
+            | Command::SetPnl(_)
+            | Command::DomTrail
+            | Command::DomTrailHalfLife
+            | Command::DomVolume(_)
+    ) || APP_WIDE(cmd)
+}
+
+/// Of [`DELEGATED`], those that act on the app, not on this pane: run by the main window with
+/// its tabs as they are (recording, the footer's links and actions).
+#[allow(non_snake_case)]
+fn APP_WIDE(cmd: Command) -> bool {
+    matches!(
+        cmd,
+        Command::StartRecording
+            | Command::StopRecording
+            | Command::OpenPositions
+            | Command::RestartToUpdate
+            | Command::RollBackUpdate
+    )
+}
+
+/// `items` without the rows this window can't run (`command`), submenus' rows included (a
+/// submenu left with none goes), and without separators left at an end or doubled.
 fn runnable(items: Vec<MenuItem>) -> Vec<MenuItem> {
     let mut out: Vec<MenuItem> = Vec::with_capacity(items.len());
-    for i in items {
+    for mut i in items {
         if i.cmd.is_some_and(|c| command(c).is_none()) {
             continue;
+        }
+        if !i.sub.is_empty() {
+            i.sub = runnable(std::mem::take(&mut i.sub));
+            if !i.sub.iter().any(|r| r.cmd.is_some()) {
+                continue;
+            }
         }
         if i.is_sep() && out.last().is_none_or(MenuItem::is_sep) {
             continue;
@@ -112,6 +169,25 @@ fn runnable(items: Vec<MenuItem>) -> Vec<MenuItem> {
         out.pop();
     }
     out
+}
+
+/// A popped-out pane's menu from its state (`pane_menu::items`): the pane's own rows, the tab's
+/// layout rows (split, show as, hide, close, tabs) left out, and in the Pane submenu Re-attach
+/// and Dock beside chart in Pop out's place.
+fn detached_items(mut m: crate::pane_menu::PaneMenu) -> Vec<MenuItem> {
+    // Rows that act on the tab, not on this pane: never offered here.
+    m.hidden_panes = false;
+    m.detached_panes = false;
+    m.closed_tabs = false;
+    let mut items = crate::pane_menu::items(&m);
+    for i in &mut items {
+        if let Some(at) = i.sub.iter().position(|r| r.cmd == Some(Command::PopOut)) {
+            i.sub[at] = MenuItem::named("Re-attach to its previous spot", Command::Reattach, false);
+            i.sub
+                .insert(at + 1, MenuItem::of(Command::DockBesideChart, false));
+        }
+    }
+    runnable(items)
 }
 
 impl PaneWindow {
@@ -141,6 +217,33 @@ impl PaneWindow {
             cx.notify();
         }));
         subs.push(crate::settings_view::observe_os_appearance(window, cx));
+        // A popover left open here closes when this window deactivates or minimizes.
+        subs.push(cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() {
+                crate::popover::window_deactivated(window.window_handle().window_id(), cx);
+            }
+            cx.notify();
+        }));
+        // The pane's column menu opens here, never on the main window (where it would take
+        // the next press in this one).
+        let on_columns = |this: &mut Self, ev: &ColumnMenu, cx: &mut Context<Self>| {
+            this.open_column_menu(ev.0, cx);
+        };
+        match &handle {
+            PaneHandle::Dom(e) => {
+                subs.push(cx.subscribe(e, move |t, _, ev, cx| on_columns(t, ev, cx)))
+            }
+            PaneHandle::Tape(e) => {
+                subs.push(cx.subscribe(e, move |t, _, ev, cx| on_columns(t, ev, cx)))
+            }
+            PaneHandle::Journal(e) => {
+                subs.push(cx.subscribe(e, move |t, _, ev, cx| on_columns(t, ev, cx)))
+            }
+            PaneHandle::Calendar(e) => {
+                subs.push(cx.subscribe(e, move |t, _, ev, cx| on_columns(t, ev, cx)))
+            }
+            _ => {}
+        }
         handle.set_visible(true, cx);
         handle.focus(window, cx);
         PaneWindow {
@@ -151,6 +254,7 @@ impl PaneWindow {
             placement: workspace::placement(window, cx),
             opened,
             menu: None,
+            rec_tick: false,
             _subs: subs,
         }
     }
@@ -287,6 +391,15 @@ impl PaneWindow {
                     chart.update(cx, |c, cx| c.drawing_command(d, cx));
                 }
             }
+            Some(Command::Columns(c)) => {
+                if let Err(e) = self.handle.column_command(c, cx) {
+                    crate::workspace::notice(e.to_owned(), cx);
+                }
+            }
+            Some(c) if DELEGATED(c) => {
+                let pane = !APP_WIDE(c);
+                cx.defer(move |cx| crate::workspace::run_on_pane(id, c, pane, cx));
+            }
             Some(Command::Study(crate::commands::StudyCmd::Undo)) => {
                 crate::workspace::undo_study(cx);
             }
@@ -343,7 +456,12 @@ impl PaneWindow {
         self.menu = Some(match object {
             Some(o) => Menu::new(at, runnable(crate::pane_menu::object_items(&o))).unselected(),
             None => {
-                let menu = Menu::new(at, self.pane_items(price, cx));
+                let items = match crate::workspace::detached_pane_menu(self.id, price, cx) {
+                    Some(m) => detached_items(m),
+                    // Its tab is gone: what this window can still do.
+                    None => self.pane_items(price, cx),
+                };
+                let menu = Menu::new(at, items);
                 // Never an order on a stray Enter (design.md §6 rule 5).
                 if crate::pane_menu::places_orders(&menu.items) {
                     menu.unselected()
@@ -355,6 +473,50 @@ impl PaneWindow {
         cx.notify();
     }
 
+    /// The column menu of this window's pane (its header row's right click).
+    fn open_column_menu(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(items) = crate::workspace::column_items(&self.handle, cx) else {
+            return;
+        };
+        self.show_menu(Menu::new(at, items), cx);
+    }
+
+    /// Open `menu` as this window's popover (any other closes).
+    fn show_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        crate::popover::opened(
+            cx,
+            crate::popover::Kind::Menu,
+            |this: &mut Self, cx| {
+                if this.menu.take().is_some() {
+                    cx.notify();
+                }
+            },
+            |this: &Self| this.menu.is_some(),
+        );
+        self.menu = Some(menu);
+        cx.notify();
+    }
+
+    /// The footer's ⋯: its folded links, as a menu (a right click elsewhere on it: nothing to
+    /// switch here, the links' switches are the main window's).
+    fn open_footer_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        folded: Option<Vec<(String, Option<Command>)>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folded) = folded else { return };
+        let items: Vec<MenuItem> = folded
+            .into_iter()
+            .map(|(text, cmd)| match cmd {
+                Some(cmd) => MenuItem::named(&text, cmd, false),
+                None => MenuItem::header(&text),
+            })
+            .collect();
+        self.show_menu(Menu::new(at, items), cx);
+    }
+
+    /// The fallback menu (the pane's tab is gone): what this window can still do.
     fn pane_items(&self, price: Option<lines_core::Price>, cx: &Context<Self>) -> Vec<MenuItem> {
         let mut items = Vec::with_capacity(7);
         if let PaneHandle::Chart(chart) = &self.handle {
@@ -440,6 +602,7 @@ impl PaneWindow {
     }
 
     fn on_key_capture(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        crate::popover::note_input_window(window.window_handle().window_id());
         // Flatten and Cancel all always act: an open menu or popover closes and never takes
         // the key (as in main windows).
         let route = commands::key_route(
@@ -526,6 +689,23 @@ impl Render for PaneWindow {
                 cx,
             )
         });
+        // The same one-row footer as main windows: the safety zone is never out of sight.
+        let footer = {
+            let doms = crate::workspace::dom_switches(cx, None);
+            crate::chart_trade::publish_switches(&doms, cx);
+            let rec = crate::footer_view::recording_label(self, cx, |v: &mut Self| &mut v.rec_tick);
+            let (input, _) = crate::footer_view::input(cx, None, rec);
+            crate::footer_view::render(
+                input,
+                &t,
+                window,
+                cx,
+                crate::footer_view::Hooks {
+                    run: |this: &mut Self, cmd, window, cx| this.run(cmd, window, cx),
+                    menu: |this: &mut Self, at, folded, cx| this.open_footer_menu(at, folded, cx),
+                },
+            )
+        };
         let menu: Option<AnyElement> = self.menu.as_ref().map(|m| {
             m.render(
                 &t,
@@ -544,6 +724,10 @@ impl Render for PaneWindow {
             .track_focus(&self.focus)
             // The UI font (`crate::fonts`): every text in the window inherits it.
             .font_family(crate::fonts::ui_family())
+            // Where input lands, before the pane sees it (`popover::note_input_window`).
+            .capture_any_mouse_down(|_, window, _| {
+                crate::popover::note_input_window(window.window_handle().window_id())
+            })
             .capture_key_down(cx.listener(Self::on_key_capture))
             .child(
                 div()
@@ -564,6 +748,7 @@ impl Render for PaneWindow {
                     )
                     .children(controls),
             )
+            .child(footer)
             // A connector's logos strip, as in main windows (`crate::attribution`).
             .children(crate::attribution::strip(
                 &t,
@@ -599,7 +784,9 @@ pub fn open(id: PaneId, handle: PaneHandle, place: Option<&Placement>, cx: &mut 
                 gpui::size(
                     crate::zoom::ui(crate::trade_bar::MIN_DOM_WIDTH),
                     crate::zoom::ui(
-                        crate::trade_bar::MIN_DOM_PANE_H + crate::attribution::min_h_100(),
+                        crate::trade_bar::MIN_DOM_PANE_H
+                            + crate::footer_view::FOOTER_H_100
+                            + crate::attribution::min_h_100(),
                     ),
                 )
             }),
@@ -616,7 +803,11 @@ pub fn open(id: PaneId, handle: PaneHandle, place: Option<&Placement>, cx: &mut 
     let floor = if env.track_visibility && dom {
         (
             crate::zoom::f(crate::trade_bar::MIN_DOM_WIDTH),
-            crate::zoom::f(crate::trade_bar::MIN_DOM_PANE_H + crate::attribution::min_h_100()),
+            crate::zoom::f(
+                crate::trade_bar::MIN_DOM_PANE_H
+                    + crate::footer_view::FOOTER_H_100
+                    + crate::attribution::min_h_100(),
+            ),
         )
     } else {
         (0.0, 0.0)
@@ -675,7 +866,7 @@ pub fn zoom_changed(cx: &mut App) {
             let min = if kind == crate::layout::PaneKind::Dom {
                 (
                     crate::trade_bar::MIN_DOM_WIDTH,
-                    crate::trade_bar::MIN_DOM_PANE_H,
+                    crate::trade_bar::MIN_DOM_PANE_H + crate::footer_view::FOOTER_H_100,
                 )
             } else {
                 (0.0, 0.0)
@@ -777,6 +968,68 @@ mod tests {
         ] {
             let n = object_items(&o).len();
             assert_eq!(runnable(object_items(&o)).len(), n, "{o:?}");
+        }
+    }
+
+    /// A popped-out pane's menu is its own (`pane_menu::items`): every row, in submenus too,
+    /// runs here; Re-attach and Dock beside chart stand in for Pop out; the tab's layout rows
+    /// (split, show as, new tab) are gone, and so is a submenu left with none.
+    #[test]
+    fn a_detached_menu_is_the_pane_menu_with_reattach() {
+        use crate::pane_menu::{DomMenu, PaneMenu};
+        let m = PaneMenu {
+            kind: PaneKind::Dom,
+            link: Some(0),
+            chart: None,
+            dom: Some(DomMenu {
+                trail: false,
+                half_life_ms: 2000,
+                volume: lines_core::VapWindow::Session,
+            }),
+            journal: None,
+            positions: None,
+            pnl: crate::pnl::PnlDisplay::Both,
+            linked_dom: None,
+            linked_tape: Some(false),
+            hidden_panes: true,
+            detached_panes: true,
+            closed_tabs: true,
+            recording: Some(false),
+        };
+        let items = detached_items(m);
+        let mut all: Vec<Command> = Vec::new();
+        for i in &items {
+            all.extend(i.cmd);
+            assert!(
+                i.sub.is_empty() || i.sub.iter().any(|r| r.cmd.is_some()),
+                "{}",
+                i.label
+            );
+            all.extend(i.sub.iter().filter_map(|r| r.cmd));
+        }
+        for c in &all {
+            assert_eq!(
+                command(*c),
+                Some(*c).map(|c| if c == Command::PopOut {
+                    Command::Reattach
+                } else {
+                    c
+                }),
+                "{c:?}"
+            );
+        }
+        assert!(all.contains(&Command::Reattach));
+        assert!(all.contains(&Command::DockBesideChart));
+        assert!(all.contains(&Command::DomTrail), "the DOM's own rows stay");
+        assert!(all.contains(&Command::SetLink(None)), "its link group");
+        for gone in [
+            Command::PopOut,
+            Command::NewTab,
+            Command::ShowHidden,
+            Command::Palette,
+            Command::SetKind(PaneKind::Chart),
+        ] {
+            assert!(!all.contains(&gone), "{gone:?}");
         }
     }
 

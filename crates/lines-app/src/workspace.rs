@@ -68,12 +68,7 @@ const TAB_BAR_H_100: f32 = 28.0;
 fn tab_bar_h() -> f32 {
     crate::zoom::f(TAB_BAR_H_100)
 }
-const FOOTER_H_100: f32 = 22.0;
-/// [`FOOTER_H_100`] at the UI zoom (`crate::zoom`).
-#[inline]
-fn footer_h() -> f32 {
-    crate::zoom::f(FOOTER_H_100)
-}
+use crate::footer_view::{FOOTER_H_100, footer_h};
 /// The shortest window a person can drag to: room for two DOMs stacked. Narrow enough for any
 /// layout that works today (its tab bar's; a popped-out DOM goes down to
 /// `trade_bar::MIN_DOM_WIDTH`).
@@ -150,8 +145,8 @@ pub struct Workspace {
     hidden_links_unknown: Vec<String>,
     /// The footer's safety zone and activity line (`crate::footer::gather`), kept fresh by the
     /// trigger watch: armed DOMs, accounts and feeds change in other windows and tabs.
-    safety: crate::footer::Safety,
-    activity: Option<crate::footer::Activity>,
+    pub(crate) safety: crate::footer::Safety,
+    pub(crate) activity: Option<crate::footer::Activity>,
     /// Each feed's last word, kept for a store busy at the next look (`footer::gather`).
     feed_words: crate::footer::FeedWords,
     pub windows: Vec<WindowHandle<WindowView>>,
@@ -163,19 +158,19 @@ pub struct Workspace {
     last_chart: Option<PaneId>,
     /// What's wrong with a trigger, if anything (`chain_lines::trigger_status`), kept fresh by
     /// `start_trigger_watch`: true when it can't fire.
-    trigger_status: Option<(String, bool)>,
+    pub(crate) trigger_status: Option<(String, bool)>,
     /// Open positions on every listed account, for the footer's `N open` (kept fresh by the
     /// trigger watch, as a position changes with no window redrawing).
-    open_positions: Option<usize>,
+    pub(crate) open_positions: Option<usize>,
     /// The status line's word on updates (`crate::update::status_label`), refreshed with the
     /// trigger status.
-    update_label: Option<(String, bool, Option<Command>)>,
+    pub(crate) update_label: Option<(String, bool, Option<Command>)>,
     /// Problems and refusals shown inline in the footer (`crate::notice`: repeats counted,
     /// refusals expire, problems that need action stay until dismissed).
     pub notices: Notices,
     /// A study just removed from a chart (its legend's ×, Del, its menu, a lower pane's ×):
     /// Undo in the footer for `notice::NOTICE_TTL` (`crate::legend`).
-    study_undo: Option<(crate::legend::Undo, gpui::WeakEntity<ChartView>)>,
+    pub(crate) study_undo: Option<(crate::legend::Undo, gpui::WeakEntity<ChartView>)>,
     /// Show the chart header's performance stats (feed rate, paints/s, paint time): a
     /// workspace preference, off by default.
     pub show_perf_stats: bool,
@@ -418,7 +413,7 @@ impl PaneHandle {
     }
 
     /// A column command on a DOM or time & sales.
-    fn column_command(&self, c: ColumnCmd, cx: &mut App) -> Result<(), &'static str> {
+    pub(crate) fn column_command(&self, c: ColumnCmd, cx: &mut App) -> Result<(), &'static str> {
         match self {
             PaneHandle::Dom(e) => e.update(cx, |v, cx| v.column_command(c, cx)),
             PaneHandle::Tape(e) => e.update(cx, |v, cx| v.column_command(c, cx)),
@@ -934,8 +929,8 @@ pub struct WindowView {
     /// in view.
     /// A one-second re-render is scheduled (the REC time).
     rec_tick: bool,
-    /// Rows the footer took last frame (1 unless an extreme width wrapped its safety zone).
-    footer_rows: usize,
+    /// The open prompt is registered as this window's popover (`popover::Kind::Prompt`).
+    prompt_registered: bool,
     menu: Option<Menu>,
     prompt: Option<Prompt>,
     /// The replay bar, while a replay plays (`crate::replay_bar`).
@@ -962,6 +957,10 @@ impl WindowView {
         subs.push(
             cx.observe_window_activation(window, move |this, window, cx| {
                 this.window_active = frozen || window.is_window_active();
+                // A popover left open behind another window closes (`popover`).
+                if !frozen && !window.is_window_active() {
+                    crate::popover::window_deactivated(window.window_handle().window_id(), cx);
+                }
                 cx.notify();
             }),
         );
@@ -993,7 +992,7 @@ impl WindowView {
             shot_menu: None,
             hover_tab: None,
             rec_tick: false,
-            footer_rows: 1,
+            prompt_registered: false,
             menu: None,
             prompt: None,
             replay_bar: None,
@@ -1292,6 +1291,9 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A pane hidden, popped out or shown moves things: its open popover (the symbol
+        // picker) must not stay registered while it isn't drawn.
+        crate::popover::close_any(cx);
         for (id, s) in changes {
             self.tab_mut().set_state(id, s);
         }
@@ -1361,29 +1363,7 @@ impl WindowView {
     /// never the dot alone, and Stop one click away). While recording the window re-renders once
     /// a second for the time (render, not paint: the bars and books paint as before).
     fn recording_label(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let (status, now) = match crate::recording::fixture() {
-            Some(f) => f,
-            None => (
-                crate::recording::status(&Feeds::registry(cx).stores()),
-                lines_feed::now_utc().0,
-            ),
-        };
-        if !status.active() {
-            return None;
-        }
-        if !self.rec_tick && crate::recording::fixture().is_none() {
-            self.rec_tick = true;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let _ = this.update(cx, |v, cx| {
-                    v.rec_tick = false;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        let label = crate::recording::label(status.since_ms, now);
-        Some(label.as_str().trim_start_matches("REC").trim().to_owned())
+        crate::footer_view::recording_label(self, cx, |v: &mut Self| &mut v.rec_tick)
     }
 
     /// Report a refused action inline (docs/design.md: errors where they happened). It expires
@@ -1500,14 +1480,14 @@ impl WindowView {
         let vs = window.viewport_size();
         let (w, h) = (f32::from(vs.width), f32::from(vs.height));
         // The footer is always there: its safety zone never hides (docs/design.md §3). It is
-        // one row unless an extreme width wraps it (`footer::Fit::rows`).
+        // always one row (`footer_view`), so nothing moves when a notice comes or goes.
         let _ = cx;
         let replay = if self.replay_bar.is_some() {
             crate::replay_bar::bar_h()
         } else {
             0.0
         };
-        let foot = footer_h() * self.footer_rows.max(1) as f32;
+        let foot = footer_h();
         // A connector's logos strip under the footer, only while owed (`crate::attribution`).
         let attribution = crate::attribution::strip_h();
         Rect::new(
@@ -2497,6 +2477,7 @@ impl WindowView {
     }
 
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::popover::close_any(cx);
         let tab = self.tab_mut();
         let focused = tab.focused;
         let Some(i) = tab.layout.index_of(&focused) else {
@@ -2598,10 +2579,21 @@ impl WindowView {
     }
 
     fn set_link(&mut self, link: LinkGroup, my_window: gpui::WindowId, cx: &mut Context<Self>) {
-        let Some(h) = self.tab().focused_handle().cloned() else {
+        let me = self.tab().focused;
+        self.set_pane_link(me, link, my_window, cx);
+    }
+
+    /// Pane `me` (of any tab here, a popped-out one too) joins `link`.
+    fn set_pane_link(
+        &mut self,
+        me: PaneId,
+        link: LinkGroup,
+        my_window: gpui::WindowId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(h) = self.tabs.iter().find_map(|t| t.handle(me)).cloned() else {
             return;
         };
-        let me = self.tab().focused;
         h.set_link(link, cx);
         // Joining a group adopts the group's symbol, so a group always shows one market.
         let Some(g) = link else { return };
@@ -2835,15 +2827,17 @@ impl WindowView {
     /// Open a pane, tab or column menu: any other popover closes (`crate::popover`).
     fn show_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = Some(menu);
+        // The window's one slot, shared with its prompt (`render`): closing shuts both.
         crate::popover::opened(
             cx,
             crate::popover::Kind::Menu,
             |this: &mut Self, cx| {
-                if this.menu.take().is_some() {
+                let prompt = this.prompt.take().is_some();
+                if this.menu.take().is_some() || prompt {
                     cx.notify();
                 }
             },
-            |this: &Self| this.menu.is_some(),
+            |this: &Self| this.menu.is_some() || this.prompt.is_some(),
         );
         cx.notify();
     }
@@ -2871,7 +2865,22 @@ impl WindowView {
             PaneHandle::Chart(chart) => chart.update(cx, |c, _| c.take_menu_price()),
             _ => None,
         };
-        let m = self.pane_menu(&h, price, cx);
+        let link = h.link(cx);
+        let tab = self.tab();
+        let facts = TabFacts {
+            leaves: tab.leaves(cx),
+            hidden: !tab.in_state(PaneState::is_hidden).is_empty(),
+            detached: !tab.in_state(|s| s == PaneState::Detached).is_empty(),
+        };
+        let m = pane_menu_state(
+            &h,
+            link,
+            &facts,
+            tab.focused,
+            Some((self.window_id, &self.tabs)),
+            price,
+            cx,
+        );
         let items = crate::pane_menu::items(&m);
         // A menu that can place an order opens with nothing highlighted (design.md §6 rule 5):
         // a stray Enter never sends one.
@@ -2883,148 +2892,151 @@ impl WindowView {
         };
         self.show_menu(menu, cx);
     }
+}
 
-    /// The focused pane's state, as its menu shows it.
-    fn pane_menu(
-        &self,
-        h: &PaneHandle,
-        price: Option<lines_core::Price>,
-        cx: &mut Context<Self>,
-    ) -> crate::pane_menu::PaneMenu {
-        use crate::pane_menu::{ChartMenu, DomMenu, JournalMenu, PaneMenu, PositionsMenu};
-        let kind = h.kind();
-        let tab = self.tab();
-        let leaves = tab.leaves(cx);
-        let link = h.link(cx);
-        let closed_tabs = !cx.global::<Workspace>().closed_tabs.is_empty();
-        let switches = dom_switches(cx, Some((self.window_id, &self.tabs)));
-        let chart = match h {
-            PaneHandle::Chart(chart) => {
-                let c = chart.read(cx);
-                let orders = c.order_menu(price, chart_trades(c, &switches), cx);
-                let v = c.visibility();
-                let lc = c.levels_config();
-                Some(ChartMenu {
-                    timeframe: c.timeframe(),
-                    on_ticks: c.on_ticks(),
-                    tick_continuous: c.tick_continuous(),
-                    levels: (!c.level_sources().is_empty()).then_some((
-                        !lc.hidden,
-                        !lc.hide_labels,
-                        lc.label_place,
-                    )),
-                    studies_shown: !v.hide_studies,
-                    separate_studies: c.separate_studies(),
-                    volume: c.volume_overlay(),
-                    study_labels_shown: !v.hide_study_labels,
-                    strategy_marks_shown: !c.strategy_marks_hidden(),
-                    trades: c.trades_config(),
-                    clean: v.clean,
-                    order_strip: c.order_strip(),
-                    magnet: c.magnet(),
-                    drawings_shown: !c.drawings_hidden(),
-                    drawing_tools: c.drawing_tools(),
-                    drawing_selected: c.drawing_selected(),
-                    symbol: c.product_symbol().to_string(),
-                    chart_only: tabstate::is_chart_only(&leaves, tab.focused),
-                    orders,
-                })
-            }
-            _ => None,
-        };
-        let dom = match h {
-            PaneHandle::Dom(d) => {
-                let tr = d.read(cx).trail();
-                Some(DomMenu {
-                    trail: tr.enabled(),
-                    half_life_ms: tr.half_life_ms(),
-                    volume: d.read(cx).vap_window(),
-                })
-            }
-            _ => None,
-        };
-        let journal = match h {
-            PaneHandle::Journal(j) => {
-                let v = j.read(cx);
-                let shown = v.filter().cloned();
-                let (what_if, presets) = v.what_if();
-                Some(JournalMenu {
-                    what_if,
-                    presets,
-                    group: v.group(),
-                    all_dates: v.all_dates(),
-                    filter: v.filter_label(),
-                    filters: v
-                        .filter_choices(cx)
-                        .into_iter()
-                        .map(|(f, label)| {
-                            let on = f == shown;
-                            (label, f.as_ref().map_or(0, |f| f.key()), on)
-                        })
-                        .collect(),
-                })
-            }
-            _ => None,
-        };
-        let positions = match h {
-            PaneHandle::Positions(p) => {
-                let v = p.read(cx);
-                Some(PositionsMenu {
-                    list: v.list(),
-                    orders: v.order_count(),
-                })
-            }
-            _ => None,
-        };
-        PaneMenu {
-            kind,
-            link,
-            chart,
-            dom,
-            journal,
-            positions,
-            pnl: pnl_mode(cx),
-            linked_dom: tabstate::kind_shown(&leaves, tab.focused, PaneKind::Dom),
-            linked_tape: tabstate::kind_shown(&leaves, tab.focused, PaneKind::Tape),
-            hidden_panes: !tab.in_state(PaneState::is_hidden).is_empty(),
-            detached_panes: !tab.in_state(|s| s == PaneState::Detached).is_empty(),
-            closed_tabs,
-            recording: {
-                let stores = Feeds::registry(cx).stores();
-                let on = crate::recording::status(&stores).active();
-                (on || stores.iter().any(|s| s.recording.recordable())).then_some(on)
-            },
+/// What a pane's menu reads from its tab.
+struct TabFacts {
+    leaves: HashMap<PaneId, Leaf>,
+    /// The tab has hidden panes, detached panes.
+    hidden: bool,
+    detached: bool,
+}
+
+/// Pane `me`'s (handle `h`, linked to `link`, in a tab with `facts`) state, as its menu shows
+/// it. `own`: the window being updated, with its tabs.
+fn pane_menu_state(
+    h: &PaneHandle,
+    link: LinkGroup,
+    facts: &TabFacts,
+    me: PaneId,
+    own: Option<(gpui::WindowId, &[Tab])>,
+    price: Option<lines_core::Price>,
+    cx: &App,
+) -> crate::pane_menu::PaneMenu {
+    use crate::pane_menu::{ChartMenu, DomMenu, JournalMenu, PaneMenu, PositionsMenu};
+    let kind = h.kind();
+    let leaves = &facts.leaves;
+    let closed_tabs = !cx.global::<Workspace>().closed_tabs.is_empty();
+    let switches = dom_switches(cx, own);
+    let chart = match h {
+        PaneHandle::Chart(chart) => {
+            let c = chart.read(cx);
+            let orders = c.order_menu(price, chart_trades(c, &switches), cx);
+            let v = c.visibility();
+            let lc = c.levels_config();
+            Some(ChartMenu {
+                timeframe: c.timeframe(),
+                on_ticks: c.on_ticks(),
+                tick_continuous: c.tick_continuous(),
+                levels: (!c.level_sources().is_empty()).then_some((
+                    !lc.hidden,
+                    !lc.hide_labels,
+                    lc.label_place,
+                )),
+                studies_shown: !v.hide_studies,
+                separate_studies: c.separate_studies(),
+                volume: c.volume_overlay(),
+                study_labels_shown: !v.hide_study_labels,
+                strategy_marks_shown: !c.strategy_marks_hidden(),
+                trades: c.trades_config(),
+                clean: v.clean,
+                order_strip: c.order_strip(),
+                magnet: c.magnet(),
+                drawings_shown: !c.drawings_hidden(),
+                drawing_tools: c.drawing_tools(),
+                drawing_selected: c.drawing_selected(),
+                symbol: c.product_symbol().to_string(),
+                chart_only: tabstate::is_chart_only(leaves, me),
+                orders,
+            })
         }
+        _ => None,
+    };
+    let dom = match h {
+        PaneHandle::Dom(d) => {
+            let tr = d.read(cx).trail();
+            Some(DomMenu {
+                trail: tr.enabled(),
+                half_life_ms: tr.half_life_ms(),
+                volume: d.read(cx).vap_window(),
+            })
+        }
+        _ => None,
+    };
+    let journal = match h {
+        PaneHandle::Journal(j) => {
+            let v = j.read(cx);
+            let shown = v.filter().cloned();
+            let (what_if, presets) = v.what_if();
+            Some(JournalMenu {
+                what_if,
+                presets,
+                group: v.group(),
+                all_dates: v.all_dates(),
+                filter: v.filter_label(),
+                filters: v
+                    .filter_choices(cx)
+                    .into_iter()
+                    .map(|(f, label)| {
+                        let on = f == shown;
+                        (label, f.as_ref().map_or(0, |f| f.key()), on)
+                    })
+                    .collect(),
+            })
+        }
+        _ => None,
+    };
+    let positions = match h {
+        PaneHandle::Positions(p) => {
+            let v = p.read(cx);
+            Some(PositionsMenu {
+                list: v.list(),
+                orders: v.order_count(),
+            })
+        }
+        _ => None,
+    };
+    PaneMenu {
+        kind,
+        link,
+        chart,
+        dom,
+        journal,
+        positions,
+        pnl: pnl_mode(cx),
+        linked_dom: tabstate::kind_shown(leaves, me, PaneKind::Dom),
+        linked_tape: tabstate::kind_shown(leaves, me, PaneKind::Tape),
+        hidden_panes: facts.hidden,
+        detached_panes: facts.detached,
+        closed_tabs,
+        recording: {
+            let stores = Feeds::registry(cx).stores();
+            let on = crate::recording::status(&stores).active();
+            (on || stores.iter().any(|s| s.recording.recordable())).then_some(on)
+        },
     }
+}
 
+impl WindowView {
     /// A DOM's or tape's column menu (right-click on its header row): show or hide each
-    /// column (the price column always stays), fit them, reset them.
+    /// column (the price column always stays), fit them, reset them. A popped-out pane's opens
+    /// in its own window (`pane_window`), never here.
     fn open_column_menu(&mut self, id: PaneId, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(cols) = self
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.handle(id).is_some() && t.state(id) == PaneState::Detached)
+        {
+            return;
+        }
+        let Some(items) = self
             .tabs
             .iter()
             .find_map(|t| t.handle(id))
-            .and_then(|h| h.columns(cx))
+            .and_then(|h| column_items(h, cx))
         else {
             return;
         };
-        let mut items = Vec::new();
-        for i in 0..cols.set.len() {
-            let Some(col) = cols.column(i) else { continue };
-            let label = if cols.specs()[i].hideable {
-                cols.label(i).to_owned()
-            } else {
-                format!("{} (always shown)", cols.label(i))
-            };
-            items.push(MenuItem::named(
-                &label,
-                Command::Columns(ColumnCmd::Toggle(col)),
-                cols.set.is_shown(i),
-            ));
-        }
-        items.push(MenuItem::sep());
-        items.push(MenuItem::of(Command::Columns(ColumnCmd::AutoFitAll), false));
-        items.push(MenuItem::of(Command::Columns(ColumnCmd::Reset), false));
         self.show_menu(Menu::new(at, items), cx);
     }
 
@@ -3413,6 +3425,7 @@ impl WindowView {
     // ---- input ------------------------------------------------------------------------------
 
     fn on_key_capture(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        crate::popover::note_input_window(window.window_handle().window_id());
         // Flatten, Cancel all and Stop all always act: whatever is open (a menu, a prompt, any
         // popover in any pane or window) closes and never takes the key.
         let route = commands::key_route(
@@ -3612,6 +3625,21 @@ impl WindowView {
         use crate::trade_bar::TradePane;
         let mut on = false;
         let mut feed = None;
+        // Armed strategies and live triggers trade too: a background tab with the strategy
+        // panel, or a chain on a live trigger's account and underlying, reads ON.
+        let safety = &cx.global::<Workspace>().safety;
+        for h in tab.handles() {
+            match h {
+                PaneHandle::Strategies(_) => on |= safety.strategies > 0,
+                PaneHandle::Chain(c) => {
+                    on |= c
+                        .read(cx)
+                        .shows_triggers()
+                        .is_some_and(|k| safety.trigger_keys.contains(&k));
+                }
+                _ => {}
+            }
+        }
         for h in tab.handles() {
             // An unavailable pane's store is a stand-in (`tabstate::tab_feed_badge` gives it no
             // badge: the pane says why).
@@ -3907,72 +3935,22 @@ impl WindowView {
         self.show_menu(Menu::new(at, items), cx);
     }
 
-    /// The window footer (`crate::footer`): safety items on the left, in a fixed order and
-    /// never hidden (shortened when narrow, full words in their tooltips); one activity line in
-    /// the middle; links on the right, folding into ⋯ from the last as the window narrows. A
-    /// right click on a link opens the menu that shows or hides each link.
+    /// The window footer (`crate::footer_view`): safety items on the left, in a fixed order and
+    /// never hidden (shortened, then ellipsized, full words in their tooltips); one quiet line
+    /// in the middle; links on the right, folding into ⋯ from the last as the window narrows.
+    /// Always one row. A right click opens the menu that shows or hides each link.
     fn footer_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use crate::footer::{self, LinkKind, SafetyKind};
+        use crate::footer::{self, LinkKind};
         let t = self.theme;
         let recording = self.recording_label(cx);
-        let ws = cx.global::<Workspace>();
-        let mut safety = ws.safety.clone();
-        safety.recording = recording;
-        // Armed DOMs and the account word from this frame (an arm shows at once).
-        let doms = dom_switches(cx, Some((self.window_id, &self.tabs)));
         // Charts draw their order strip live or dimmed from these (`chart_trade::Switches`).
+        let doms = dom_switches(cx, Some((self.window_id, &self.tabs)));
         crate::chart_trade::publish_switches(&doms, cx);
-        (safety.armed, safety.account) = footer::accounts(&doms, cx);
+        let (mut input, quiet_trigger) =
+            crate::footer_view::input(cx, Some((self.window_id, &self.tabs)), recording);
         let ws = cx.global::<Workspace>();
-        // Notices that need action: reports, a loud update word, a trigger that can't fire.
-        let mut notices: Vec<String> = Vec::new();
-        let first = ws.windows.first().map(|w| w.window_id());
-        let reports = ws.notices.text().filter(|_| first.is_some());
-        notices.extend(reports.clone());
-        // A loud update word's action (roll back) runs from the notice.
-        let update_cmd = ws
-            .update_label
-            .as_ref()
-            .and_then(|(_, loud, cmd)| cmd.filter(|_| *loud));
-        let (restart, update_notice, available) = footer::route_update(ws.update_label.clone());
-        safety.restart = restart;
-        notices.extend(update_notice);
-        let mut quiet_trigger = None;
-        if let Some((text, loud)) = ws.trigger_status.clone() {
-            if loud {
-                notices.push(text);
-            } else {
-                quiet_trigger = Some(text);
-            }
-        }
-        if !notices.is_empty() {
-            safety.notice = Some(notices.join(" · "));
-        }
-        let items = safety.items();
-        let activity = ws.activity.clone().or_else(|| {
-            available.map(|text| footer::Activity {
-                full: format!("↑ {text}"),
-                short: "↑ Update".to_owned(),
-                tip: text,
-            })
-        });
-        // Links: what this tab isn't showing, and where to go.
-        let mut links: Vec<(LinkKind, String, Option<Command>)> = Vec::new();
-        // A study just removed: Undo, first (never hidden by the footer's menu).
-        if let Some((u, _)) = ws
-            .study_undo
-            .as_ref()
-            .filter(|(u, _)| u.live(Instant::now()))
-        {
-            links.push((
-                LinkKind::Undo,
-                format!("{} · Undo", u.text),
-                Some(Command::Study(crate::commands::StudyCmd::Undo)),
-            ));
-        }
-        if let Some(text) = ws.open_positions.and_then(crate::positions::open_label) {
-            links.push((LinkKind::Positions, text, Some(Command::OpenPositions)));
-        }
+        // Links: what this tab isn't showing, and where to go (after Undo and positions).
+        let links = &mut input.links;
         if let Some(tab) = self.tabs.get(self.active) {
             let mut kinds: Vec<&'static str> = Vec::new();
             for id in tab.in_state(PaneState::is_hidden) {
@@ -4025,328 +4003,16 @@ impl WindowView {
         ));
         let hidden = ws.hidden_links.clone();
         links.retain(|(k, _, _)| *k == LinkKind::Undo || !hidden.contains(k));
-        // Fit to the window, measured as drawn (11 px at the zoom).
-        let size = crate::zoom::ui(11.0);
-        // Measured bold: the badge is bold and the safety words semibold; a regular-weight
-        // link measured bold only folds a little early, never overflows.
-        let mut font = crate::fonts::ui();
-        font.weight = FontWeight::BOLD;
-        // Measured once per string this frame (`fit` asks for each many times).
-        let seen: std::cell::RefCell<Vec<(String, f32)>> = Default::default();
-        let measure_text = |s: &str| -> f32 {
-            let run = gpui::TextRun {
-                len: s.len(),
-                font: font.clone(),
-                color: t.text_dim,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window.text_system().shape_line(
-                gpui::SharedString::from(s.to_owned()),
-                size,
-                &[run],
-                None,
-            );
-            f32::from(line.width).ceil()
-        };
-        let measure = |s: &str| -> f32 {
-            if let Some((_, w)) = seen.borrow().iter().find(|(t, _)| t == s) {
-                return *w;
-            }
-            let w = measure_text(s);
-            seen.borrow_mut().push((s.to_owned(), w));
-            w
-        };
-        // Each item's own padding counts as part of its text.
-        let pad = crate::zoom::f(8.0);
-        let padded = |s: &str| {
-            let w = measure(s) + pad;
-            // ⋯ is drawn at least a 20 px target wide.
-            if s == footer::MORE {
-                w.max(crate::zoom::f(20.0))
-            } else {
-                w
-            }
-        };
-        let width = f32::from(window.viewport_size().width) - crate::zoom::f(24.0);
-        let texts: Vec<String> = links.iter().map(|(_, s, _)| s.clone()).collect();
-        let fit = footer::fit(
-            width,
-            &items,
-            activity.as_ref(),
-            &texts,
-            crate::zoom::f(footer::GAP),
-            crate::zoom::get(),
-            &padded,
-        );
-        let item_box = |id: &'static str, tip: &str| {
-            crate::tooltip::tip_div(div().id(id), tip, None, &t)
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .px_1()
-                .whitespace_nowrap()
-        };
-        let wrapped = fit.wrapped;
-        let mut left = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .when(wrapped, |d| d.flex_1().flex_wrap())
-            .gap_x(crate::zoom::ui(footer::GAP))
-            .gap_y(px(0.0));
-        for item in &items {
-            let words = if fit.short_safety {
-                item.short.clone()
-            } else {
-                item.full.clone()
-            };
-            let el = match item.kind {
-                SafetyKind::Account => item_box("footer-account", &item.tip).child(
-                    crate::trade_bar::account_badge(safety.account.unwrap_or("PAPER"), &t),
-                ),
-                SafetyKind::Trading | SafetyKind::Feeds => item_box(
-                    if item.kind == SafetyKind::Trading {
-                        "footer-trading"
-                    } else {
-                        "footer-feeds"
-                    },
-                    &item.tip,
-                )
-                .bg(t.warn)
-                .text_color(t.on_warn)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(words),
-                SafetyKind::Recording => item_box("footer-recording", &item.tip)
-                    .child(
-                        div()
-                            .size(crate::zoom::ui(8.0))
-                            .rounded_full()
-                            .bg(t.recording),
-                    )
-                    .child(
-                        div()
-                            .text_color(t.text_main)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(
-                                words
-                                    .trim_start_matches("● ")
-                                    .trim_end_matches(footer::REC_STOP.0)
-                                    .trim_end_matches(footer::REC_STOP.1)
-                                    .trim_end()
-                                    .to_owned(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("recording-stop")
-                            // At least the 20 px hit target (docs/design.md), within the footer.
-                            .min_h(crate::zoom::ui(20.0))
-                            .flex()
-                            .items_center()
-                            .px_2()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(t.control_edge)
-                            .text_color(t.text_main)
-                            .hover(|s| s.bg(t.element_hover))
-                            .child(if fit.short_safety {
-                                footer::REC_STOP.1
-                            } else {
-                                footer::REC_STOP.0
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    this.run(Command::StopRecording, window, cx);
-                                }),
-                            ),
-                    ),
-                SafetyKind::Restart => item_box("footer-restart", &item.tip)
-                    .text_color(t.text_main)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(t.accent))
-                    .child(words)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.run(Command::RestartToUpdate, window, cx);
-                        }),
-                    ),
-                SafetyKind::Notice => {
-                    let had_reports = reports.is_some();
-                    let acts = had_reports || update_cmd.is_some();
-                    item_box("footer-notice", &item.tip)
-                        .bg(t.warn)
-                        .text_color(t.on_warn)
-                        .when(acts, |d| d.cursor_pointer())
-                        .child(words)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                // A report is dismissed by a click; an update problem's
-                                // action (roll back) runs.
-                                if had_reports {
-                                    cx.global_mut::<Workspace>().notices.clear();
-                                    cx.notify();
-                                } else if let Some(cmd) = update_cmd {
-                                    this.run(cmd, window, cx);
-                                }
-                            }),
-                        )
-                }
-            };
-            left = left.child(el);
-        }
-        // Wrapped (an extreme width): the safety zone takes the footer, ⋯ last in its flow.
-        let rows = fit.rows;
-        let center = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .justify_center()
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .when_some(activity.zip(fit.activity), |d, (a, short)| {
-                d.child(
-                    item_box("footer-activity", &a.tip)
-                        .text_color(t.text_dim)
-                        .child(if short { a.short } else { a.full }),
-                )
-            });
-        let mut right = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(crate::zoom::ui(footer::GAP));
-        for (i, (kind, text, cmd)) in links.iter().enumerate().take(fit.links) {
-            let (kind, cmd) = (*kind, *cmd);
-            right = right.child(
-                div()
-                    .id(("footer-link", i))
-                    .flex_none()
-                    .min_h(crate::zoom::ui(20.0))
-                    .flex()
-                    .items_center()
-                    .px_1()
-                    .text_color(if kind == LinkKind::Layout {
-                        t.text_main
-                    } else {
-                        t.text_dim
-                    })
-                    .when(cmd.is_some(), |d| {
-                        d.cursor_pointer().hover(|s| s.text_color(t.accent))
-                    })
-                    .map(|d| match text.strip_suffix(" · Undo") {
-                        // "Removed VWAP from ES charts · Undo": the action in the accent.
-                        Some(words) if kind == LinkKind::Undo => d
-                            .gap_1()
-                            .text_color(t.text_main)
-                            .child(words.to_owned())
-                            .child(div().text_color(t.text_dim).child("·"))
-                            .child(div().text_color(t.accent).child("Undo")),
-                        _ => d.child(text.clone()),
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if let Some(cmd) = cmd {
-                                this.run(cmd, window, cx);
-                            }
-                            // This window's footer too (its own update is the one running).
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, e: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.open_footer_menu(e.position, None, cx);
-                        }),
-                    ),
-            );
-        }
-        if fit.more {
-            let folded: Vec<(String, Option<Command>)> = links[fit.links..]
-                .iter()
-                .map(|(_, s, c)| (s.clone(), *c))
-                .collect();
-            right = right.child(
-                crate::tooltip::tip_div(div().id("footer-more"), "More", None, &t)
-                    .flex_none()
-                    .min_w(crate::zoom::ui(20.0))
-                    .min_h(crate::zoom::ui(20.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px_1()
-                    .text_color(t.text_main)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(t.accent))
-                    .child(footer::MORE)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, e: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.open_footer_menu(e.position, Some(folded.clone()), cx);
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, e: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.open_footer_menu(e.position, None, cx);
-                        }),
-                    ),
-            );
-        }
-        // Wrapped: the safety flow takes the whole footer, ⋯ last in it, with no empty zones
-        // beside it (their gaps would narrow it and wrap it once more than `fit` counted).
-        let zones = if wrapped {
-            vec![left.child(right).into_any_element()]
-        } else {
-            vec![
-                left.into_any_element(),
-                center.into_any_element(),
-                right.into_any_element(),
-            ]
-        };
-        self.footer_rows = rows;
-        div()
-            .id("footer")
-            .h(px(footer_h() * rows as f32))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .px_3()
-            .gap(crate::zoom::ui(footer::GAP))
-            .overflow_hidden()
-            .text_size(crate::zoom::ui(11.0))
-            .text_color(t.text_dim)
-            .bg(t.panel)
-            .border_t_1()
-            .border_color(t.axis_line)
-            // A right click anywhere on the footer opens its menu (show or hide each link),
-            // so a hidden link always has a way back.
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, _window, cx| {
-                    cx.stop_propagation();
-                    this.open_footer_menu(e.position, None, cx);
-                }),
-            )
-            .children(zones)
-            .into_any_element()
+        crate::footer_view::render(
+            input,
+            &t,
+            window,
+            cx,
+            crate::footer_view::Hooks {
+                run: |this: &mut Self, cmd, window, cx| this.run(cmd, window, cx),
+                menu: |this: &mut Self, at, folded, cx| this.open_footer_menu(at, folded, cx),
+            },
+        )
     }
 
     /// The footer's menu: the folded links (when from ⋯), then a switch per link kind (shown or
@@ -5012,9 +4678,11 @@ impl WindowView {
                 selected,
                 ..
             } => {
-                let mut list = div().flex().flex_col().py_1();
+                let mut list = div().relative().flex().flex_col().py_1();
                 // A window of rows around the selection.
                 let first = selected.saturating_sub(13);
+                // Rows past the window's end: a fade says the list goes on.
+                let more = first + 14 < shown.len();
                 for (i, cmd) in shown.iter().enumerate().skip(first).take(14) {
                     let sel = i == *selected;
                     list = list.child(
@@ -5031,6 +4699,9 @@ impl WindowView {
                             .text_color(t.text_dim)
                             .child("no matching command"),
                     );
+                }
+                if more {
+                    list = list.child(crate::popover::bottom_fade(t.panel));
                 }
                 let input = div()
                     .flex()
@@ -5480,8 +5151,29 @@ impl Render for WindowView {
                 j.update(cx, |j, cx| j.select_trade(&id, cx));
             }
         }
-        // The footer first: its rows set the content's height this frame.
         let footer = self.footer_bar(window, cx);
+        // An open prompt is this window's popover: opening it closes any other (a header list
+        // that would draw over the palette), and another opening closes it (`popover`).
+        if self.prompt.is_some() != self.prompt_registered {
+            self.prompt_registered = self.prompt.is_some();
+            if self.prompt_registered {
+                // The window's one popover slot (`Kind::Menu`): its closer shuts the prompt and
+                // any menu.
+                crate::popover::opened(
+                    cx,
+                    crate::popover::Kind::Menu,
+                    |this: &mut Self, cx| {
+                        let menu = this.menu.take().is_some();
+                        if this.prompt.take().is_some() || menu {
+                            cx.notify();
+                        }
+                    },
+                    |this: &Self| this.prompt.is_some() || this.menu.is_some(),
+                );
+            } else if self.menu.is_none() {
+                crate::popover::closed(cx, crate::popover::Kind::Menu);
+            }
+        }
         let area = self.content_area(window, cx);
         let content = if self.tabs.is_empty() {
             Vec::new()
@@ -5501,6 +5193,10 @@ impl Render for WindowView {
             .track_focus(&self.focus)
             // The UI font (`crate::fonts`): every text in the window inherits it.
             .font_family(crate::fonts::ui_family())
+            // Where input lands, before any pane sees it (`popover::note_input_window`).
+            .capture_any_mouse_down(|_, window, _| {
+                crate::popover::note_input_window(window.window_handle().window_id())
+            })
             .capture_key_down(cx.listener(Self::on_key_capture))
             .on_action(cx.listener(|this, _: &crate::replay_bar::GoTo, _, cx| {
                 this.run_replay(crate::commands::ReplayCmd::GoTo, cx)
@@ -5587,6 +5283,77 @@ pub(crate) fn dom_switches(cx: &App, own: Option<(gpui::WindowId, &[Tab])>) -> V
             )
         })
         .collect()
+}
+
+/// A pane's column menu's rows (`None`: it has no columns): a switch per column (the price
+/// column always shown), then fit and reset. Their `Command::Columns` acts on the pane that
+/// opened it.
+pub(crate) fn column_items(h: &PaneHandle, cx: &App) -> Option<Vec<MenuItem>> {
+    let cols = h.columns(cx)?;
+    let mut items = Vec::new();
+    for i in 0..cols.set.len() {
+        let Some(col) = cols.column(i) else { continue };
+        let label = if cols.specs()[i].hideable {
+            cols.label(i).to_owned()
+        } else {
+            format!("{} (always shown)", cols.label(i))
+        };
+        items.push(MenuItem::named(
+            &label,
+            Command::Columns(ColumnCmd::Toggle(col)),
+            cols.set.is_shown(i),
+        ));
+    }
+    items.push(MenuItem::sep());
+    items.push(MenuItem::of(Command::Columns(ColumnCmd::AutoFitAll), false));
+    items.push(MenuItem::of(Command::Columns(ColumnCmd::Reset), false));
+    Some(items)
+}
+
+/// Every pane that trades on an account, in every window (`own`: the window being updated, with
+/// its tabs), as (account or group, armed): each DOM's switch and whether it is armed; each
+/// chart's and option chain's account (never armed here: a chart trades through a DOM, and a
+/// chain's One-click isn't read from outside it); every listed account for a Positions pane (it
+/// can flatten any). The footer's account word reads them (`footer::accounts`).
+pub(crate) fn trading_panes(
+    cx: &App,
+    own: Option<(gpui::WindowId, &[Tab])>,
+) -> Vec<(Option<lines_trading::AccountId>, bool)> {
+    use crate::trade_bar::TradePane;
+    let mut handles: Vec<PaneHandle> = Vec::new();
+    for w in &cx.global::<Workspace>().windows {
+        if own.is_some_and(|(id, _)| id == w.window_id()) {
+            continue;
+        }
+        if let Ok(wv) = w.read(cx) {
+            handles.extend(wv.tabs.iter().flat_map(|t| t.handles().cloned()));
+        }
+    }
+    if let Some((_, tabs)) = own {
+        handles.extend(tabs.iter().flat_map(|t| t.handles().cloned()));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    let mut positions = false;
+    for h in &handles {
+        match h {
+            PaneHandle::Dom(d) => {
+                let p = d.read(cx).trade_ref();
+                out.push((p.switch_id(), p.arming.is_armed()));
+            }
+            PaneHandle::Chart(c) => out.push((c.read(cx).trade_ref().switch_id(), false)),
+            PaneHandle::Chain(c) => {
+                if let Some((a, _)) = c.read(cx).shows_triggers() {
+                    out.push((Some(a), false));
+                }
+            }
+            PaneHandle::Positions(_) => positions = true,
+            _ => {}
+        }
+    }
+    if positions && let Some(t) = crate::trading::Trading::try_global(cx) {
+        out.extend(t.accounts().into_iter().map(|a| (Some(a.id), false)));
+    }
+    out
 }
 
 /// Whether chart `c` can send orders: a DOM linked to it, on its account and contract, has
@@ -5949,6 +5716,8 @@ pub(crate) fn notice(text: String, cx: &mut App) {
     cx.global_mut::<Workspace>()
         .notices
         .push(text, false, Instant::now());
+    // Every window's footer shows it now (deferred: this may run inside a window's render).
+    cx.defer(notify_windows);
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(crate::notice::NOTICE_TTL + Duration::from_millis(20))
@@ -5962,11 +5731,21 @@ pub(crate) fn notice(text: String, cx: &mut App) {
     .detach();
 }
 
-/// Redraw every main window's own chrome (footer, tab bar); panes repaint only if they changed.
-fn notify_windows(cx: &mut App) {
+/// Redraw every window's own chrome (footer, tab bar), popped-out panes' footers too; panes
+/// repaint only if they changed.
+pub(crate) fn notify_windows(cx: &mut App) {
     for w in cx.global::<Workspace>().windows.clone() {
         let _ = w.update(cx, |_, _, cx| cx.notify());
     }
+    for w in cx.global::<Workspace>().pane_windows.clone() {
+        let _ = w.update(cx, |_, _, cx| cx.notify());
+    }
+}
+
+/// The footer's reports were clicked: they are dismissed (passing notices run out alone).
+pub(crate) fn clear_reports(cx: &mut App) {
+    cx.global_mut::<Workspace>().notices.clear_actions();
+    notify_windows(cx);
 }
 
 /// Write the journal's closed trades as CSV to `<journal>/export-<time>.csv`
@@ -6218,6 +5997,78 @@ fn window_with(id: PaneId, cx: &App) -> Option<WindowHandle<WindowView>> {
 }
 
 /// A detached pane back to its previous spot (its leaf never left the tab).
+/// A popped-out pane's menu state (`pane_menu::items` builds its rows), from the tab it belongs
+/// to. `None`: its tab is gone.
+pub(crate) fn detached_pane_menu(
+    id: PaneId,
+    price: Option<lines_core::Price>,
+    cx: &mut App,
+) -> Option<crate::pane_menu::PaneMenu> {
+    let w = window_with(id, cx)?;
+    // The tab's panes, read first: their links are read with the app.
+    let (h, panes, hidden, detached) = {
+        let wv = w.read(cx).ok()?;
+        let tab = wv.tabs.iter().find(|t| t.handle(id).is_some())?;
+        let panes: Vec<(PaneId, PaneHandle, PaneState)> = tab
+            .panes
+            .iter()
+            .map(|(p, s)| (*p, s.handle.clone(), tab.state(*p)))
+            .collect();
+        (
+            tab.handle(id)?.clone(),
+            panes,
+            !tab.in_state(PaneState::is_hidden).is_empty(),
+            !tab.in_state(|s| s == PaneState::Detached).is_empty(),
+        )
+    };
+    let leaves = panes
+        .into_iter()
+        .map(|(p, handle, state)| {
+            let leaf = Leaf {
+                kind: handle.kind(),
+                link: handle.link(cx),
+                state,
+            };
+            (p, leaf)
+        })
+        .collect();
+    let link = h.link(cx);
+    let facts = TabFacts {
+        leaves,
+        hidden,
+        detached,
+    };
+    Some(pane_menu_state(&h, link, &facts, id, None, price, cx))
+}
+
+/// Run a command for popped-out pane `id` through its main window. `pane`: one of the pane's
+/// own (studies, drawings, timeframe, links), run exactly as that window runs it for its focused
+/// pane: the pane is its tab's focus for the command only (such a command never switches tabs).
+/// Otherwise an app-wide one (recording, open positions, update), run as the window runs it,
+/// with its tabs as they are (it may activate one properly).
+pub(crate) fn run_on_pane(id: PaneId, cmd: Command, pane: bool, cx: &mut App) {
+    let Some(w) = window_with(id, cx) else { return };
+    let _ = w.update(cx, |wv, window, cx| {
+        if !pane {
+            wv.run(cmd, window, cx);
+            return;
+        }
+        let Some(ti) = wv.tabs.iter().position(|t| t.handle(id).is_some()) else {
+            return;
+        };
+        let (active, focused) = (wv.active, wv.tabs[ti].focused);
+        wv.active = ti;
+        wv.tabs[ti].focused = id;
+        wv.run(cmd, window, cx);
+        if let Some(t) = wv.tabs.get_mut(ti)
+            && t.focused == id
+        {
+            t.focused = focused;
+        }
+        wv.active = active.min(wv.tabs.len().saturating_sub(1));
+    });
+}
+
 pub(crate) fn reattach_pane(id: PaneId, cx: &mut App) {
     match window_with(id, cx) {
         Some(w) => {
@@ -6471,16 +6322,16 @@ fn autosave_write(doc: &WorkspaceDoc, cx: &mut App) {
 pub(crate) fn refresh_trigger_status(cx: &mut App) {
     // The footer's feeds and background work first: an unrelated busy lock never skips them.
     let prev = cx.global::<Workspace>().feed_words.clone();
-    let (safety, activity, words) = crate::footer::gather(cx, &prev);
+    let last = cx.global::<Workspace>().safety.clone();
+    let (safety, activity, words) = crate::footer::gather(cx, &prev, &last);
     {
         let ws = cx.global_mut::<Workspace>();
         ws.feed_words = words;
         if ws.safety != safety || ws.activity != activity {
             ws.safety = safety;
             ws.activity = activity;
-            for w in ws.windows.clone() {
-                let _ = w.update(cx, |_, _, cx| cx.notify());
-            }
+            // Every footer, popped-out panes' too.
+            notify_windows(cx);
         }
     }
     // A connector's logos strip (`crate::attribution`): every window, popped-out panes' too.
@@ -6550,9 +6401,7 @@ pub(crate) fn refresh_trigger_status(cx: &mut App) {
         ws.trigger_status = status;
         ws.open_positions = open;
         ws.update_label = update;
-        for w in ws.windows.clone() {
-            let _ = w.update(cx, |_, _, cx| cx.notify());
-        }
+        notify_windows(cx);
     }
 }
 

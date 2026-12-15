@@ -47,6 +47,7 @@ mod feeds;
 mod field_clip;
 mod fonts;
 mod footer;
+mod footer_view;
 mod footprint;
 #[cfg(feature = "screenshot")]
 mod gallery;

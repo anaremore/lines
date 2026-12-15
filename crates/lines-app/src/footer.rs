@@ -1,12 +1,19 @@
 //! The window footer (status line), in three zones (docs/design.md §3, §7):
 //!
 //! - **Safety** (left): what a trader must never miss, in a fixed order, never hidden or
-//!   folded: PAPER, SIM or LIVE as a word; trading on with how many DOMs are armed; feeds that
-//!   aren't live; recording, with its time and Stop; a pending restart to update; a notice that
-//!   needs action. At narrow widths each item shortens its words ("ON 2", "! 1 stale"), never
-//!   drops; the full words are in its tooltip.
+//!   folded: PAPER, SIM or LIVE as a word (from every pane that trades on an account); trading
+//!   on with how many DOMs, strategies and option triggers are armed (Stop all beside it while a
+//!   strategy is); feeds that aren't live; recording, with its time and Stop; a pending restart
+//!   to update; an update problem (its action, roll back, on its own); a notice that needs
+//!   action. At narrow widths each item shortens its words ("ON 2", "! 1 stale"), never drops;
+//!   the full words are in its tooltip.
 //! - **Activity** (center): one line for background work (a data download, a data-folder
-//!   copy), a static glyph and a percent, never a spinner (§2).
+//!   copy), a static glyph and a percent, never a spinner (§2); else a passing confirmation
+//!   ("Recording saved…"), quiet, until it expires.
+//!
+//! The footer is always one row: at an extreme width the safety items keep their order and
+//! shorten to an ellipsis (full words in each tooltip), never wrap, so a notice coming or going
+//! never moves a pane or a DOM row.
 //! - **Links** (right): what the tab isn't showing and where to go ("1 open", "DOM hidden:
 //!   show", "Layout: trading"). They fold into a ⋯ menu from the right as the window narrows,
 //!   and a right click hides one (safety items can't be hidden).
@@ -22,6 +29,8 @@ pub enum SafetyKind {
     Feeds,
     Recording,
     Restart,
+    /// An update problem (roll back): clickable on its own, never folded into a report.
+    Update,
     Notice,
 }
 
@@ -32,12 +41,23 @@ pub struct Safety {
     pub account: Option<&'static str>,
     /// DOMs with trading enabled, hidden ones and other tabs' included.
     pub armed: usize,
+    /// Strategy instances the core reports Armed (they may enter whatever a DOM's switch says).
+    pub strategies: usize,
+    /// Option triggers alive in the core (armed or working an exit).
+    pub triggers: usize,
+    /// The accounts of armed strategies and live triggers, as account words: they count as
+    /// armed for the account word.
+    pub armed_elsewhere: Vec<&'static str>,
+    /// The (account, underlying) of each live trigger: a background tab's chain on one reads ON.
+    pub trigger_keys: Vec<(lines_trading::AccountId, lines_core::ProductId)>,
     /// Feeds that aren't live: (symbol, state word: "reconnecting", "failed", …), each once.
     pub feeds: Vec<(String, &'static str)>,
     /// Recording: its elapsed time ("12:04").
     pub recording: Option<String>,
     /// An update is staged: "Restart to update" (the update's own words, for the tooltip).
     pub restart: Option<String>,
+    /// An update problem that needs action (roll back): its words.
+    pub update: Option<String>,
     /// A notice that needs action (a report, an update problem, an option trigger without its
     /// feed): its full text.
     pub notice: Option<String>,
@@ -73,15 +93,38 @@ impl Safety {
                 extra: if a == "LIVE" { 10.0 } else { 8.0 },
             });
         }
-        if self.armed > 0 {
-            let n = self.armed;
-            let doms = if n == 1 { "DOM" } else { "DOMs" };
+        let total = self.armed + self.strategies + self.triggers;
+        if total > 0 {
+            let plural = |n: usize, one: &str, many: &str| {
+                format!("{n} {}", if n == 1 { one } else { many })
+            };
+            let parts: Vec<String> = [
+                (self.armed, "DOM", "DOMs"),
+                (self.strategies, "strategy", "strategies"),
+                (self.triggers, "trigger", "triggers"),
+            ]
+            .into_iter()
+            .filter(|(n, ..)| *n > 0)
+            .map(|(n, one, many)| plural(n, one, many))
+            .collect();
+            let what = parts.join(" · ");
+            // Stop all, beside it while a strategy is armed: its words measured with it.
+            let stop = self.strategies > 0;
+            let (full, short) = if stop {
+                (
+                    format!("Trading on · {what} {}", STOP_ALL.0),
+                    format!("ON {total} {}", STOP_ALL.1),
+                )
+            } else {
+                (format!("Trading on · {what}"), format!("ON {total}"))
+            };
             v.push(Item {
                 kind: SafetyKind::Trading,
-                full: format!("Trading on · {n} {doms}"),
-                short: format!("ON {n}"),
-                tip: format!("Trading is on in {n} {doms} (every window and tab)"),
-                extra: 0.0,
+                full,
+                short,
+                tip: format!("Trading is on: {what} (every window and tab)"),
+                // The Stop all button's edges and padding.
+                extra: if stop { 22.0 } else { 0.0 },
             });
         }
         if let Some((sym, word)) = self.feeds.first() {
@@ -125,6 +168,15 @@ impl Safety {
                 extra: 0.0,
             });
         }
+        if let Some(u) = &self.update {
+            v.push(Item {
+                kind: SafetyKind::Update,
+                full: format!("! {u}"),
+                short: "! Update".to_owned(),
+                tip: u.clone(),
+                extra: 0.0,
+            });
+        }
         if let Some(n) = &self.notice {
             v.push(Item {
                 kind: SafetyKind::Notice,
@@ -140,6 +192,9 @@ impl Safety {
 
 /// The recording item's Stop button: in full, and short.
 pub const REC_STOP: (&str, &str) = ("Stop recording", "Stop");
+
+/// The trading item's Stop all (strategies) button: in full, and short.
+pub const STOP_ALL: (&str, &str) = ("Stop all", "Stop");
 
 /// A link item. The order is the fold order's reverse: the last folds first.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -248,28 +303,9 @@ pub struct Fit {
     /// The ⋯ menu shows (some links folded).
     pub more: bool,
     /// Even the short safety words don't fit beside the other zones (an extreme width): the
-    /// safety items take the whole footer as one flow, in order, with ⋯ last, wrapping onto
-    /// [`Fit::rows`] rows; nothing is clipped or dropped.
-    pub wrapped: bool,
-    /// Rows the footer takes (more than 1 only when wrapped).
-    pub rows: usize,
-}
-
-/// Lines needed to lay out `widths` (in order) within `width`, `gap` apart: a greedy wrap,
-/// one item at least per line.
-pub fn wrap_rows(widths: &[f32], width: f32, gap: f32) -> usize {
-    let mut rows = 1;
-    let mut x = 0.0f32;
-    for w in widths {
-        let need = if x == 0.0 { *w } else { gap + w };
-        if x > 0.0 && x + need > width {
-            rows += 1;
-            x = *w;
-        } else {
-            x += need;
-        }
-    }
-    rows
+    /// safety items take the whole footer's one row, in order, with ⋯ last, each shortened to
+    /// an ellipsis as needed (full words in its tooltip). The footer never takes a second row.
+    pub squeezed: bool,
 }
 
 /// Fit the footer into `width` (logical px, at the zoom `measure` uses). Links fold first
@@ -323,8 +359,7 @@ pub fn fit(
                 activity: act,
                 links: k,
                 more: k < n,
-                wrapped: false,
-                rows: 1,
+                squeezed: false,
             };
         }
     }
@@ -342,32 +377,51 @@ pub fn fit(
                 activity: act,
                 links: 0,
                 more: n > 0,
-                wrapped: false,
-                rows: 1,
+                squeezed: false,
             };
         }
     }
-    // Too narrow even for that: the safety items in short words wrap onto more rows, in
-    // order, with ⋯ last to reach the links. Nothing is clipped or dropped.
-    let mut widths: Vec<f32> = safety
-        .iter()
-        .map(|i| measure(&i.short) + i.extra * zoom)
-        .collect();
-    if n > 0 {
-        widths.push(measure(MORE));
-    }
+    // Too narrow even for that: the safety items in short words take the one row, in order,
+    // with ⋯ last to reach the links; each shortens to an ellipsis (its tooltip holds the
+    // words). Nothing drops and the footer keeps its height.
     Fit {
         short_safety: true,
         activity: None,
         links: 0,
         more: n > 0,
-        wrapped: true,
-        rows: wrap_rows(&widths, width, gap),
+        squeezed: true,
     }
 }
 
-/// Where the update's word goes: (restart: "Restart to update", its tooltip the label; a
-/// notice that needs action; background news for the activity line). `label` is
+/// Squeezed ([`Fit::squeezed`]): the most room each safety item but the account badge (drawn
+/// whole) may keep, so every item stays on the row with its button: the row's room, less the
+/// badge, the gaps and ⋯, shared out evenly. Never below 0.
+pub fn squeezed_share(
+    width: f32,
+    safety: &[Item<SafetyKind>],
+    more: bool,
+    gap: f32,
+    zoom: f32,
+    measure: &dyn Fn(&str) -> f32,
+) -> f32 {
+    let account = |i: &&Item<SafetyKind>| i.kind == SafetyKind::Account;
+    let k = safety.iter().filter(|i| !account(i)).count();
+    if k == 0 {
+        return 0.0;
+    }
+    let badge: f32 = safety
+        .iter()
+        .filter(account)
+        .map(|i| measure(&i.short) + i.extra * zoom)
+        .sum();
+    let more_w = if more { measure(MORE) + gap } else { 0.0 };
+    let gaps = gap * (safety.len() - 1) as f32;
+    ((width - more_w - badge - gaps) / k as f32).max(0.0)
+}
+
+/// Where the update's word goes: (restart: "Restart to update", its tooltip the label; an
+/// update problem that needs action, its own safety item; background news for the activity
+/// line). `label` is
 /// `update::status_label`'s (text, loud, link).
 pub fn route_update(
     label: Option<(String, bool, Option<crate::commands::Command>)>,
@@ -401,17 +455,21 @@ pub fn feed_word(stale: bool, status: &lines_feed::store::FeedStatus) -> Option<
     crate::pane::status_word(status).filter(|w| *w != "ended")
 }
 
-/// The armed DOM count and the account word, from every DOM's switch (`dom_switches`). The
-/// word is the most real account among the armed DOMs, so an idle LIVE DOM beside an armed
-/// paper one never reads as live trading; with none armed, the most real of all.
+/// The armed DOM count and the account word, from every pane that trades on an account
+/// (`workspace::trading_panes`: each DOM's switch and whether it is armed, each chart's and
+/// chain's account, a Positions pane's every account) and the accounts of armed strategies and
+/// live triggers (`elsewhere`, armed). The word is the most real account among what is armed,
+/// so an idle LIVE DOM beside an armed paper one never reads as live trading; with nothing
+/// armed, the most real of all. A chart-only or chain-only workspace still has its word.
 pub(crate) fn accounts(
-    doms: &[crate::workspace::DomSwitch],
+    panes: &[(Option<lines_trading::AccountId>, bool)],
+    elsewhere: &[&'static str],
     cx: &gpui::App,
 ) -> (usize, Option<&'static str>) {
     let trading = crate::trading::Trading::try_global(cx);
-    let switches: Vec<(Option<Option<&'static str>>, bool)> = doms
+    let mut switches: Vec<(Option<Option<&'static str>>, bool)> = panes
         .iter()
-        .map(|(_, id, _, on)| {
+        .map(|(id, on)| {
             let badge = id.as_ref().map(|id| {
                 // A group holds paper accounts only (its commands go to the paper core).
                 if id.0.starts_with(crate::trade_bar::GROUP_SWITCH) {
@@ -422,7 +480,9 @@ pub(crate) fn accounts(
             (badge, *on)
         })
         .collect();
-    armed_and_word(&switches)
+    let doms = switches.iter().filter(|d| d.1).count();
+    switches.extend(elsewhere.iter().map(|w| (Some(Some(*w)), true)));
+    (doms, armed_and_word(&switches).1)
 }
 
 /// [`accounts`] without the app: each DOM's account (`None`: none chosen; `Some(None)`: a
@@ -447,17 +507,63 @@ pub fn armed_and_word(
     (armed, account)
 }
 
+/// A busy trading cache: the armed strategies and live triggers last counted stand (a busy
+/// lock draws the last frame, never "nothing armed").
+pub fn keep_armed(safety: &mut Safety, last: &Safety) {
+    safety.strategies = last.strategies;
+    safety.triggers = last.triggers;
+    safety.armed_elsewhere = last.armed_elsewhere.clone();
+    safety.trigger_keys = last.trigger_keys.clone();
+}
+
 /// Each feed's last word (`ChartStore::feed_id`, then its label and word, `None` when live).
 pub type FeedWords = Vec<(u64, Option<(String, &'static str)>)>;
 
 /// Gather the safety zone's accounts, armed DOMs and feeds (every window and tab, hidden
 /// panes included), and the activity line's background work. Never waits on a feed: a store
 /// busy this instant keeps its own last word from `prev` (the UI never blocks on a feed).
-/// The rest (recording, restart, notices) comes from the workspace.
-pub(crate) fn gather(cx: &gpui::App, prev: &FeedWords) -> (Safety, Option<Activity>, FeedWords) {
+/// The rest (recording, restart, notices) comes from the workspace. Armed strategies and live
+/// triggers come from a short try of the UI's trading cache: busy this instant, the last
+/// gather's (`last`) stand ([`keep_armed`]), never zero.
+pub(crate) fn gather(
+    cx: &gpui::App,
+    prev: &FeedWords,
+    last: &Safety,
+) -> (Safety, Option<Activity>, FeedWords) {
     let mut safety = Safety::default();
-    let doms = crate::workspace::dom_switches(cx, None);
-    (safety.armed, safety.account) = accounts(&doms, cx);
+    let trading = crate::trading::Trading::try_global(cx);
+    let cache = trading.map(|t| (t, t.cache.try_read()));
+    if let Some((_, None)) = &cache {
+        keep_armed(&mut safety, last);
+    }
+    if let Some((t, Some(st))) = cache {
+        let accounts = t.accounts();
+        let word = |id: &lines_trading::AccountId| {
+            accounts
+                .iter()
+                .find(|a| &a.id == id)
+                .map_or("LIVE", |a| a.badge)
+        };
+        for a in &accounts {
+            let n = st.strategies_armed(&a.id);
+            if n > 0 {
+                safety.strategies += n;
+                safety.armed_elsewhere.push(a.badge);
+            }
+        }
+        for tr in st.triggers() {
+            if tr.state == lines_trading::trigger::TriggerState::Ended {
+                continue;
+            }
+            safety.triggers += 1;
+            safety.armed_elsewhere.push(word(&tr.account));
+            safety
+                .trigger_keys
+                .push((tr.account.clone(), tr.contract.product));
+        }
+    }
+    let panes = crate::workspace::trading_panes(cx, None);
+    (safety.armed, safety.account) = accounts(&panes, &safety.armed_elsewhere, cx);
     let mut words: FeedWords = Vec::new();
     for store in crate::feeds::Feeds::registry(cx).stores() {
         let id = store.feed_id();
@@ -521,7 +627,9 @@ mod tests {
             feeds: vec![("ESZ26".into(), "reconnecting")],
             recording: Some("12:04".into()),
             restart: Some("v0.4.0".into()),
+            update: Some("This version failed to start twice: Roll back to v0.3.13".into()),
             notice: Some("Couldn't save the layout: disk full".into()),
+            ..Default::default()
         }
     }
 
@@ -542,7 +650,7 @@ mod tests {
         let mut sorted = kinds.clone();
         sorted.sort();
         assert_eq!(kinds, sorted, "fixed order");
-        assert_eq!(kinds.len(), 6);
+        assert_eq!(kinds.len(), 7);
         let a = Activity::progress("↓", "Download days", 62, 100);
         // From the widest single item (no width can show less) up.
         let widest = items
@@ -554,24 +662,17 @@ mod tests {
             for w in (widest * zoom).ceil() as usize..=2400 {
                 let w = w as f32;
                 let f = fit(w, &items, Some(&a), &links(), GAP * zoom, zoom, &z);
-                if !f.wrapped {
-                    assert_eq!(f.rows, 1);
+                if !f.squeezed {
                     // One row: everything shown fits; nothing overlaps.
                     let used = width_scaled(&f, &items, Some(&a), &links(), zoom);
                     assert!(used <= w, "{w} at {zoom}: {f:?} needs {used}");
                 } else {
-                    // Wrapped: every row holds its items, in order, nothing else shows.
+                    // Squeezed: the safety items alone, short, in the one row (each ellipsized
+                    // as needed), ⋯ last; nothing else shows.
                     assert!(
-                        f.short_safety && f.activity.is_none() && f.links == 0,
+                        f.short_safety && f.activity.is_none() && f.links == 0 && f.more,
                         "{f:?}"
                     );
-                    let mut widths: Vec<f32> =
-                        items.iter().map(|i| z(&i.short) + i.extra * zoom).collect();
-                    widths.push(z(MORE));
-                    assert_eq!(f.rows, wrap_rows(&widths, w, GAP * zoom));
-                    for x in &widths {
-                        assert!(*x <= w, "an item wider than the row at {w}");
-                    }
                 }
             }
         }
@@ -605,12 +706,110 @@ mod tests {
         safety + act + zone(links) + 2.0 * gap
     }
 
+    /// Squeezing happens only past every other step, and only when the short words really
+    /// don't fit: a width that holds them never squeezes.
     #[test]
-    fn rows_wrap_in_order() {
-        assert_eq!(wrap_rows(&[10.0, 10.0, 10.0], 100.0, 5.0), 1);
-        assert_eq!(wrap_rows(&[10.0, 10.0, 10.0], 25.0, 5.0), 2);
-        assert_eq!(wrap_rows(&[10.0, 10.0, 10.0], 12.0, 5.0), 3);
-        assert_eq!(wrap_rows(&[], 12.0, 5.0), 1);
+    fn squeezed_only_when_short_words_dont_fit() {
+        let items = busy().items();
+        let short_w: f32 = items.iter().map(|i| tw(&i.short) + i.extra).sum::<f32>()
+            + GAP * (items.len() - 1) as f32;
+        let roomy = fit(
+            short_w + 3.0 * GAP + tw(MORE),
+            &items,
+            None,
+            &links(),
+            GAP,
+            1.0,
+            &tw,
+        );
+        assert!(!roomy.squeezed && roomy.short_safety, "{roomy:?}");
+        let tight = fit(short_w / 2.0, &items, None, &links(), GAP, 1.0, &tw);
+        assert!(tight.squeezed && tight.more, "{tight:?}");
+    }
+
+    /// Squeezed, the items' shares plus the badge, the gaps and ⋯ never pass the row, so none
+    /// is pushed out of sight, even in a popped-out DOM at its narrowest.
+    #[test]
+    fn squeezed_items_share_the_row() {
+        let items = busy().items();
+        for width in [60.0, 109.0, 141.0, 184.0, 300.0] {
+            let share = squeezed_share(width, &items, true, GAP, 1.0, &tw);
+            let badge: f32 = items
+                .iter()
+                .filter(|i| i.kind == SafetyKind::Account)
+                .map(|i| tw(&i.short) + i.extra)
+                .sum();
+            let others = items.len() - 1;
+            let used = badge + share * others as f32 + GAP * others as f32 + tw(MORE) + GAP;
+            assert!(
+                share >= 0.0 && (share == 0.0 || used <= width + 0.01),
+                "{width}: {used}"
+            );
+        }
+        assert_eq!(squeezed_share(10.0, &items, true, GAP, 1.0, &tw), 0.0);
+    }
+
+    /// Strategies and triggers count as trading on, with Stop all beside it while a strategy
+    /// is armed; DOMs alone read as before.
+    #[test]
+    fn trading_on_counts_strategies_and_triggers() {
+        let s = Safety {
+            armed: 1,
+            strategies: 2,
+            triggers: 1,
+            ..Default::default()
+        };
+        let t = &s.items()[0];
+        assert_eq!(t.kind, SafetyKind::Trading);
+        assert_eq!(
+            t.full,
+            "Trading on · 1 DOM · 2 strategies · 1 trigger Stop all"
+        );
+        assert_eq!(t.short, "ON 4 Stop");
+        assert!(t.extra > 0.0, "the button's edges are measured");
+        let only = Safety {
+            triggers: 2,
+            ..Default::default()
+        };
+        let t = &only.items()[0];
+        assert_eq!(
+            (t.full.as_str(), t.short.as_str()),
+            ("Trading on · 2 triggers", "ON 2")
+        );
+        assert_eq!(t.extra, 0.0, "no Stop all without a strategy");
+    }
+
+    /// A busy trading cache keeps last second's armed strategies and triggers (and the accounts
+    /// they put in the word): the safety zone never flickers to "nothing armed".
+    #[test]
+    fn a_busy_cache_keeps_the_armed_counts() {
+        let last = Safety {
+            strategies: 1,
+            triggers: 2,
+            armed_elsewhere: vec!["LIVE", "PAPER", "PAPER"],
+            trigger_keys: vec![(
+                lines_trading::AccountId("a".into()),
+                lines_core::ProductId(1),
+            )],
+            ..Default::default()
+        };
+        let mut now = Safety::default();
+        keep_armed(&mut now, &last);
+        assert_eq!(now.strategies, 1);
+        assert_eq!(now.triggers, 2);
+        assert_eq!(now.armed_elsewhere, last.armed_elsewhere);
+        assert_eq!(now.trigger_keys, last.trigger_keys);
+        assert_eq!(now.items()[0].kind, SafetyKind::Trading);
+    }
+
+    /// An update problem is its own item, after the restart and before the reports, so a
+    /// report's click never hides its roll back.
+    #[test]
+    fn an_update_problem_is_its_own_item() {
+        let kinds: Vec<_> = busy().items().iter().map(|i| i.kind).collect();
+        let u = kinds.iter().position(|k| *k == SafetyKind::Update).unwrap();
+        let n = kinds.iter().position(|k| *k == SafetyKind::Notice).unwrap();
+        assert!(u < n);
     }
 
     /// The update's word: a staged update is "Restart to update" with its label as the tip; a
