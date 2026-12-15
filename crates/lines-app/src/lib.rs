@@ -130,6 +130,7 @@ mod trade_marks;
 mod trading;
 mod update;
 mod versioned;
+mod voice_input;
 mod window_size;
 mod workspace;
 mod wsdoc;
@@ -137,7 +138,7 @@ mod zipw;
 mod zoom;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,6 +194,9 @@ pub struct Extensions {
     edition: Option<&'static str>,
     brokers: Vec<Arc<dyn BrokerExtension>>,
     strategies: Vec<Arc<dyn lines_strategy::StrategyExtension>>,
+    /// A voice pack installed beside this build (`Extensions::with_voice_dir`): found after
+    /// `LINES_VOICE_DIR` and `<data folder>/voice`.
+    voice_dir: Option<PathBuf>,
 }
 
 /// The edition of a build with extensions that didn't name one (fails closed: no updates).
@@ -294,6 +298,19 @@ impl Extensions {
 
     pub fn strategies(&self) -> &[Arc<dyn lines_strategy::StrategyExtension>] {
         &self.strategies
+    }
+
+    /// A voice pack (Settings › General › Voice) this build installed beside itself: used when
+    /// `LINES_VOICE_DIR` is unset and `<data folder>/voice` holds no pack, and only when it is
+    /// exactly the official, pinned pack (`lines_voice::discover_voice_dir_with_fallback`). It
+    /// adds no feature to the build, so it never changes [`Extensions::edition`].
+    pub fn with_voice_dir(mut self, dir: PathBuf) -> Self {
+        self.voice_dir = Some(dir);
+        self
+    }
+
+    pub fn voice_dir(&self) -> Option<&Path> {
+        self.voice_dir.as_deref()
     }
 
     /// Check the registrations (broker and strategy names) before anything runs.
@@ -2244,6 +2261,12 @@ where
         lines_feed::levels::register_draw_tool(t.clone())?;
     }
     ext.validate()?;
+    // Commands' voice input: the build's own pack, found after the variable and the data
+    // folder's. Screenshots never use a microphone or read a pack (`voice_input::freeze`).
+    voice_input::set_fallback_dir(ext.voice_dir().map(Path::to_path_buf));
+    if cli.screenshot.is_some() {
+        voice_input::freeze();
+    }
     for b in &ext.brokers {
         // Counts only: account ids never go to logs.
         let listed = b.accounts().accounts();
@@ -3414,5 +3437,16 @@ mod edition_tests {
             .with_draw_tool(Arc::new(Tool))
             .with_edition("official");
         assert_eq!(ext.edition(), Some("official"));
+    }
+
+    /// A pre-installed voice pack is a place to look, not a feature: a build that only
+    /// registers one stays public.
+    #[test]
+    fn a_voice_dir_alone_keeps_the_build_public() {
+        let ext = Extensions::new().with_voice_dir(PathBuf::from("voice"));
+        assert_eq!(ext.voice_dir(), Some(Path::new("voice")));
+        assert_eq!(ext.edition(), None);
+        assert_eq!(ext.clone().with_builtin_sources().edition(), None);
+        assert_eq!(Extensions::new().voice_dir(), None);
     }
 }

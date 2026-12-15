@@ -1371,6 +1371,9 @@ fn a_misaligned_venue_contract_blocks_entries_but_never_the_exits() {
 /// setting off, a market order and Flatten never wait.
 #[test]
 fn a_far_cross_source_price_waits_for_its_second_press() {
+    // One instant for every press and every look: a slow machine spending seconds in
+    // `settle` must never age the first CONFIRM out mid-test.
+    let now = Instant::now();
     let (shared, t, live) = tradable_venue(Vec::new());
     let cross = Some(super::PaneCheck {
         cross_source: true,
@@ -1379,17 +1382,12 @@ fn a_far_cross_source_price_waits_for_its_second_press() {
     let confirms = |t: &Trading| {
         t.cache
             .read()
-            .flashes(&live, Some(es()), Instant::now())
+            .flashes(&live, Some(es()), now)
             .filter(|f| f.kind == FlashKind::Confirm)
             .count()
     };
     // The broker's last price is its working sell at 6010.00; 40 ticks (10.00) is fine.
-    let (near, _) = t.submit_checked(
-        Source::Dom,
-        Instant::now(),
-        limit(&live, Side::Buy, 600000),
-        cross,
-    );
+    let (near, _) = t.submit_checked(Source::Dom, now, limit(&live, Side::Buy, 600000), cross);
     t.settle();
     assert_eq!(confirms(&t), 0);
     assert!(
@@ -1399,13 +1397,13 @@ fn a_far_cross_source_price_waits_for_its_second_press() {
     // 120 ticks away: held, nothing sent.
     let sent = shared.requests.load(Ordering::SeqCst);
     let far = limit(&live, Side::Buy, 598000);
-    let (first, _) = t.submit_checked(Source::Dom, Instant::now(), far.clone(), cross);
+    let (first, _) = t.submit_checked(Source::Dom, now, far.clone(), cross);
     assert!(t.cache.read().result(first).expect("held at once").is_err());
     assert_eq!(confirms(&t), 1);
     {
         let s = t.cache.read();
         let f = s
-            .flashes(&live, Some(es()), Instant::now())
+            .flashes(&live, Some(es()), now)
             .find(|f| f.kind == FlashKind::Confirm)
             .unwrap();
         assert_eq!(
@@ -1421,7 +1419,7 @@ fn a_far_cross_source_price_waits_for_its_second_press() {
         "nothing was sent"
     );
     // The second press of the same order sends it.
-    let (second, _) = t.submit_checked(Source::Dom, Instant::now(), far.clone(), cross);
+    let (second, _) = t.submit_checked(Source::Dom, now, far.clone(), cross);
     t.settle();
     assert_eq!(confirms(&t), 1, "no second question");
     assert!(!matches!(
@@ -1431,7 +1429,7 @@ fn a_far_cross_source_price_waits_for_its_second_press() {
     // Another order at the same price (the other side) is asked about again, never sent on
     // the first one's second press.
     let sell = limit(&live, Side::Sell, 598000);
-    let (other, _) = t.submit_checked(Source::Dom, Instant::now(), sell, cross);
+    let (other, _) = t.submit_checked(Source::Dom, now, sell, cross);
     assert!(t.cache.read().result(other).expect("held at once").is_err());
     assert_eq!(confirms(&t), 2);
     // Same source, the setting off, or no pane check: never held.
@@ -1446,12 +1444,7 @@ fn a_far_cross_source_price_waits_for_its_second_press() {
         }),
         None,
     ] {
-        let (id, _) = t.submit_checked(
-            Source::Dom,
-            Instant::now(),
-            limit(&live, Side::Buy, 590000),
-            check,
-        );
+        let (id, _) = t.submit_checked(Source::Dom, now, limit(&live, Side::Buy, 590000), check);
         t.settle();
         assert!(!matches!(
             t.cache.read().result(id),
@@ -1468,7 +1461,7 @@ fn a_far_cross_source_price_waits_for_its_second_press() {
         price: Some(Price(640000)),
         move_bracket: false,
     };
-    let (held, _) = t.submit_checked(Source::Dom, Instant::now(), modify, cross);
+    let (held, _) = t.submit_checked(Source::Dom, now, modify, cross);
     let r = t.cache.read().result(held).cloned();
     assert!(
         matches!(&r, Some(Err(e)) if e.message.contains("drag again")),
@@ -1477,7 +1470,7 @@ fn a_far_cross_source_price_waits_for_its_second_press() {
     // Flatten is never held.
     let (flatten, _) = t.submit_checked(
         Source::Dom,
-        Instant::now(),
+        now,
         TradeCommand::Flatten {
             account: live.clone(),
             contract: Some(es()),

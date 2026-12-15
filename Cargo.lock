@@ -3419,6 +3419,7 @@ dependencies = [
  "lines-indicators",
  "lines-strategy",
  "lines-trading",
+ "lines-voice",
  "minisign",
  "minisign-verify",
  "nucleo-matcher",

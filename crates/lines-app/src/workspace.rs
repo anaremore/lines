@@ -815,6 +815,9 @@ enum Prompt {
         ai_gen: u64,
         /// Why the ticket's Enter or Ctrl+Enter did nothing.
         error: Option<String>,
+        /// Voice input (`crate::voice_input`): a take only ever fills `query`. Dropped with
+        /// the palette, it closes the microphone.
+        voice: Box<crate::voice_input::PaletteVoice>,
     },
     /// A list in the palette's place (`crate::palette_lists`), its rows built afresh each
     /// frame (a lockout ends, a refresh finishes while it is open).
@@ -958,6 +961,10 @@ impl WindowView {
         if env.track_visibility {
             subs.push(cx.observe_window_visibility(window, |this, vis, _, cx| {
                 this.window_visible = vis.is_visible();
+                // A hidden (minimized) window never keeps the microphone open.
+                if !this.window_visible {
+                    this.voice_cancel(cx);
+                }
                 this.sync_visibility(cx);
                 if this.window_visible {
                     cx.notify();
@@ -970,8 +977,11 @@ impl WindowView {
         subs.push(
             cx.observe_window_activation(window, move |this, window, cx| {
                 this.window_active = frozen || window.is_window_active();
-                // A popover left open behind another window closes (`popover`).
+                // A popover left open behind another window closes (`popover`), and a take
+                // in its Commands stops listening: a background window never keeps the
+                // microphone open.
                 if !frozen && !window.is_window_active() {
+                    this.voice_cancel(cx);
                     crate::popover::window_deactivated(window.window_handle().window_id(), cx);
                 }
                 cx.notify();
@@ -1868,7 +1878,14 @@ impl WindowView {
                     ai: Default::default(),
                     ai_gen: crate::palette_order::next_generation(),
                     error: None,
+                    voice: Default::default(),
                 });
+            }
+            Command::VoiceCommands => {
+                if !matches!(self.prompt, Some(Prompt::Palette { .. })) {
+                    self.run(Command::Palette, window, cx);
+                }
+                self.voice_toggle(window, cx);
             }
             Command::Guardrails => {
                 self.prompt = Some(Prompt::List {
@@ -3128,6 +3145,7 @@ impl WindowView {
     /// the selected command.
     fn prompt_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let list_now = self.list_now(cx);
+        let now = Instant::now();
         match self.prompt.as_mut() {
             Some(Prompt::SaveAs { text, error }) => match wsdoc::valid_name(text.text()) {
                 Ok(name) => {
@@ -3166,6 +3184,11 @@ impl WindowView {
                 ..
             }) if crate::palette_order::ticket_has_focus(true, *ticket_focused, shown.len()) => {
                 self.palette_order(false, cx)
+            }
+            // Spoken words that just filled the query: the row they rank first is seen before
+            // Enter runs it (a spoken "sell market" never runs on an Enter already on its way).
+            Some(Prompt::Palette { voice, error, .. }) if voice.settling(now).is_some() => {
+                *error = voice.settling(now).map(str::to_owned);
             }
             Some(Prompt::Palette {
                 shown,
@@ -3316,6 +3339,10 @@ impl WindowView {
     fn prompt_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let key = k.key.as_str();
+        if self.voice_key(ev, window, cx) {
+            cx.notify();
+            return;
+        }
         let list_now = self.list_now(cx);
         let (palette, ticket) = match &self.prompt {
             Some(Prompt::Palette { order, .. }) => (true, order.is_some()),
@@ -3490,6 +3517,402 @@ impl WindowView {
         cx.notify();
     }
 
+    /// Put `text` in the palette's query as if typed (the caret at its end) and read it again:
+    /// its ticket card or matching command shows. Nothing is staged, sent or run.
+    fn palette_set_query(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(Prompt::Palette {
+            query,
+            items,
+            shown,
+            selected,
+            history,
+            recall,
+            ..
+        }) = self.prompt.as_mut()
+        {
+            recall.edited();
+            *query = text;
+            *shown = palette_rank(items, query, history);
+            *selected = 0;
+            self.palette_retyped(cx);
+        }
+    }
+
+    // ---- voice input in Commands (`crate::voice_input`) -------------------------------------
+
+    /// A key for Commands' voice input, before the menu's own: whether voice took it.
+    fn voice_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::voice_input::{Phase, Take, VoiceKey, VoiceMode};
+        let k = &ev.keystroke;
+        let on = crate::picker_view::settings(cx).voice_mode != VoiceMode::Off;
+        let Some(Prompt::Palette { query, voice, .. }) = self.prompt.as_ref() else {
+            return false;
+        };
+        // Voice model not installed: Enter (nothing typed) opens Voice settings, as its button.
+        if k.key == "enter"
+            && !ev.is_held
+            && query.is_empty()
+            && matches!(voice.phase, Phase::Notice { settings: true, .. })
+        {
+            self.voice_open_settings(cx);
+            return true;
+        }
+        let action = crate::voice_input::voice_key(
+            k,
+            ev.is_held,
+            on,
+            query.is_empty(),
+            voice.recording(),
+            voice.busy(),
+        );
+        match action {
+            VoiceKey::Pass => return false,
+            VoiceKey::Swallow => {}
+            VoiceKey::StartPtt => self.voice_start(Take::Ptt, window, cx),
+            VoiceKey::Toggle => self.voice_toggle(window, cx),
+            VoiceKey::Stop => self.voice_stop(k.modifiers.shift || window.modifiers().shift, cx),
+            VoiceKey::Cancel => self.voice_cancel(cx),
+        }
+        true
+    }
+
+    /// Space released: a push-to-talk take stops (the microphone closes at once) and is
+    /// transcribed.
+    fn on_key_up_capture(
+        &mut self,
+        ev: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.keystroke.key != "space" {
+            return;
+        }
+        let ptt = matches!(&self.prompt, Some(Prompt::Palette { voice, .. })
+            if voice.recording() == Some(crate::voice_input::Take::Ptt));
+        if ptt {
+            self.voice_stop(ev.keystroke.modifiers.shift || window.modifiers().shift, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Alt+V, the Mic button, "Commands: voice input": start a tap, or end the one recording.
+    fn voice_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::voice_input::Take;
+        let Some(Prompt::Palette { voice, .. }) = self.prompt.as_ref() else {
+            return;
+        };
+        match (voice.recording(), voice.busy()) {
+            (Some(Take::Tap), _) => self.voice_stop(window.modifiers().shift, cx),
+            (Some(Take::Ptt), _) | (None, true) => {}
+            (None, false) => self.voice_start(Take::Tap, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Start a take: the microphone opens off the UI thread. Voice off, no voice pack or a
+    /// refused speech server: Commands says so (with Voice settings) and opens nothing.
+    fn voice_start(
+        &mut self,
+        take: crate::voice_input::Take,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::voice_input::{Phase, Readiness};
+        let ready = crate::voice_input::readiness(crate::picker_view::settings(cx));
+        let Some(Prompt::Palette { voice, .. }) = self.prompt.as_mut() else {
+            return;
+        };
+        let notice = |text: &str| Phase::Notice {
+            text: text.to_owned(),
+            settings: true,
+        };
+        let key = match ready {
+            Readiness::Off => {
+                voice.phase = notice("Voice input is off");
+                return;
+            }
+            Readiness::NotInstalled => {
+                voice.phase = notice(crate::voice_input::NOT_INSTALLED);
+                return;
+            }
+            Readiness::BadUrl(why) => {
+                voice.phase = notice(why);
+                return;
+            }
+            Readiness::Ready(key) => key,
+        };
+        // Screenshots never open a microphone.
+        if crate::voice_input::frozen() {
+            return;
+        }
+        let worker = match crate::voice_input::worker(&key) {
+            Ok(w) => w,
+            Err(e) => {
+                voice.phase = Phase::Notice {
+                    text: e,
+                    settings: false,
+                };
+                return;
+            }
+        };
+        let (generation, options) = voice.begin(take, worker);
+        let rec = voice.recorder().clone();
+        // A cancel from here on (Esc, Commands closing) closes the take even if it lands while
+        // the microphone opens, before this take has an id to cancel by.
+        let since = rec.cancel_generation();
+        cx.spawn_in(window, async move |this, cx| {
+            let opening = rec.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    let id = opening.start(options).map_err(|e| e.to_string())?;
+                    if opening.cancelled_since(since) {
+                        opening.cancel_through(id);
+                        return Err(crate::voice_input::CANCELLED.to_owned());
+                    }
+                    Ok(id)
+                })
+                .await;
+            let id = started.as_ref().ok().copied();
+            let stale = this
+                .update_in(cx, |w, window, cx| {
+                    w.voice_opened(generation, started, window, cx)
+                })
+                .unwrap_or(true);
+            // Opened for a take that is gone (Commands closed, cancelled): close it now.
+            if stale && let Some(id) = id {
+                cx.background_executor()
+                    .spawn(async move { rec.cancel_through(id) })
+                    .detach();
+            }
+        })
+        .detach();
+    }
+
+    /// The microphone opened (or didn't) for take `generation`: whether it is stale.
+    fn voice_opened(
+        &mut self,
+        generation: u64,
+        started: Result<u64, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::voice_input::Opened;
+        let Some(Prompt::Palette { voice, .. }) = self.prompt.as_mut() else {
+            return true;
+        };
+        let opened = voice.opened(generation, started);
+        cx.notify();
+        match opened {
+            Opened::Stale => true,
+            Opened::Failed => false,
+            Opened::Recording => {
+                self.voice_ticker(generation, window, cx);
+                false
+            }
+            Opened::StopNow(raw) => {
+                self.voice_stop(raw, cx);
+                false
+            }
+        }
+    }
+
+    /// While take `generation` records (and only then): every `LEVEL_TICK` the bars redraw, a
+    /// tap's pause or a take that ended by itself stops it, and a live preview is asked for.
+    fn voice_ticker(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut waited = 0u8;
+            loop {
+                cx.background_executor()
+                    .timer(crate::voice_input::LEVEL_TICK)
+                    .await;
+                let go = this
+                    .update_in(cx, |w, window, cx| {
+                        w.voice_tick(generation, &mut waited, window, cx)
+                    })
+                    .unwrap_or(false);
+                if !go {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn voice_tick(
+        &mut self,
+        generation: u64,
+        waited: &mut u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::voice_input::{Phase, Take};
+        let Some(Prompt::Palette { voice, .. }) = self.prompt.as_mut() else {
+            return false;
+        };
+        let Phase::Recording { take, .. } = voice.phase else {
+            return false;
+        };
+        if voice.generation != generation {
+            return false;
+        }
+        cx.notify();
+        match voice.take_endpoint() {
+            Some(lines_voice::EndpointState::NoSpeechTimeout) => {
+                voice.no_speech();
+                return false;
+            }
+            Some(_) => {
+                self.voice_stop(window.modifiers().shift, cx);
+                return false;
+            }
+            None => {}
+        }
+        if !voice.recorder().is_recording() {
+            // A tap's endpoint follows its end by a moment; a push-to-talk take that filled
+            // its 60 s (or lost its microphone) stops as if released.
+            *waited += 1;
+            if take == Take::Ptt || *waited > 10 {
+                self.voice_stop(false, cx);
+                return false;
+            }
+            return true;
+        }
+        if voice.preview_due() {
+            let rec = voice.recorder().clone();
+            let worker = voice.worker().cloned();
+            cx.spawn(async move |this, cx| {
+                let text = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let snap = rec.snapshot(lines_voice::ptt::MIN_PREVIEW_PCM_BYTES)?;
+                        if !rec.is_current(snap.id, snap.cancel_generation) {
+                            return None;
+                        }
+                        let pcm = lines_voice::ptt::pcm16_le_to_f32(&snap.pcm);
+                        drop(snap);
+                        let ticket = worker?.transcribe_async(pcm);
+                        ticket.answer.recv().ok()?.result.ok()
+                    })
+                    .await;
+                let _ = this.update(cx, |w, cx| {
+                    if let Some(Prompt::Palette { voice, .. }) = w.prompt.as_mut() {
+                        voice.previewed(generation, text);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        true
+    }
+
+    /// Stop the take (the microphone closes at once) and transcribe it, after cancelling any
+    /// preview still queued. `raw` (Shift held): the words as said, only cleaned up.
+    fn voice_stop(&mut self, raw: bool, cx: &mut Context<Self>) {
+        let Some(Prompt::Palette { voice, .. }) = self.prompt.as_mut() else {
+            return;
+        };
+        let Some(generation) = voice.request_stop(raw) else {
+            return;
+        };
+        let rec = voice.recorder().clone();
+        let worker = voice.worker().cloned();
+        let failed = worker.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    // No capture: a cancel already took it.
+                    let Some(capture) = rec.stop().map_err(|e| e.to_string())? else {
+                        return Err(crate::voice_input::CANCELLED.to_owned());
+                    };
+                    if rec.cancelled_since(capture.cancel_generation) {
+                        return Err(crate::voice_input::CANCELLED.to_owned());
+                    }
+                    let pcm = lines_voice::ptt::pcm16_le_to_f32(&capture.pcm);
+                    drop(capture);
+                    let worker = worker.ok_or_else(|| "no speech engine".to_owned())?;
+                    // Previews still queued or running give way to the take itself.
+                    worker.cancel();
+                    let ticket = worker.transcribe_async(pcm);
+                    let gone = |w: &Option<std::sync::Arc<lines_voice::VoiceWorker>>| {
+                        if let Some(w) = w {
+                            crate::voice_input::forget_worker(w);
+                        }
+                    };
+                    let Ok(done) = ticket.answer.recv() else {
+                        // The worker stopped: the next take starts a new one.
+                        gone(&failed);
+                        return Err("the speech engine stopped".to_owned());
+                    };
+                    done.result.map_err(|e| {
+                        // A model that didn't load stays broken: the next take loads it again.
+                        if matches!(
+                            e,
+                            lines_voice::VoiceError::Missing(_)
+                                | lines_voice::VoiceError::Runtime(_)
+                        ) {
+                            gone(&failed);
+                        }
+                        e.to_string()
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |w, cx| w.voice_finished(generation, result, raw, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Take `generation`'s words arrived: they fill the query, read as typed. Never a stage, a
+    /// send or a command: those stay Enter and Ctrl+Enter.
+    fn voice_finished(
+        &mut self,
+        generation: u64,
+        result: Result<String, String>,
+        raw: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Prompt::Palette { voice, .. }) = self.prompt.as_mut() else {
+            return;
+        };
+        if let Some(crate::voice_input::Done::Query(q)) = voice.finished(generation, result, raw) {
+            self.palette_set_query(q, cx);
+            // Spoken words arrived without a key typed: Enter waits until they have been seen
+            // (after `palette_set_query`, whose retyping clears both stamps).
+            if let Some(Prompt::Palette { order, voice, .. }) = self.prompt.as_mut() {
+                let now = Instant::now();
+                crate::voice_input::stamp_arrival(order, now);
+                voice.delivered(now);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cancel any take in this window's Commands (Esc, the window deactivating or hiding).
+    fn voice_cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(Prompt::Palette { voice, .. }) = self.prompt.as_mut()
+            && (voice.busy() || matches!(voice.phase, crate::voice_input::Phase::Notice { .. }))
+        {
+            voice.cancel();
+            cx.notify();
+        }
+    }
+
+    /// Voice settings: Settings › General (its Voice group), Commands closed.
+    fn voice_open_settings(&mut self, cx: &mut Context<Self>) {
+        self.prompt = None;
+        crate::settings_view::open_section(crate::settings_schema::Section::General, cx);
+        cx.notify();
+    }
+
     /// The palette's query changed: read it as an order again (`order_intent::parse`), and
     /// ask the local model after a pause when the grammar didn't know a word.
     fn palette_retyped(&mut self, cx: &mut Context<Self>) {
@@ -3500,11 +3923,15 @@ impl WindowView {
             ai,
             ai_gen,
             error,
+            voice,
             ..
         }) = self.prompt.as_mut()
         else {
             return;
         };
+        // New words: a take still listening or transcribing is cancelled (its words would
+        // overwrite them), and a voice notice ("No speech detected") no longer applies.
+        voice.edited();
         use crate::order_intent::Reflex;
         use crate::palette_order::TypedOrder;
         *ai_gen = crate::palette_order::next_generation();
@@ -3697,12 +4124,10 @@ impl WindowView {
         };
         let (focused, panes) = self.tab_panes();
         let target = crate::palette_order::target_pane(focused.as_ref(), &panes);
-        let settling = typed
-            .arrived
-            .is_some_and(|at| at.elapsed() < crate::palette_order::AI_SETTLE);
+        let settling = crate::palette_order::settling(typed, Instant::now());
         let done = match &typed.intent {
             Err(e) => Err(e.clone()),
-            Ok(_) if settling => Err(crate::palette_order::AI_JUST_ARRIVED.to_owned()),
+            Ok(_) if settling.is_some() => Err(settling.unwrap_or_default().to_owned()),
             Ok(intent) => crate::palette_order::resolve_in(intent, target.as_ref(), &panes, cx)
                 .and_then(|t| {
                     if send {
@@ -4418,6 +4843,39 @@ impl WindowView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let (kind, query) = which.split_once(':').unwrap_or((which, ""));
+        // Commands' voice input (`voice_input`), never a microphone: listening (push-to-talk or
+        // a tap, fixed bars and preview), a transcript arriving (`voice:WORDS`, read as the
+        // engine's raw words through the same path a take's answer takes), or no voice pack.
+        if let Some(voice) = kind.strip_prefix("voice") {
+            use crate::voice_input::{PaletteVoice, Phase, Take};
+            self.run(Command::Palette, window, cx);
+            let fixture = match voice {
+                "-listen" => Some(PaletteVoice::fixture(Take::Ptt, 0.8, Some("buy 2 MES at"))),
+                "-tap" => Some(PaletteVoice::fixture(Take::Tap, 0.35, None)),
+                "-missing" => Some(PaletteVoice::notice(Phase::Notice {
+                    text: crate::voice_input::NOT_INSTALLED.to_owned(),
+                    settings: true,
+                })),
+                "" => None,
+                _ => {
+                    anyhow::bail!("--prompt: voice:WORDS, voice-listen, voice-tap or voice-missing")
+                }
+            };
+            if let Some(Prompt::Palette { voice, .. }) = self.prompt.as_mut() {
+                match fixture {
+                    Some(f) => **voice = f,
+                    None => {
+                        if let crate::voice_input::Done::Query(q) =
+                            crate::voice_input::outcome(query, false)
+                        {
+                            self.palette_set_query(q, cx);
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return Ok(());
+        }
         // Open recording…: synthetic rows, never the data folder's (decision 0010).
         if matches!(kind, "recordings" | "replay") {
             self.open_replays(query, Some(crate::palette_lists::sample_replays()));
@@ -4435,22 +4893,7 @@ impl WindowView {
             ),
         };
         self.run(cmd, window, cx);
-        if let Some(Prompt::Palette {
-            query: q,
-            items,
-            shown,
-            selected,
-            history,
-            recall,
-            ..
-        }) = self.prompt.as_mut()
-        {
-            recall.edited();
-            *q = query.to_owned();
-            *shown = palette_rank(items, q, history);
-            *selected = 0;
-            self.palette_retyped(cx);
-        }
+        self.palette_set_query(query.to_owned(), cx);
         cx.notify();
         Ok(())
     }
@@ -5045,6 +5488,7 @@ impl WindowView {
                 ticket_focused,
                 ai,
                 error,
+                voice,
                 ..
             } => {
                 let on_ticket = crate::palette_order::ticket_has_focus(
@@ -5062,8 +5506,15 @@ impl WindowView {
                     let sel = !on_ticket && i == *selected;
                     list = list.child(
                         row("palette-row", i, sel, cx)
-                            .child(div().text_color(t.text_main).child(commands::label(*cmd)))
-                            .children(crate::keycap::caps(*cmd, &t)),
+                            // A label too long for a narrow window ends in "…": its keys stay.
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.text_main)
+                                    .child(commands::label(*cmd)),
+                            )
+                            .children(crate::keycap::caps(*cmd, &t).map(|c| c.flex_none())),
                     );
                 }
                 // With an order card the typed words are the order, not a command search.
@@ -5095,6 +5546,7 @@ impl WindowView {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .truncate()
                             .text_color(t.text_dim)
                             .child("Type a command or order (e.g. buy 10 MES at 7700 10pt bracket)")
                     } else {
@@ -5121,7 +5573,9 @@ impl WindowView {
                             .w(crate::zoom::ui(2.0))
                             .h(crate::zoom::ui(15.0))
                             .bg(t.accent),
-                    );
+                    )
+                    .children(self.voice_mic(voice, cx));
+                let voice_line = self.voice_line(voice, cx);
                 let ticket = order.as_ref().map(|typed| {
                     let (focused, panes) = self.tab_panes();
                     let target = crate::palette_order::target(focused.as_ref(), &panes, cx);
@@ -5156,6 +5610,7 @@ impl WindowView {
                         .flex()
                         .flex_col()
                         .child(input)
+                        .children(voice_line)
                         .children(ticket)
                         .child(list),
                     error.clone(),
@@ -5179,6 +5634,9 @@ impl WindowView {
                             .id("prompt")
                             .occlude()
                             .w(crate::zoom::ui(460.0))
+                            // Never wider than its window (a narrow one at a large UI zoom):
+                            // the input's end, and its Mic button, stay in view.
+                            .max_w(px((self.screen.w - 16.0).max(200.0)))
                             .flex()
                             .flex_col()
                             .bg(t.panel)
@@ -5216,6 +5674,158 @@ impl WindowView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Commands' Mic button (voice input on): a tap starts, or ends the one recording.
+    fn voice_mic(
+        &self,
+        voice: &crate::voice_input::PaletteVoice,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if crate::picker_view::settings(cx).voice_mode == crate::voice_input::VoiceMode::Off {
+            return None;
+        }
+        let t = self.theme;
+        let on = voice.recording().is_some();
+        let alt = if cfg!(target_os = "macos") {
+            "⌥"
+        } else {
+            "Alt"
+        };
+        let (label, tip) = if on {
+            ("Stop", "Stop listening")
+        } else {
+            ("Mic", "Hold Space or click Mic to speak")
+        };
+        let button = div()
+            .id("palette-mic")
+            .flex_none()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(crate::zoom::ui(20.0))
+            .min_w(crate::zoom::ui(20.0))
+            .px_2()
+            .rounded_sm()
+            .border_1()
+            .border_color(if on { t.accent } else { t.control_edge })
+            .when(on, |d| d.bg(t.element_selected))
+            .hover(|s| s.bg(t.element_hover))
+            .cursor_pointer()
+            .text_size(crate::zoom::ui(12.0))
+            .text_color(t.text_main)
+            .child(label)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.voice_toggle(window, cx);
+                }),
+            );
+        Some(
+            crate::tooltip::tip_keys(button, tip, vec![alt.to_owned(), "V".to_owned()], &t)
+                .into_any_element(),
+        )
+    }
+
+    /// Commands' voice line under its input: listening (five level bars, what ends the take,
+    /// the live preview), transcribing, or a notice (Voice settings beside a missing model).
+    fn voice_line(
+        &self,
+        voice: &crate::voice_input::PaletteVoice,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::voice_input::Phase;
+        let t = self.theme;
+        let line = || {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .min_w_0()
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(t.axis_line)
+                .text_size(crate::zoom::ui(12.0))
+        };
+        let words = |text: String, color| {
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .truncate()
+                .text_color(color)
+                .child(text)
+        };
+        let el = match &voice.phase {
+            Phase::Idle => return None,
+            Phase::Starting { take, .. } | Phase::Recording { take, .. } => {
+                let preview = match &voice.phase {
+                    Phase::Recording { preview, .. } => preview.clone(),
+                    _ => None,
+                };
+                // Bars from the latest level, shortest at the ends; never empty, so a quiet
+                // microphone still reads as listening.
+                let full = 14.0;
+                let mut bars = div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(crate::zoom::ui(2.0))
+                    .h(crate::zoom::ui(full));
+                for h in voice.bars() {
+                    bars = bars.child(
+                        div()
+                            .flex_none()
+                            .w(crate::zoom::ui(3.0))
+                            .h(crate::zoom::ui((full * h).max(2.0)))
+                            .bg(t.accent),
+                    );
+                }
+                line()
+                    .child(bars)
+                    .child(words(take.hint().to_owned(), t.text_dim).flex_none())
+                    .children(preview.map(|p| words(p, t.text_main)))
+                    .into_any_element()
+            }
+            Phase::Transcribing { .. } => line()
+                .child(words("Transcribing…".to_owned(), t.text_dim))
+                .into_any_element(),
+            Phase::Notice { text, settings } => line()
+                .child(words(text.clone(), t.text_main))
+                .when(*settings, |d| {
+                    d.child(
+                        div()
+                            .id("palette-voice-settings")
+                            .flex_none()
+                            .ml_auto()
+                            .flex()
+                            .items_center()
+                            .h(crate::zoom::ui(20.0))
+                            .px_2()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(t.control_edge)
+                            .hover(|s| s.bg(t.element_hover))
+                            .cursor_pointer()
+                            .text_color(t.text_main)
+                            .child("Voice settings")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.voice_open_settings(cx);
+                                }),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        };
+        Some(el)
     }
 
     fn agent_approval_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -5629,6 +6239,7 @@ impl Render for WindowView {
                 crate::popover::note_input_window(window.window_handle().window_id())
             })
             .capture_key_down(cx.listener(Self::on_key_capture))
+            .capture_key_up(cx.listener(Self::on_key_up_capture))
             .on_action(cx.listener(|this, _: &crate::replay_bar::GoTo, _, cx| {
                 this.run_replay(crate::commands::ReplayCmd::GoTo, cx)
             }))

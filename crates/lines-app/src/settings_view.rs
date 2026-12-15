@@ -225,8 +225,10 @@ pub struct SettingsWindow {
     query: String,
     /// The selected row among those shown.
     row: usize,
-    /// Text typed into the selected number setting.
+    /// Text typed into the selected number or text setting.
     edit: Option<String>,
+    /// A repaint is scheduled while the voice pack downloads (its progress line).
+    voice_tick: std::cell::Cell<bool>,
     note: Option<(usize, String, Tone)>,
     /// Remove paper account: the first press (the account, when), waiting for the second.
     remove_armed: Option<(lines_trading::AccountId, std::time::Instant)>,
@@ -326,6 +328,8 @@ pub fn fitted(cx: &App) -> Option<(f32, f32)> {
 pub const LABEL_MIN_W: f32 = 240.0;
 /// The section list's width (logical px).
 const NAV_W: f32 = 150.0;
+/// A text setting's field (logical px at 100 %): a loopback URL fits.
+const TEXT_W: f32 = 180.0;
 /// The ● slot before a row's control (every row has it: a change moves nothing).
 const DOT_W: f32 = 12.0;
 /// The fade at the bottom of a page longer than the window (an overflow cue).
@@ -442,6 +446,7 @@ fn parse_set(s: &str) -> Result<(usize, Value, bool), String> {
         (Kind::Number { .. }, n) => {
             Value::Number(schema::parse_number(n).map_err(|e| format!("{s:?}: {e}"))?)
         }
+        (Kind::Text { .. }, n) => Value::Text(n.to_owned()),
         (Kind::Products | Kind::Picks(_), n) => Value::List(
             n.split(',')
                 .map(str::trim)
@@ -1271,6 +1276,7 @@ impl SettingsWindow {
             seen_revision: 0,
             overrides_open: false,
             dormant: Vec::new(),
+            voice_tick: Default::default(),
             scroll_wait: None,
             target_wait: 0,
             target_shown: false,
@@ -2126,6 +2132,37 @@ impl SettingsWindow {
         let rows = self.rows();
         let sel = rows.get(self.row).copied();
         let kind = sel.map(|i| schema::all()[i].kind);
+        // A line of text being typed (the speech server): any character, Enter keeps it.
+        if let (Some(text), Some(i), Some(Kind::Text { max })) = (self.edit.as_mut(), sel, kind) {
+            if crate::field_clip::key(k, text, max, |c: char| !c.is_control(), cx) {
+                cx.notify();
+                return;
+            }
+            match key {
+                "enter" => {
+                    let typed = std::mem::take(text);
+                    self.edit = None;
+                    self.set(i, Value::Text(typed), false, cx);
+                }
+                "escape" => self.edit = None,
+                "backspace" => {
+                    text.pop();
+                }
+                _ => {
+                    if let Some(c) = k
+                        .key_char
+                        .as_deref()
+                        .filter(|_| !m.control && !m.alt && !m.platform)
+                        .filter(|c| !c.chars().any(char::is_control))
+                        && text.chars().count() + c.chars().count() <= max
+                    {
+                        text.push_str(c);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         // A number being typed takes digits, Backspace, Enter and Esc.
         if let (Some(text), Some(i)) = (self.edit.as_mut(), sel) {
             let number = |c: char| c.is_ascii_digit() || c == ',';
@@ -2307,6 +2344,11 @@ impl SettingsWindow {
             (Kind::Number { .. }, Value::Number(n)) => {
                 self.edit = Some(n.map(|n| n.to_string()).unwrap_or_default());
             }
+            (Kind::Text { .. }, Value::Text(t)) => {
+                self.note = None;
+                self.edit = Some(t);
+            }
+            (Kind::Editor, _) if st.key == schema::VOICE_PACK_KEY => self.voice_pack_press(cx),
             (Kind::Editor, _) if st.key == schema::RESET_KEY => self.reset_press(i, false, cx),
             (Kind::Editor, _) if st.key == schema::REMOVE_ACCOUNT_KEY => self.remove_press(i, cx),
             (Kind::Editor, _) if st.key == schema::ROLLBACK_KEY => self.rollback_press(cx),
@@ -2967,6 +3009,44 @@ impl SettingsWindow {
                     );
                 self.stepper(i, *n, field, !steps, cx)
             }
+            (Kind::Text { .. }, Value::Text(v)) => {
+                let editing = selected && self.edit.is_some();
+                let text = match (&self.edit, editing) {
+                    (Some(e), true) => format!("{e}▏"),
+                    _ => v.clone(),
+                };
+                div()
+                    .id(("text", i))
+                    .flex_none()
+                    .min_w(crate::zoom::ui(TEXT_W))
+                    .max_w(crate::zoom::ui(TEXT_W * 1.5))
+                    .overflow_hidden()
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .border_color(if editing {
+                        t.accent
+                    } else if focused {
+                        t.text_main
+                    } else {
+                        t.axis_line
+                    })
+                    .text_color(t.text_main)
+                    .child(text)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _, _, cx| {
+                            v.select(i);
+                            v.activate(i, schema::all()[i].kind, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+            }
+            (Kind::Editor, _) if st.key == schema::VOICE_PACK_KEY => self.voice_pack_buttons(i, cx),
             (Kind::Editor, _) if st.key == schema::RESET_KEY => self.reset_buttons(i, cx),
             (Kind::Editor, _) if st.key == schema::REMOVE_ACCOUNT_KEY => self.remove_button(i, cx),
             (Kind::Editor, _) if st.key == schema::DATA_FOLDER_KEY => self.data_buttons(i, cx),
@@ -3161,6 +3241,58 @@ impl SettingsWindow {
             .child(field)
             .child(plus)
             .into_any_element()
+    }
+
+    /// Settings › General › Voice › Voice model: Download voice model (the trader's opt-in;
+    /// never at startup), Cancel while it downloads, Retry after a failure; none once ready.
+    fn voice_pack_buttons(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let status = crate::voice_input::pack_status();
+        let label = match &status {
+            crate::voice_input::PackStatus::Downloading { .. } => "Cancel",
+            crate::voice_input::PackStatus::Failed(_) => "Retry download",
+            s if s.can_download() => "Download voice model",
+            _ => return div().into_any_element(),
+        };
+        // While it downloads, the progress line repaints a few times a second (only then).
+        if matches!(status, crate::voice_input::PackStatus::Downloading { .. })
+            && !self.voice_tick.get()
+        {
+            self.voice_tick.set(true);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    v.voice_tick.set(false);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.button(("voice-pack", i), label.to_owned())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, _, cx| {
+                    v.select(i);
+                    v.voice_pack_press(cx);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// Download voice model, or Cancel it.
+    fn voice_pack_press(&mut self, cx: &mut Context<Self>) {
+        crate::voice_input::note_mode(crate::picker_view::settings(cx).voice_mode);
+        if crate::voice_input::installing() {
+            crate::voice_input::cancel_install();
+        } else if crate::voice_input::pack_status().can_download() {
+            let started = crate::voice_input::start_install();
+            if let (Err(e), Some(i)) = (started, schema::index_of(schema::VOICE_PACK_KEY)) {
+                self.note = Some((i, e, Tone::Problem));
+            }
+        }
+        cx.notify();
     }
 
     /// A quiet outlined button (Edit…, Change…, Override…).

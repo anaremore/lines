@@ -69,6 +69,9 @@ pub enum Command {
     Menu,
     /// Every command, searchable.
     Palette,
+    /// Commands, listening: tap-to-speak into its query (`crate::voice_input`). Unbound by
+    /// default (Alt+V is the chart's outside Commands; Ctrl+Alt is AltGr on Windows).
+    VoiceCommands,
     SaveAs,
     Open,
     /// Restart into the downloaded, verified update (held while anything is trading).
@@ -955,6 +958,7 @@ pub fn label(c: Command) -> String {
         Command::ToggleDrawingTools => "Drawing tools: show/hide".into(),
         Command::Menu => "Pane menu".into(),
         Command::Palette => "Command palette".into(),
+        Command::VoiceCommands => "Commands: voice input".into(),
         Command::SaveAs => "Save workspace as…".into(),
         Command::Open => "Open workspace…".into(),
         Command::RestartToUpdate => "Restart to update".into(),
@@ -1205,6 +1209,7 @@ pub fn palette() -> Vec<Command> {
         Command::TradePeriod(crate::trade_marks::Period::Week),
         Command::TradePeriod(crate::trade_marks::Period::All),
         Command::ShowKeys,
+        Command::VoiceCommands,
         Command::ToggleLevels,
         Command::ToggleLevelLabels,
         Command::LevelLabelPlace(crate::levels_layer::LabelPlace::Axis),
