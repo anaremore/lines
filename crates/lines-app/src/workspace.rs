@@ -3145,6 +3145,7 @@ impl WindowView {
     /// the selected command.
     fn prompt_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let list_now = self.list_now(cx);
+        let now = Instant::now();
         match self.prompt.as_mut() {
             Some(Prompt::SaveAs { text, error }) => match wsdoc::valid_name(text.text()) {
                 Ok(name) => {
@@ -3186,10 +3187,8 @@ impl WindowView {
             }
             // Spoken words that just filled the query: the row they rank first is seen before
             // Enter runs it (a spoken "sell market" never runs on an Enter already on its way).
-            Some(Prompt::Palette { voice, error, .. })
-                if voice.settling(Instant::now()).is_some() =>
-            {
-                *error = voice.settling(Instant::now()).map(str::to_owned);
+            Some(Prompt::Palette { voice, error, .. }) if voice.settling(now).is_some() => {
+                *error = voice.settling(now).map(str::to_owned);
             }
             Some(Prompt::Palette {
                 shown,

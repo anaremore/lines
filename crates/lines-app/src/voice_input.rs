@@ -510,7 +510,7 @@ impl PaletteVoice {
     pub fn settling(&self, now: Instant) -> Option<&'static str> {
         let at = self.arrived?;
         (now.saturating_duration_since(at) < crate::palette_order::AI_SETTLE)
-            .then_some(crate::palette_order::VOICE_JUST_ARRIVED)
+            .then_some(WORDS_JUST_ARRIVED)
     }
 
     /// A take is opening, recording or transcribing.
@@ -786,6 +786,10 @@ pub fn stamp_arrival(order: &mut Option<Box<crate::palette_order::TypedOrder>>, 
         o.arrived = Some(now);
     }
 }
+
+/// Enter on a command row a take's words ranked first, before they have been seen.
+pub const WORDS_JUST_ARRIVED: &str =
+    "the spoken words just changed: check the command, then press again";
 
 /// What says a take failed: nothing for a cancel (the trader asked for it), else the problem.
 fn problem(e: String) -> Phase {
@@ -1304,7 +1308,8 @@ mod tests {
 
     #[test]
     fn spoken_words_settle_before_enter_runs_a_command_row() {
-        use crate::palette_order::{AI_SETTLE, VOICE_JUST_ARRIVED};
+        use crate::palette_order::AI_SETTLE;
+        const VOICE_JUST_ARRIVED: &str = WORDS_JUST_ARRIVED;
         let mut v = PaletteVoice::with_recorder(Arc::new(PttRecorder::new()));
         let now = Instant::now();
         assert_eq!(v.settling(now), None);
