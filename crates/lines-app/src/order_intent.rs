@@ -373,7 +373,7 @@ fn parse_with(text: &str, is_symbol: impl Fn(&str) -> bool) -> Reflex {
     let has_num = toks.iter().any(|t| match t {
         Tok::Num(_) => true,
         // `-10`: refused below as a negative number.
-        Tok::Word(w) => w.strip_prefix('-').is_some_and(|r| is_number(r)),
+        Tok::Word(w) => w.strip_prefix('-').is_some_and(is_number),
         _ => false,
     });
     if !(has_side && has_symbol && has_num) {
