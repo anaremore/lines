@@ -345,6 +345,8 @@ impl ControlLayer {
                             "qty": { "type": "string", "description": "Positive order quantity (e.g. \"1\")." },
                             "price": { "type": "string", "description": "Limit price (required for limit orders)." },
                             "stop_price": { "type": "string", "description": "Stop trigger price (required for stop orders)." },
+                            "stop_loss": { "type": "string", "description": "Optional bracket stop loss: an exact price (\"7690.00\") or a distance from the entry (\"10pt\", \"40t\")." },
+                            "take_profit": { "type": "string", "description": "Optional bracket take profit: an exact price or a distance from the entry (\"10pt\", \"40t\")." },
                             "ttl_secs": { "type": "integer", "minimum": MIN_ORDER_TTL_SECS, "maximum": MAX_ORDER_TTL_SECS, "default": DEFAULT_ORDER_TTL_SECS },
                             "max_drift_ticks": { "type": "integer", "minimum": 0, "maximum": 100, "default": DEFAULT_MAX_DRIFT_TICKS }
                         },
@@ -517,7 +519,7 @@ impl ControlLayer {
                         let ttl = Duration::from_secs(
                             prop.ttl_secs.clamp(MIN_ORDER_TTL_SECS, MAX_ORDER_TTL_SECS),
                         );
-                        (ActionProposal::PlaceOrder(prop), sum, ttl)
+                        (ActionProposal::PlaceOrder(Box::new(prop)), sum, ttl)
                     }
                     Err(e) => {
                         self.audit.record(AuditRecord {

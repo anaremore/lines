@@ -992,6 +992,72 @@ pub struct Staged {
     /// The order opened or added to the position when staged: it may carry legs. A reducing
     /// order stages without legs or handles (as the menu's rows attach no bracket to it).
     pub bracketable: bool,
+    /// Staged from the Commands menu with its own size (`offer.qty`), not the chart's: Place
+    /// sends that size whatever the chart's size control says.
+    pub own_qty: bool,
+}
+
+/// An order typed in the Commands menu, to stage on a chart of `product` (once the chart
+/// shows it: a chart switched to it stages when its market comes).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TypedStage {
+    pub product: lines_core::ProductId,
+    /// The contract its prices were resolved on: staged only on it.
+    pub contract: ContractKey,
+    pub order: MenuOrder,
+    pub qty: Qty,
+    pub stop: Option<Price>,
+    pub target: Option<Price>,
+}
+
+/// A typed order that would fill or trigger the moment it is placed: not staged.
+pub const TYPED_CROSSES: &str = "it would fill or trigger at once: press Ctrl+Enter to send it";
+/// A typed order resolved on another contract than the chart shows.
+pub const TYPED_CONTRACT: &str = "the chart shows another contract: type the order again";
+/// How long a chart waits for its new product's market to stage a typed order.
+pub const TYPED_STAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The typed order wasn't staged in time.
+pub const TYPED_STAGE_EXPIRED: &str = "The typed order wasn't staged: no market came in time";
+/// A typed order with legs that would reduce the position.
+pub const TYPED_REDUCES: &str = "it reduces the position: a stop or target can't go on it";
+
+/// Stage typed order `p` in context `ctx` (the chart's account, contract and market), with its
+/// own size and legs. Refused when the chart shows another product, when it would fill or
+/// trigger at once, when its legs are on the wrong side, or when it carries legs and reduces.
+pub fn stage_typed(
+    p: &TypedStage,
+    ctx: &crate::dom_trade::EntryCtx,
+) -> Result<Staged, &'static str> {
+    if ctx.contract.product != p.product {
+        return Err(CHART_CHANGED);
+    }
+    if ctx.contract != p.contract {
+        return Err(TYPED_CONTRACT);
+    }
+    if crosses(&p.order, ctx.best_bid, ctx.best_ask, ctx.last) {
+        return Err(TYPED_CROSSES);
+    }
+    let bracketable = crate::dom_trade::opens_or_adds(p.order.side, ctx.position);
+    if (p.stop.is_some() || p.target.is_some()) && !bracketable {
+        return Err(TYPED_REDUCES);
+    }
+    let s = Staged {
+        order: p.order,
+        offer: Offer {
+            contract: ctx.contract,
+            qty: p.qty,
+            bracket: ctx.bracket,
+            account: account_key(&ctx.account),
+        },
+        stop: p.stop,
+        target: p.target,
+        bracketable,
+        own_qty: true,
+    };
+    match s.leg_refusal() {
+        Some(why) => Err(why),
+        None => Ok(s),
+    }
 }
 
 /// Stage menu order `o`, offered with `offer`, in context `ctx`: refused like the menu row
@@ -1030,6 +1096,7 @@ pub fn stage(
         stop,
         target,
         bracketable,
+        own_qty: false,
     })
 }
 
@@ -1150,7 +1217,7 @@ pub fn staged_command(
 ) -> Result<TradeCommand, Refusal> {
     use crate::dom_trade::{Arming, DomColumn, click};
     if ctx.contract != s.offer.contract
-        || ctx.qty != s.offer.qty
+        || (!s.own_qty && ctx.qty != s.offer.qty)
         || account_key(&ctx.account) != s.offer.account
     {
         return Err(Refusal(CHART_CHANGED));
@@ -1168,6 +1235,7 @@ pub fn staged_command(
     // The entry alone: the legs are the chart's, never the preset's.
     let plain = crate::dom_trade::EntryCtx {
         bracket: None,
+        qty: s.offer.qty,
         ..ctx.clone()
     };
     let col = if s.order.side == Side::Buy {
@@ -2760,6 +2828,79 @@ mod tests {
             stop: false,
             price: p(price),
         }
+    }
+
+    /// An order typed in the Commands menu stages with its own size and legs, and Place sends
+    /// that size (not the chart's), as one bracket; it is refused on another product, when it
+    /// would fill at once, and when it carries legs but reduces the position.
+    #[test]
+    fn typed_orders_stage_with_their_own_size_and_legs() {
+        let c = menu_ctx(0, true);
+        let typed = TypedStage {
+            product: lines_feed::catalog::ES,
+            contract: c.contract,
+            order: buy_at(6010.00),
+            qty: Qty(10),
+            stop: Some(p(6000.00)),
+            target: Some(p(6020.00)),
+        };
+        let s = stage_typed(&typed, &c).unwrap();
+        assert!(s.own_qty);
+        assert_eq!((s.stop, s.target), (Some(p(6000.00)), Some(p(6020.00))));
+        match staged_command(&s, &c).unwrap() {
+            TradeCommand::PlaceBracket(b) => {
+                assert_eq!(b.entry.qty, Qty(10), "its own size, not the chart's 2");
+                assert_eq!(b.stop_loss, Some(p(6000.00)));
+                assert_eq!(b.take_profit, Some(p(6020.00)));
+            }
+            other => panic!("{other:?}"),
+        }
+        // The chart's size changing doesn't matter to it; its account changing does.
+        let other_size = crate::dom_trade::EntryCtx {
+            qty: Qty(5),
+            ..c.clone()
+        };
+        assert!(staged_command(&s, &other_size).is_ok());
+        let other_account = crate::dom_trade::EntryCtx {
+            account: AccountId::new("other"),
+            ..c.clone()
+        };
+        assert_eq!(
+            staged_command(&s, &other_account),
+            Err(Refusal(CHART_CHANGED))
+        );
+        let other_product = TypedStage {
+            product: lines_feed::catalog::NQ,
+            ..typed
+        };
+        assert_eq!(stage_typed(&other_product, &c), Err(CHART_CHANGED));
+        let other_month = TypedStage {
+            contract: lines_core::ContractKey::monthly(
+                lines_feed::catalog::ES,
+                2027,
+                lines_core::Month::new(3).unwrap(),
+            ),
+            ..typed
+        };
+        assert_eq!(stage_typed(&other_month, &c), Err(TYPED_CONTRACT));
+        let crossing = TypedStage {
+            order: buy_at(6013.00),
+            ..typed
+        };
+        assert_eq!(stage_typed(&crossing, &c), Err(TYPED_CROSSES));
+        let long = menu_ctx(3, true);
+        let reducing = TypedStage {
+            order: sell_at(6015.00),
+            stop: Some(p(6020.00)),
+            target: None,
+            ..typed
+        };
+        assert_eq!(stage_typed(&reducing, &long), Err(TYPED_REDUCES));
+        let inverted = TypedStage {
+            stop: Some(p(6015.00)),
+            ..typed
+        };
+        assert_eq!(stage_typed(&inverted, &c), Err(STOP_ABOVE));
     }
 
     /// Bid 6012.00, ask 6012.25; 2 lots; a 2/4 preset when `bracket`.

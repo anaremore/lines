@@ -11,9 +11,9 @@ use lines_core::{CivilDate, ContractKey, Price, Qty, UtcMillis};
 use super::TradingCore;
 use crate::agent::{AgentId, AgentLimits, AgentState};
 use crate::broker::Origin;
-use crate::command::{Command, Envelope, OrderSpec, Reject, RejectCode, Source};
+use crate::command::{BracketSpec, Command, Envelope, OrderSpec, Reject, RejectCode, Source};
 use crate::extension::AccountKind;
-use crate::types::{AccountId, Money, OrderId, Side};
+use crate::types::{AccountId, Money, OrderId, OrderKind, Side};
 
 const RATE_WINDOW_MS: i64 = 60_000;
 
@@ -58,6 +58,93 @@ impl Default for AgentGateState {
             account_kinds: HashMap::new(),
         }
     }
+}
+
+/// A bracket's protective legs must sit on the protective side of a priced entry: below it
+/// (stop) and above it (target) for a buy, the reverse for a sell. A market entry has no price
+/// to compare against here, but its two legs must still be in order (a buy's stop below its
+/// target).
+fn check_bracket_sides(b: &BracketSpec) -> Result<(), Reject> {
+    let entry = match b.entry.kind {
+        OrderKind::Limit { price } => price,
+        OrderKind::Stop { trigger } => trigger,
+        OrderKind::StopLimit { limit, .. } => limit,
+        OrderKind::Market => {
+            if let (Some(s), Some(t)) = (b.stop_loss, b.take_profit) {
+                let ok = if b.entry.side == Side::Buy {
+                    s < t
+                } else {
+                    s > t
+                };
+                if !ok {
+                    return Err(deny("bracket stop loss and take profit are inverted"));
+                }
+            }
+            return Ok(());
+        }
+    };
+    let (stop_ok, target_ok) = match b.entry.side {
+        Side::Buy => (
+            b.stop_loss.is_none_or(|s| s < entry),
+            b.take_profit.is_none_or(|t| t > entry),
+        ),
+        Side::Sell => (
+            b.stop_loss.is_none_or(|s| s > entry),
+            b.take_profit.is_none_or(|t| t < entry),
+        ),
+    };
+    let side = match b.entry.side {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    };
+    if !stop_ok {
+        let want = if b.entry.side == Side::Buy {
+            "below"
+        } else {
+            "above"
+        };
+        return Err(deny(format!(
+            "bracket stop loss must be {want} the entry price for a {side}"
+        )));
+    }
+    if !target_ok {
+        let want = if b.entry.side == Side::Buy {
+            "above"
+        } else {
+            "below"
+        };
+        return Err(deny(format!(
+            "bracket take profit must be {want} the entry price for a {side}"
+        )));
+    }
+    Ok(())
+}
+
+/// A market bracket's legs against the live `mark`: a buy's stop below it and target above
+/// it, a sell's the reverse (whichever legs are present).
+fn check_legs_against(b: &BracketSpec, mark: Price) -> Result<(), Reject> {
+    let buy = b.entry.side == Side::Buy;
+    let stop_ok = b
+        .stop_loss
+        .is_none_or(|s| if buy { s < mark } else { s > mark });
+    let target_ok = b
+        .take_profit
+        .is_none_or(|t| if buy { t > mark } else { t < mark });
+    if !stop_ok {
+        return Err(deny(format!(
+            "bracket stop loss must be {} the live market for a market {}",
+            if buy { "below" } else { "above" },
+            if buy { "buy" } else { "sell" }
+        )));
+    }
+    if !target_ok {
+        return Err(deny(format!(
+            "bracket take profit must be {} the live market for a market {}",
+            if buy { "above" } else { "below" },
+            if buy { "buy" } else { "sell" }
+        )));
+    }
+    Ok(())
 }
 
 impl TradingCore {
@@ -215,6 +302,14 @@ impl TradingCore {
                 self.check_agent_order(account, spec)?;
             }
             Command::PlaceBracket(b) => {
+                check_bracket_sides(b)?;
+                // A market entry fills near the live mark: each leg must sit strictly on its
+                // protective side of it, or a leg the market already passed fills at once.
+                if b.entry.kind == OrderKind::Market
+                    && let Some(mark) = self.marks.get(&b.entry.contract).and_then(|m| m.price())
+                {
+                    check_legs_against(b, mark)?;
+                }
                 self.check_agent_rate(now, false)?;
                 self.check_agent_order(account, &b.entry)?;
             }

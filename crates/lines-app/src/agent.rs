@@ -801,16 +801,148 @@ impl AppActionProvider {
         }
         Ok(acct)
     }
+}
 
-    fn current_ref_price(&self, symbol: &str) -> Option<(f64, lines_core::Product, ContractKey)> {
-        let store = self.find_store(symbol)?;
-        let data = store.read();
-        let prod = data.product.clone();
-        let contract = data.contract?;
-        let px = data.last_trade.or(data.bid).or(data.ask)?;
-        let px_f = prod.price.scale.to_f64(px);
-        Some((px_f, prod, contract))
+/// A feed's quote, the book's top first (a feed with depth alone still has a touch), the
+/// store's own bid and ask after it.
+fn quote_of(data: &lines_feed::store::ChartData) -> crate::order_intent::Market {
+    crate::order_intent::Market {
+        bid: data.book.best_bid().map(|b| b.0).or(data.bid),
+        ask: data.book.best_ask().map(|a| a.0).or(data.ask),
+        last: data.last_trade,
     }
+}
+
+/// The price an agent proposal is measured against for drift: the last trade, else the bid,
+/// else the ask (each from the book first).
+fn ref_price_of(data: &lines_feed::store::ChartData) -> Option<Price> {
+    let q = quote_of(data);
+    q.last.or(q.bid).or(q.ask)
+}
+
+/// The touch a market order of `side` takes now: the ask for a buy, the bid for a sell, else
+/// the last trade.
+fn touch_of(q: crate::order_intent::Market, side: Side) -> Option<Price> {
+    match side {
+        Side::Buy => q.ask.or(q.last),
+        Side::Sell => q.bid.or(q.last),
+    }
+}
+
+/// A market bracket's legs against the live touch: each present leg strictly on its
+/// protective side (a buy's stop below the ask and target above it, a sell's the reverse).
+/// A drift within the limit can still carry the touch past a tight leg; with no touch at all
+/// the legs can't be checked and the order is refused.
+fn check_market_legs(
+    side: Side,
+    stop: Option<Price>,
+    target: Option<Price>,
+    touch: Option<Price>,
+) -> Result<(), String> {
+    if stop.is_none() && target.is_none() {
+        return Ok(());
+    }
+    let touch = touch.ok_or("no live quote to check the bracket legs against; order aborted")?;
+    let buy = side == Side::Buy;
+    if stop.is_some_and(|s| if buy { s >= touch } else { s <= touch }) {
+        return Err(
+            "the market reached the stop loss since the proposal; order aborted".to_owned(),
+        );
+    }
+    if target.is_some_and(|t| if buy { t <= touch } else { t >= touch }) {
+        return Err(
+            "the market reached the take profit since the proposal; order aborted".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// The command an approved order proposal sends, checked against the feed's state now: the
+/// price drift since the proposal and, for a market bracket, the legs against the live touch.
+fn order_command(
+    p: &OrderProposal,
+    data: &lines_feed::store::ChartData,
+) -> Result<TradeCommand, String> {
+    let prod = data.product.clone();
+    let contract = data
+        .contract
+        .ok_or_else(|| format!("feed for '{}' has no resolved contract", p.symbol))?;
+    let now_px = ref_price_of(data)
+        .map(|px| prod.price.scale.to_f64(px))
+        .ok_or_else(|| format!("feed for '{}' has no price", p.symbol))?;
+    // Price-drift check (decision 0040 M2).
+    if let Some(ref_px) = p.reference_price {
+        let tick_f = prod.price.tick as f64 * prod.price.scale.num() as f64
+            / prod.price.scale.den().max(1) as f64;
+        if tick_f > 0.0 {
+            let drift_ticks = ((now_px - ref_px).abs() / tick_f).round() as u32;
+            if drift_ticks > p.max_drift_ticks {
+                return Err(format!(
+                    "price drifted {drift_ticks} ticks since proposal (max {}); order aborted",
+                    p.max_drift_ticks
+                ));
+            }
+        }
+    }
+    let side = if p.side == "buy" {
+        Side::Buy
+    } else {
+        Side::Sell
+    };
+    let qty = prod
+        .qty
+        .parse_decimal(&p.qty)
+        .map_err(|e| format!("invalid qty: {e}"))?;
+    let kind = match p.kind.as_str() {
+        "market" => OrderKind::Market,
+        "limit" => {
+            let units = prod
+                .price
+                .scale
+                .parse_decimal(p.price.as_deref().unwrap_or(""))
+                .map_err(|e| format!("invalid limit price: {e}"))?;
+            OrderKind::Limit {
+                price: Price(units),
+            }
+        }
+        "stop" => {
+            let units = prod
+                .price
+                .scale
+                .parse_decimal(p.stop_price.as_deref().unwrap_or(""))
+                .map_err(|e| format!("invalid stop price: {e}"))?;
+            OrderKind::Stop {
+                trigger: Price(units),
+            }
+        }
+        other => return Err(format!("unsupported order kind '{other}'")),
+    };
+    let leg = |v: &Option<String>| {
+        v.as_deref()
+            .map(|v| crate::order_intent::parse_price(v, &prod))
+            .transpose()
+    };
+    let (stop_loss, take_profit) = (leg(&p.stop_loss)?, leg(&p.take_profit)?);
+    let entry = OrderSpec {
+        account: AccountId::new(&p.account),
+        contract,
+        side,
+        qty,
+        kind,
+    };
+    if kind == OrderKind::Market {
+        check_market_legs(side, stop_loss, take_profit, touch_of(quote_of(data), side))?;
+    }
+    let command = if stop_loss.is_some() || take_profit.is_some() {
+        TradeCommand::PlaceBracket(lines_trading::BracketSpec {
+            entry,
+            take_profit,
+            stop_loss,
+        })
+    } else {
+        TradeCommand::PlaceOrder(entry)
+    };
+    Ok(command)
 }
 
 impl ActionProvider for AppActionProvider {
@@ -832,11 +964,7 @@ impl ActionProvider for AppActionProvider {
             let contract = data.contract.ok_or_else(|| {
                 format!("feed for '{}' has no resolved contract yet", args.symbol)
             })?;
-            let px = data
-                .last_trade
-                .or(data.bid)
-                .or(data.ask)
-                .map(|p| prod.price.scale.to_f64(p));
+            let px = ref_price_of(&data).map(|p| prod.price.scale.to_f64(p));
             (prod, contract, px)
         };
         {
@@ -892,6 +1020,29 @@ impl ActionProvider for AppActionProvider {
                 ));
             }
         }
+        // Bracket legs: exact prices on the product's tick grid, on the protective side of the
+        // entry (a market entry's from the touch now), through the Commands menu's resolver.
+        let (stop_loss, take_profit) = if args.stop_loss.is_some() || args.take_profit.is_some() {
+            let market = quote_of(&store.read());
+            let intent = crate::order_intent::ParsedOrderIntent {
+                symbol: prod.symbol.to_owned(),
+                side: side.to_owned(),
+                kind: kind.clone(),
+                qty: args.qty.clone(),
+                entry_price: match kind.as_str() {
+                    "limit" => args.price.clone(),
+                    "stop" => args.stop_price.clone(),
+                    _ => None,
+                },
+                stop_leg: args.stop_loss.clone(),
+                target_leg: args.take_profit.clone(),
+            };
+            let t = crate::order_intent::resolve(&intent, &prod, contract, market)?;
+            let exact = |p: Option<Price>| p.map(|p| crate::order_intent::exact_decimal(p, &prod));
+            (exact(t.stop), exact(t.target))
+        } else {
+            (None, None)
+        };
         let ttl_secs = args
             .ttl_secs
             .unwrap_or(DEFAULT_ORDER_TTL_SECS)
@@ -905,8 +1056,15 @@ impl ActionProvider for AppActionProvider {
             "stop" => format!("STP @ {}", args.stop_price.as_deref().unwrap_or("")),
             _ => kind.clone(),
         };
+        let mut legs = String::new();
+        if let Some(sl) = &stop_loss {
+            legs.push_str(&format!(" · SL {sl}"));
+        }
+        if let Some(tp) = &take_profit {
+            legs.push_str(&format!(" · TP {tp}"));
+        }
         let summary = format!(
-            "{} {} {} {} on {} [{}]",
+            "{} {} {} {}{legs} on {} [{}]",
             side.to_uppercase(),
             qty_str,
             contract_label,
@@ -924,6 +1082,8 @@ impl ActionProvider for AppActionProvider {
             qty: qty_str,
             price: args.price.clone(),
             stop_price: args.stop_price.clone(),
+            stop_loss,
+            take_profit,
             reference_price: ref_price,
             max_drift_ticks,
             ttl_secs,
@@ -934,10 +1094,18 @@ impl ActionProvider for AppActionProvider {
     fn prepare_action(&self, proposal: &ActionProposal) -> Result<String, String> {
         match proposal {
             ActionProposal::PlaceOrder(p) => Ok(format!(
-                "{} {} {} [{}]",
+                "{} {} {}{}{} [{}]",
                 p.side.to_uppercase(),
                 p.qty,
                 p.contract,
+                p.stop_loss
+                    .as_deref()
+                    .map(|v| format!(" · SL {v}"))
+                    .unwrap_or_default(),
+                p.take_profit
+                    .as_deref()
+                    .map(|v| format!(" · TP {v}"))
+                    .unwrap_or_default(),
                 p.account_badge
             )),
             ActionProposal::CancelOrder { account, order_id } => {
@@ -980,66 +1148,13 @@ impl ActionProvider for AppActionProvider {
         match proposal {
             ActionProposal::PlaceOrder(p) => {
                 let _ = self.verify_paper_account(&p.account)?;
-                let (now_px, prod, contract) = self
-                    .current_ref_price(&p.symbol)
+                let store = self
+                    .find_store(&p.symbol)
                     .ok_or_else(|| format!("feed for '{}' is no longer active", p.symbol))?;
-                // Price-drift check (decision 0040 M2).
-                if let Some(ref_px) = p.reference_price {
-                    let tick_f = prod.price.tick as f64 * prod.price.scale.num() as f64
-                        / prod.price.scale.den().max(1) as f64;
-                    if tick_f > 0.0 {
-                        let drift_ticks = ((now_px - ref_px).abs() / tick_f).round() as u32;
-                        if drift_ticks > p.max_drift_ticks {
-                            return Err(format!(
-                                "price drifted {drift_ticks} ticks since proposal (max {}); order aborted",
-                                p.max_drift_ticks
-                            ));
-                        }
-                    }
-                }
-                let side = if p.side == "buy" {
-                    Side::Buy
-                } else {
-                    Side::Sell
-                };
-                let qty = prod
-                    .qty
-                    .parse_decimal(&p.qty)
-                    .map_err(|e| format!("invalid qty: {e}"))?;
-                let kind = match p.kind.as_str() {
-                    "market" => OrderKind::Market,
-                    "limit" => {
-                        let units = prod
-                            .price
-                            .scale
-                            .parse_decimal(p.price.as_deref().unwrap_or(""))
-                            .map_err(|e| format!("invalid limit price: {e}"))?;
-                        OrderKind::Limit {
-                            price: Price(units),
-                        }
-                    }
-                    "stop" => {
-                        let units = prod
-                            .price
-                            .scale
-                            .parse_decimal(p.stop_price.as_deref().unwrap_or(""))
-                            .map_err(|e| format!("invalid stop price: {e}"))?;
-                        OrderKind::Stop {
-                            trigger: Price(units),
-                        }
-                    }
-                    other => return Err(format!("unsupported order kind '{other}'")),
-                };
-                let cmd_id = self.trading_handle.submit(
-                    TradeSource::Agent(AgentId(1)),
-                    TradeCommand::PlaceOrder(OrderSpec {
-                        account: AccountId::new(&p.account),
-                        contract,
-                        side,
-                        qty,
-                        kind,
-                    }),
-                );
+                let command = order_command(p, &store.read())?;
+                let cmd_id = self
+                    .trading_handle
+                    .submit(TradeSource::Agent(AgentId(1)), command);
                 Ok(serde_json::json!({
                     "submitted": true,
                     "command_id": cmd_id.0,
@@ -1047,7 +1162,9 @@ impl ActionProvider for AppActionProvider {
                     "contract": p.contract,
                     "side": p.side,
                     "qty": p.qty,
-                    "kind": p.kind
+                    "kind": p.kind,
+                    "stop_loss": p.stop_loss,
+                    "take_profit": p.take_profit
                 }))
             }
             ActionProposal::CancelOrder { account, order_id } => {
@@ -1125,6 +1242,8 @@ pub struct AgentRuntime {
     control: Arc<ControlLayer>,
     paper_acting: Arc<AtomicBool>,
     allowed_products: Arc<RwLock<Vec<ProductId>>>,
+    /// Settings' agent max order qty and max position (absent: the core's defaults).
+    sizes: RwLock<(Option<i64>, Option<i64>)>,
     trading_handle: TradingHandle,
     strategies: Arc<RwLock<Option<Arc<dyn StrategySource>>>>,
     workspace: Arc<RwLock<WorkspaceSummary>>,
@@ -1186,6 +1305,7 @@ impl AgentRuntime {
             control,
             paper_acting,
             allowed_products,
+            sizes: RwLock::new((None, None)),
             trading_handle,
             strategies: strategies_slot,
             workspace: workspace_slot,
@@ -1225,6 +1345,8 @@ impl AgentRuntime {
         }
     }
 
+    /// Allowed products changed (Settings › General): sent with the configured sizes, so a
+    /// change here never resets them.
     pub fn set_allowed_products(&self, symbols: &[String]) {
         let ids: Vec<ProductId> = symbols
             .iter()
@@ -1233,11 +1355,34 @@ impl AgentRuntime {
         *self
             .allowed_products
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = ids.clone();
-        let limits = AgentLimits {
-            allowed_products: ids,
-            ..AgentLimits::default()
-        };
+            .unwrap_or_else(|e| e.into_inner()) = ids;
+        self.send_limits();
+    }
+
+    /// The agent's largest order and position (Settings › General; absent: the core's
+    /// defaults). Kept here and sent with every limits change.
+    pub fn set_sizes(&self, max_order_qty: Option<i64>, max_position: Option<i64>) {
+        *self.sizes.write().unwrap_or_else(|e| e.into_inner()) = (max_order_qty, max_position);
+    }
+
+    /// The limits as configured: allowed products and sizes, the rest the core's defaults.
+    pub fn limits(&self) -> AgentLimits {
+        agent_limits(
+            self.allowed_products
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            *self.sizes.read().unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Send the configured limits to the core (a human's change: `Origin::Manual`).
+    fn send_limits(&self) {
+        let limits = self.limits();
+        if let Err(e) = limits.validate() {
+            tracing::warn!(error = %e, "agent limits not sent");
+            return;
+        }
         let _ = self.trading_handle.submit(
             TradeSource::Palette,
             TradeCommand::SetAgentLimits { limits },
@@ -1316,6 +1461,28 @@ impl AgentRuntime {
             rt.set_allowed_products(symbols);
         }
     }
+
+    pub fn apply_limits(cx: &mut App, max_order_qty: Option<i64>, max_position: Option<i64>) {
+        if let Some(rt) = cx.try_global::<AgentRuntime>() {
+            rt.set_sizes(max_order_qty, max_position);
+            rt.send_limits();
+        }
+    }
+}
+
+/// [`AgentLimits`] from the settings: `allowed` products and the sizes (absent: the core's
+/// defaults, 1 and 2); everything else the core's fail-closed defaults.
+pub(crate) fn agent_limits(
+    allowed: Vec<ProductId>,
+    (max_order_qty, max_position): (Option<i64>, Option<i64>),
+) -> AgentLimits {
+    let d = AgentLimits::default();
+    AgentLimits {
+        allowed_products: allowed,
+        max_order_qty: max_order_qty.unwrap_or(d.max_order_qty),
+        max_position: max_position.unwrap_or(d.max_position),
+        ..d
+    }
 }
 
 #[cfg(test)]
@@ -1323,6 +1490,21 @@ mod tests {
     use super::*;
     use lines_agent::{ClientKind, PeerInfo, Scope, protocol::Request};
     use serde_json::json;
+
+    /// Settings' sizes ride with every limits change: changing allowed products never resets
+    /// them to the core's defaults, and absent sizes are the defaults.
+    #[test]
+    fn agent_limits_keep_the_configured_sizes() {
+        let l = agent_limits(vec![catalog::MES], (Some(10), Some(20)));
+        assert_eq!(l.allowed_products, vec![catalog::MES]);
+        assert_eq!((l.max_order_qty, l.max_position), (10, 20));
+        assert_eq!(l.validate(), Ok(()));
+        let d = agent_limits(Vec::new(), (None, None));
+        assert_eq!(d, AgentLimits::default());
+        // Rebuilt after an allowed-products change from the same sizes: unchanged.
+        let again = agent_limits(vec![catalog::MES, catalog::ES], (Some(10), Some(20)));
+        assert_eq!((again.max_order_qty, again.max_position), (10, 20));
+    }
 
     #[test]
     fn fmt_qty_formats_futures_and_fractional_crypto() {
@@ -1675,5 +1857,112 @@ mod tests {
             json!({ "symbol": "ESZ26", "max_consecutive_losses": 2 }),
         );
         assert_eq!(v["skipped"], 1);
+    }
+
+    fn es_data(
+        last: Option<i64>,
+        bid: Option<i64>,
+        ask: Option<i64>,
+    ) -> lines_feed::store::ChartData {
+        let es = catalog::get(catalog::ES).unwrap();
+        let z26 = ContractKey::monthly(es.id, 2026, lines_core::Month::new(12).unwrap());
+        let mut d = lines_feed::store::ChartData::new(
+            es,
+            Some(z26),
+            lines_core::Capabilities::default(),
+            "test",
+            60_000,
+            100,
+        );
+        d.last_trade = last.map(Price);
+        // Depth only: the book carries the touch, the store's own quote is empty.
+        if let Some(b) = bid {
+            d.book.set(BookSide::Bid, Price(b), lines_core::Qty(5), 1);
+        }
+        if let Some(a) = ask {
+            d.book.set(BookSide::Ask, Price(a), lines_core::Qty(5), 1);
+        }
+        d
+    }
+
+    fn market_proposal(side: &str, stop: Option<&str>, target: Option<&str>) -> OrderProposal {
+        OrderProposal {
+            account: "paper-1".into(),
+            account_badge: "PAPER".into(),
+            symbol: "ES".into(),
+            contract: "ESZ26".into(),
+            side: side.into(),
+            kind: "market".into(),
+            qty: "1".into(),
+            price: None,
+            stop_price: None,
+            stop_loss: stop.map(Into::into),
+            take_profit: target.map(Into::into),
+            reference_price: Some(6000.0),
+            // Wide: the legs are refused for the touch, not for the drift.
+            max_drift_ticks: 100,
+            ttl_secs: 60,
+        }
+    }
+
+    #[test]
+    fn a_market_bracket_is_refused_once_the_touch_reaches_a_leg() {
+        // Proposed at 6000.00 with a 4-tick stop and target; the market moves 5 ticks, within
+        // the drift limit, through the stop (a buy) or the target (a sell).
+        let moved = es_data(None, Some(599_875), Some(599_900));
+        let e = order_command(
+            &market_proposal("buy", Some("5999.00"), Some("6001.00")),
+            &moved,
+        )
+        .unwrap_err();
+        assert!(e.contains("stop loss"), "{e}");
+        let e = order_command(
+            &market_proposal("sell", Some("6001.00"), Some("5999.00")),
+            &moved,
+        )
+        .unwrap_err();
+        assert!(e.contains("take profit"), "{e}");
+        let up = es_data(None, Some(600_100), Some(600_125));
+        let e = order_command(&market_proposal("buy", None, Some("6001.00")), &up).unwrap_err();
+        assert!(e.contains("take profit"), "{e}");
+        let e = order_command(&market_proposal("sell", Some("6001.00"), None), &up).unwrap_err();
+        assert!(e.contains("stop loss"), "{e}");
+        // A touch exactly at the leg is reached.
+        let at = es_data(None, Some(599_875), Some(599_900));
+        assert!(order_command(&market_proposal("buy", Some("5999.00"), None), &at).is_err());
+
+        // Unmoved: one bracket.
+        let still = es_data(None, Some(600_000), Some(600_025));
+        match order_command(
+            &market_proposal("buy", Some("5999.00"), Some("6001.00")),
+            &still,
+        ) {
+            Ok(TradeCommand::PlaceBracket(b)) => {
+                assert_eq!(b.stop_loss, Some(Price(599_900)));
+                assert_eq!(b.take_profit, Some(Price(600_100)));
+            }
+            other => panic!("{other:?}"),
+        }
+        // No quote at all: the legs can't be checked.
+        let empty = es_data(None, None, None);
+        assert!(order_command(&market_proposal("buy", Some("5999.00"), None), &empty).is_err());
+    }
+
+    #[test]
+    fn the_reference_price_falls_back_to_the_book() {
+        // Depth alone (no last, no store quote): the drift is still checked.
+        let far = es_data(None, Some(601_000), Some(601_025));
+        assert_eq!(ref_price_of(&far), Some(Price(601_000)));
+        let mut p = market_proposal("buy", None, None);
+        p.max_drift_ticks = 8;
+        let e = order_command(&p, &far).unwrap_err();
+        assert!(e.contains("drifted"), "{e}");
+        // The last trade first when there is one.
+        let traded = es_data(Some(600_000), Some(601_000), Some(601_025));
+        assert_eq!(ref_price_of(&traded), Some(Price(600_000)));
+        assert!(matches!(
+            order_command(&p, &traded),
+            Ok(TradeCommand::PlaceOrder(_))
+        ));
     }
 }

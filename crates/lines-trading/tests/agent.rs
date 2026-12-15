@@ -9,9 +9,9 @@ use lines_core::{ContractKey, Month, Price, Qty, UtcMillis};
 use lines_feed::catalog;
 use lines_trading::extension::AccountKind;
 use lines_trading::{
-    AccountConfig, AccountId, AgentId, AgentLimits, AgentState, Command, Guardrails, MarketInput,
-    Money, OrderKind, OrderSpec, PaperBroker, PaperConfig, RejectCode, Side, Source, StrategyId,
-    TradingCore,
+    AccountConfig, AccountId, AgentId, AgentLimits, AgentState, BracketSpec, Command, Guardrails,
+    MarketInput, Money, OrderKind, OrderSpec, PaperBroker, PaperConfig, RejectCode, Side, Source,
+    StrategyId, TradingCore,
 };
 
 fn es_contract() -> ContractKey {
@@ -351,4 +351,207 @@ fn forbidden_commands_are_rejected_from_agent_and_stop_agent_is_always_allowed()
     assert!(stop.always_allowed());
     send(&mut core, t0, Source::Agent(AgentId(1)), stop);
     assert!(matches!(core.agent_state(), AgentState::Stopped { .. }));
+}
+
+fn bracket(
+    acct: &AccountId,
+    contract: ContractKey,
+    side: Side,
+    entry: i64,
+    stop: i64,
+    target: i64,
+) -> Command {
+    Command::PlaceBracket(BracketSpec {
+        entry: OrderSpec {
+            account: acct.clone(),
+            contract,
+            side,
+            qty: Qty(1),
+            kind: OrderKind::Limit {
+                price: Price(entry),
+            },
+        },
+        stop_loss: Some(Price(stop)),
+        take_profit: Some(Price(target)),
+    })
+}
+
+fn last_ok(core: &mut TradingCore) -> bool {
+    core.drain()
+        .into_iter()
+        .rev()
+        .find_map(|e| match e {
+            lines_trading::Event::Command { result, .. } => Some(result.is_ok()),
+            _ => None,
+        })
+        .expect("expected a command result")
+}
+
+#[test]
+fn agent_bracket_legs_must_sit_on_the_protective_side_of_the_entry() {
+    let (mut core, acct, contract, t0) = es_setup();
+    allow_es(&mut core, t0);
+    let agent = Source::Agent(AgentId(1));
+
+    // Buy: stop above the entry is inverted.
+    send(
+        &mut core,
+        t0,
+        agent,
+        bracket(&acct, contract, Side::Buy, 599_500, 600_500, 600_500),
+    );
+    let err = last_err(&mut core);
+    assert_eq!(err.code, RejectCode::Agent);
+    assert!(err.message.contains("stop loss must be below"), "{err:?}");
+
+    // Buy: target below the entry is inverted.
+    send(
+        &mut core,
+        t0,
+        agent,
+        bracket(&acct, contract, Side::Buy, 599_500, 599_000, 599_000),
+    );
+    let err = last_err(&mut core);
+    assert!(err.message.contains("take profit must be above"), "{err:?}");
+
+    // Sell: legs mirrored the buy way are inverted.
+    send(
+        &mut core,
+        t0,
+        agent,
+        bracket(&acct, contract, Side::Sell, 600_500, 600_000, 601_000),
+    );
+    let err = last_err(&mut core);
+    assert!(err.message.contains("stop loss must be above"), "{err:?}");
+
+    // Equal to the entry is refused too.
+    send(
+        &mut core,
+        t0,
+        agent,
+        bracket(&acct, contract, Side::Buy, 599_500, 599_500, 600_000),
+    );
+    assert_eq!(last_err(&mut core).code, RejectCode::Agent);
+
+    // A market entry's legs must still be in order.
+    send(
+        &mut core,
+        t0,
+        agent,
+        Command::PlaceBracket(BracketSpec {
+            entry: OrderSpec {
+                account: acct.clone(),
+                contract,
+                side: Side::Buy,
+                qty: Qty(1),
+                kind: OrderKind::Market,
+            },
+            stop_loss: Some(Price(601_000)),
+            take_profit: Some(Price(599_000)),
+        }),
+    );
+    let err = last_err(&mut core);
+    assert!(err.message.contains("inverted"), "{err:?}");
+
+    // Correct buy and sell brackets pass the gate.
+    send(
+        &mut core,
+        t0,
+        agent,
+        bracket(&acct, contract, Side::Buy, 599_500, 599_000, 600_000),
+    );
+    assert!(last_ok(&mut core), "a protective buy bracket is accepted");
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 100),
+        Source::Dom,
+        Command::CancelAll {
+            account: acct.clone(),
+            contract: None,
+        },
+    );
+    let _ = core.drain();
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 200),
+        agent,
+        bracket(&acct, contract, Side::Sell, 600_500, 601_000, 600_000),
+    );
+    assert!(last_ok(&mut core), "a protective sell bracket is accepted");
+}
+
+fn market_bracket(
+    acct: &AccountId,
+    contract: ContractKey,
+    side: Side,
+    stop: Option<i64>,
+    target: Option<i64>,
+) -> Command {
+    Command::PlaceBracket(BracketSpec {
+        entry: OrderSpec {
+            account: acct.clone(),
+            contract,
+            side,
+            qty: Qty(1),
+            kind: OrderKind::Market,
+        },
+        stop_loss: stop.map(Price),
+        take_profit: target.map(Price),
+    })
+}
+
+#[test]
+fn agent_market_bracket_legs_must_sit_on_the_protective_side_of_the_live_mark() {
+    // The live mark is the last trade, 6000.00.
+    let (mut core, acct, contract, t0) = es_setup();
+    allow_es(&mut core, t0);
+    let agent = Source::Agent(AgentId(1));
+    let refused = [
+        // Buy: the stop at or above the market, in order with its target, still fills at once.
+        (
+            Side::Buy,
+            Some(600_100),
+            Some(601_000),
+            "stop loss must be below",
+        ),
+        (Side::Buy, Some(600_000), None, "stop loss must be below"),
+        // Buy: the target the market already passed.
+        (
+            Side::Buy,
+            Some(599_000),
+            Some(599_900),
+            "take profit must be above",
+        ),
+        (Side::Buy, None, Some(600_000), "take profit must be above"),
+        // Sell: mirrored.
+        (Side::Sell, Some(599_900), None, "stop loss must be above"),
+        (
+            Side::Sell,
+            Some(601_000),
+            Some(600_100),
+            "take profit must be below",
+        ),
+    ];
+    for (i, (side, stop, target, why)) in refused.into_iter().enumerate() {
+        send(
+            &mut core,
+            UtcMillis(t0.0 + i as i64 * 10),
+            agent,
+            market_bracket(&acct, contract, side, stop, target),
+        );
+        let err = last_err(&mut core);
+        assert_eq!(err.code, RejectCode::Agent, "{side:?} {stop:?} {target:?}");
+        assert!(err.message.contains(why), "{why}: {err:?}");
+        assert!(err.message.contains("live market"), "{err:?}");
+    }
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 1_000),
+        agent,
+        market_bracket(&acct, contract, Side::Buy, Some(599_000), Some(601_000)),
+    );
+    assert!(
+        last_ok(&mut core),
+        "a protective market bracket is accepted"
+    );
 }

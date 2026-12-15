@@ -1056,6 +1056,18 @@ fn commit(
     if after.app.agent_allowed_products != before.app.agent_allowed_products {
         crate::agent::AgentRuntime::apply_allowed_products(cx, &after.app.agent_allowed_products);
     }
+    if (after.app.agent_max_order_qty, after.app.agent_max_position)
+        != (
+            before.app.agent_max_order_qty,
+            before.app.agent_max_position,
+        )
+    {
+        crate::agent::AgentRuntime::apply_limits(
+            cx,
+            after.app.agent_max_order_qty,
+            after.app.agent_max_position,
+        );
+    }
     if after.app.pnl_display != before.app.pnl_display {
         crate::pnl::display_changed();
         crate::journal_shots::set_pnl(after.app.pnl_display);

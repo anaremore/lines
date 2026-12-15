@@ -71,6 +71,18 @@ const JOURNAL_WHAT_IF_SCRIPT: &str = "print 6010.00; buy 1 mkt; ack; print 6004.
 /// Funded B is paused by hand (+2). Each `ack` settles the copier's orders too.
 const COPIER_SCRIPT: &str = "new-account Funded_A preset 2; new-account Funded_B preset 2; group Prop_Fleet paper,paper-eval,paper-funded-a,paper-funded-b; copy Prop_Fleet paper ratio:paper-funded-a:1/2 ceiling:paper-funded-a:30:target:pause tiers:paper-eval pause:paper-funded-b; ack; account paper; buy 2 mkt; ack; ack; ack; account paper-eval; buy 1 mkt; ack";
 
+/// The Commands menu with an order typed: the bracket's ticket card (`crate::palette_order`).
+pub const TICKET_QUERY: &str =
+    "palette:Set a limit order to buy 10 MES at $7700 with a 10 point stop and take profit";
+
+fn ticket_args(theme: &str) -> Vec<String> {
+    let mut a = args(&format!(
+        "--layout trading --size 1400x800 --theme {theme} --prompt"
+    ));
+    a.push(TICKET_QUERY.to_owned());
+    a
+}
+
 /// The scenes. `dir` holds the workspace files some of them use.
 pub fn scenes(dir: &Path) -> Vec<Scene> {
     let ws = |f: &str| dir.join(f).display().to_string();
@@ -232,6 +244,14 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
             false,
             end,
             args("--layout chart --size 1400x800 --theme light --picker nq --panel-at 40,500"),
+        ),
+        // The Commands menu reading an order: its 3-leg ticket card (dark in the quick set).
+        s("palette-order-ticket", true, end, ticket_args("dark")),
+        s(
+            "palette-order-ticket-light",
+            false,
+            end,
+            ticket_args("light"),
         ),
         s(
             "panel-palette-narrow",

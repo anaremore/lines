@@ -734,6 +734,9 @@ pub struct ChartView {
     drag_position: Option<f32>,
     /// Screenshot fixture: an order to stage once the chart can trade, and a flash to show.
     stage_fixture: Option<String>,
+    /// An order typed in the Commands menu, staged once this chart shows its product and can
+    /// trade (it was switched to that product for it).
+    typed_stage: Option<(crate::chart_trade::TypedStage, Instant)>,
     flash_fixture: Option<String>,
     /// Screenshot fixture: a Shift+drag, replayed each frame.
     shift_drag: Option<ShiftDrag>,
@@ -1166,6 +1169,7 @@ impl ChartView {
             trading_cache: crate::trading::Trading::try_global(cx).map(|t| t.cache.clone()),
             drag_position: fixture.drag_position,
             stage_fixture: fixture.stage_order.clone(),
+            typed_stage: None,
             flash_fixture: fixture.chart_flash.clone(),
             shift_drag: fixture.shift_drag,
             move_measure: fixture.move_measure,
@@ -2749,6 +2753,8 @@ impl ChartView {
         let PickerKey::Confirm(target, product) = outcome else {
             return;
         };
+        // A typed order waiting for another product is dropped by the trader's own pick.
+        self.typed_stage = None;
         match self.switch_to(target, cx) {
             Ok(()) => self.picker.switched(product, cx),
             Err(e) => self.picker.error = Some(format!("{e:#}")),
@@ -2772,6 +2778,9 @@ impl ChartView {
     }
 
     fn apply_feed(&mut self, feed: PaneFeed) {
+        // A typed order waiting for a product belongs to that switch only (`stage_typed` sets
+        // it after switching): any other feed change drops it.
+        self.typed_stage = None;
         self.store = feed.store().clone();
         // The same indicators on the new feed (new shared nodes).
         self.studies.attach(feed_info(&self.store));
@@ -5274,6 +5283,83 @@ impl ChartView {
         sent
     }
 
+    /// Put `s` on the chart, unsent (one per chart: it replaces one staged before).
+    fn set_staged(&mut self, s: crate::chart_trade::Staged) {
+        self.ct.strip_pick = None;
+        self.ct.staged_drag = None;
+        // A temporary measure left from before would hold Enter and Esc, and a note still
+        // selected would hold Enter: the staged order is the newer.
+        self.drawings.drop_measure();
+        self.drawings.selected = None;
+        self.ct.staged = Some(s);
+    }
+
+    /// Stage an order typed in the Commands menu: at once when the chart shows its product,
+    /// else after switching the chart to it (staged when its market comes). Nothing is sent
+    /// before Place. `Ok(true)`: staged now; `Ok(false)`: waiting for the switch.
+    pub fn stage_typed(
+        &mut self,
+        p: crate::chart_trade::TypedStage,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        // What switching the symbol can't fix is refused first: a chart that can't take the
+        // order keeps its symbol.
+        if crate::trading::Trading::try_global(cx).is_none() {
+            return Err("trading is not running".to_owned());
+        }
+        if self.trade.account.is_none() {
+            return Err("no account".to_owned());
+        }
+        if let Some(why) = crate::trade_bar::read_only(self, cx) {
+            return Err(why);
+        }
+        if self.instrument.id != p.product {
+            let target = lines_feed::catalog::Target::Product(p.product);
+            self.switch_to(target, cx).map_err(|e| format!("{e:#}"))?;
+            self.typed_stage = Some((p, Instant::now()));
+            cx.notify();
+            return Ok(false);
+        }
+        let ctx = crate::trade_bar::entry_ctx(self, cx).map_err(str::to_owned)?;
+        let s = crate::chart_trade::stage_typed(&p, &ctx).map_err(str::to_owned)?;
+        self.typed_stage = None;
+        self.set_staged(s);
+        cx.notify();
+        Ok(true)
+    }
+
+    /// An order typed in the Commands menu, built as this chart's own orders are (linked,
+    /// able to trade, the size limit, a group's command), not sent: the window sends it (a
+    /// linked DOM with trading on, `submit_checked`) and says how it went.
+    pub fn typed_order(
+        &self,
+        build: impl FnOnce(
+            &crate::dom_trade::EntryCtx,
+        ) -> Result<lines_trading::Command, crate::dom_trade::Refusal>,
+        cx: &App,
+    ) -> Result<ChartOrder, String> {
+        if self.common.link.is_none() {
+            return Err(crate::chart_trade::LINK_TO_TRADE.to_owned());
+        }
+        let ctx = crate::trade_bar::entry_ctx(self, cx).map_err(str::to_owned)?;
+        let command = build(&ctx).map_err(|crate::dom_trade::Refusal(why)| why.to_owned())?;
+        if let Some(why) = crate::trade_bar::size_refusal(self, &command, cx) {
+            return Err(why);
+        }
+        let command = crate::trade_bar::for_pane(&self.trade, command).map_err(str::to_owned)?;
+        Ok(ChartOrder {
+            command,
+            refused: crate::chart_trade::ENABLE_TO_ORDER,
+            staged: false,
+            resize: None,
+            link: self.common.link,
+            pick: None,
+            account: self.trade.switch_id().unwrap_or(ctx.account),
+            contract: ctx.contract,
+            issued: Instant::now(),
+        })
+    }
+
     /// Place the staged order: one command (`chart_trade::staged_command`) through the same
     /// window path as a menu order, or a flash saying why not (it stays staged). Sent, it
     /// leaves the chart; a refusal from the window (no linked DOM enabled) puts it back.
@@ -6067,6 +6153,25 @@ impl ChartView {
                     tracing::warn!("--stage-order: {why}");
                     self.trade.flash(why);
                 }
+            }
+        }
+        // An order typed in the Commands menu, once the chart shows its product and can trade.
+        // Waiting too long (a feed that never came): dropped, never staged by surprise later.
+        if self
+            .typed_stage
+            .is_some_and(|(_, at)| at.elapsed() > crate::chart_trade::TYPED_STAGE_WAIT)
+        {
+            self.typed_stage = None;
+            self.trade.flash(crate::chart_trade::TYPED_STAGE_EXPIRED);
+        }
+        if let Some((p, _)) = self.typed_stage
+            && let Ok(ctx) = crate::trade_bar::entry_ctx(self, cx)
+            && ctx.contract.product == p.product
+        {
+            self.typed_stage = None;
+            match crate::chart_trade::stage_typed(&p, &ctx) {
+                Ok(s) => self.set_staged(s),
+                Err(why) => self.trade.flash(why),
             }
         }
         if let Some(f) = self.flash_fixture.take() {
@@ -9269,15 +9374,7 @@ impl ChartView {
                     Err(crate::chart_trade::CHART_CHANGED)
                 };
                 match staged {
-                    Ok(s) => {
-                        self.ct.strip_pick = None;
-                        self.ct.staged_drag = None;
-                        // A temporary measure left from before would hold Enter and Esc, and a
-                        // note still selected would hold Enter: the staged order is the newer.
-                        self.drawings.drop_measure();
-                        self.drawings.selected = None;
-                        self.ct.staged = Some(s);
-                    }
+                    Ok(s) => self.set_staged(s),
                     Err(why) => self.trade.flash(why),
                 }
             }

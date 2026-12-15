@@ -319,6 +319,26 @@ pub struct Settings {
     /// may stage paper/sim orders on. Empty by default (deny all).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_allowed_products: Vec<String>,
+    /// Settings › General › Agent max order qty: the core's `AgentLimits::max_order_qty`.
+    /// Optional: absent is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_max_order_qty: Option<i64>,
+    /// Settings › General › Agent max position: the core's `AgentLimits::max_position`.
+    /// Optional: absent is 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_max_position: Option<i64>,
+    /// Settings › General › Local AI order parser (`crate::local_ai`): off by default.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::local_ai::LocalAiMode::is_default"
+    )]
+    pub local_ai: crate::local_ai::LocalAiMode,
+    /// The custom endpoint (loopback only) for `local_ai` Custom URL. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ai_url: Option<String>,
+    /// The model name asked (`crate::local_ai::DEFAULT_MODEL` when absent). Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ai_model: Option<String>,
     /// The largest order per paper account, keyed by the account's name (or id), as
     /// Settings › Accounts › Largest order sets it (the core's `max_order_qty`). Optional: an
     /// account without one has no limit. `--max-order-qty` wins for its run.

@@ -802,6 +802,19 @@ enum Prompt {
         selected: usize,
         history: crate::palette_rank::PaletteHistory,
         recall: crate::palette_rank::Recall,
+        /// An order in the typed words (`crate::palette_order`): its ticket card shows above
+        /// the commands, and Enter stages it (while the card has the focus), Ctrl+Enter sends
+        /// it.
+        order: Option<Box<crate::palette_order::TypedOrder>>,
+        /// The ticket card has the focus, not row `selected` (`palette_order::palette_step`):
+        /// a new ticket takes it, â†“ moves it to the rows.
+        ticket_focused: bool,
+        /// The local model's part (Settings › General › Local AI order parser).
+        ai: crate::palette_order::AiAsk,
+        /// Bumped on every edit: a model's answer for an older query is dropped.
+        ai_gen: u64,
+        /// Why the ticket's Enter or Ctrl+Enter did nothing.
+        error: Option<String>,
     },
     /// A list in the palette's place (`crate::palette_lists`), its rows built afresh each
     /// frame (a lockout ends, a refresh finishes while it is open).
@@ -1850,6 +1863,11 @@ impl WindowView {
                     selected: 0,
                     history,
                     recall: Default::default(),
+                    order: None,
+                    ticket_focused: false,
+                    ai: Default::default(),
+                    ai_gen: crate::palette_order::next_generation(),
+                    error: None,
                 });
             }
             Command::Guardrails => {
@@ -3142,6 +3160,14 @@ impl WindowView {
                 }
             }
             Some(Prompt::Palette {
+                order: Some(_),
+                ticket_focused,
+                shown,
+                ..
+            }) if crate::palette_order::ticket_has_focus(true, *ticket_focused, shown.len()) => {
+                self.palette_order(false, cx)
+            }
+            Some(Prompt::Palette {
                 shown,
                 selected,
                 query,
@@ -3224,9 +3250,17 @@ impl WindowView {
     fn prompt_pick(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         crate::popover::mark_moved_under_pointer();
         match self.prompt.as_mut() {
+            // A row clicked runs that row's command, never the ticket.
+            Some(Prompt::Palette {
+                selected,
+                ticket_focused,
+                ..
+            }) => {
+                *selected = i;
+                *ticket_focused = false;
+            }
             Some(
                 Prompt::Open { selected, .. }
-                | Prompt::Palette { selected, .. }
                 | Prompt::List { selected, .. }
                 | Prompt::Replays { selected, .. },
             ) => *selected = i,
@@ -3244,9 +3278,28 @@ impl WindowView {
             Some(Prompt::Open {
                 items, selected, ..
             }) => (selected, items.len()),
+            // With a ticket the card is a stop before row 0, as for â†‘â†“.
             Some(Prompt::Palette {
-                shown, selected, ..
-            }) => (selected, shown.len()),
+                shown,
+                selected,
+                order,
+                ticket_focused,
+                ..
+            }) => {
+                // One line of stops, the card (with a ticket) then the rows; the wheel stops at
+                // the ends.
+                let card = usize::from(order.is_some());
+                let pos = if card == 1 && *ticket_focused {
+                    0
+                } else {
+                    *selected + card
+                };
+                let last = (shown.len() + card).saturating_sub(1);
+                let pos = pos.saturating_add_signed(rows).min(last);
+                *ticket_focused = card == 1 && pos == 0;
+                *selected = pos.saturating_sub(card);
+                return;
+            }
             Some(Prompt::Replays {
                 shown,
                 selected,
@@ -3264,16 +3317,41 @@ impl WindowView {
         let k = &ev.keystroke;
         let key = k.key.as_str();
         let list_now = self.list_now(cx);
-        if key == "escape" {
-            self.prompt = None;
-            cx.notify();
-            return;
+        let (palette, ticket) = match &self.prompt {
+            Some(Prompt::Palette { order, .. }) => (true, order.is_some()),
+            _ => (false, false),
+        };
+        match prompt_key_action(k, ev.is_held, palette, ticket) {
+            PromptKey::Close => {
+                self.prompt = None;
+                cx.notify();
+                return;
+            }
+            // A held Enter, Ctrl+Enter or Tab repeating: never a second press (it would confirm
+            // a held order or act on a local AI's ticket that just arrived).
+            PromptKey::Held => return,
+            PromptKey::Send => {
+                self.palette_order(true, cx);
+                cx.notify();
+                return;
+            }
+            PromptKey::Enter => {
+                self.prompt_enter(window, cx);
+                cx.notify();
+                return;
+            }
+            // Tab asks the local model about the typed words at once.
+            PromptKey::AskAi => {
+                self.palette_ask_ai(true, cx);
+                cx.notify();
+                return;
+            }
+            PromptKey::Other => {}
         }
-        if key == "enter" {
-            self.prompt_enter(window, cx);
-            cx.notify();
-            return;
-        }
+        let palette_before = match &self.prompt {
+            Some(Prompt::Palette { query, .. }) => Some(query.clone()),
+            _ => None,
+        };
         match self.prompt.as_mut() {
             Some(Prompt::SaveAs { text, error } | Prompt::RenameTab { text, error, .. }) => {
                 if crate::field_clip::edit_key(k, text, MAX_PROMPT_NAME, |_| true, cx)
@@ -3343,14 +3421,17 @@ impl WindowView {
                 selected,
                 history,
                 recall,
+                order,
+                ticket_focused,
+                ..
             }) => {
-                let n = shown.len().max(1);
                 let before = query.clone();
                 if crate::field_clip::key(k, query, usize::MAX, |_| true, cx) {
                     if *query != before {
                         recall.edited();
                         *shown = palette_rank(items, query, history);
                         *selected = 0;
+                        self.palette_retyped(cx);
                     }
                     cx.notify();
                     return;
@@ -3366,9 +3447,21 @@ impl WindowView {
                             *selected = 0;
                         }
                         Up::Stay => {}
-                        Up::Move => *selected = (*selected + n - 1) % n,
+                        Up::Move => crate::palette_order::palette_step(
+                            order.is_some(),
+                            ticket_focused,
+                            selected,
+                            shown.len(),
+                            false,
+                        ),
                     },
-                    "down" => *selected = (*selected + 1) % n,
+                    "down" => crate::palette_order::palette_step(
+                        order.is_some(),
+                        ticket_focused,
+                        selected,
+                        shown.len(),
+                        true,
+                    ),
                     "backspace" => {
                         query.pop();
                         recall.edited();
@@ -3388,6 +3481,248 @@ impl WindowView {
                 }
             }
             None => {}
+        }
+        if let Some(before) = palette_before
+            && matches!(&self.prompt, Some(Prompt::Palette { query, .. }) if *query != before)
+        {
+            self.palette_retyped(cx);
+        }
+        cx.notify();
+    }
+
+    /// The palette's query changed: read it as an order again (`order_intent::parse`), and
+    /// ask the local model after a pause when the grammar didn't know a word.
+    fn palette_retyped(&mut self, cx: &mut Context<Self>) {
+        let Some(Prompt::Palette {
+            query,
+            order,
+            ticket_focused,
+            ai,
+            ai_gen,
+            error,
+            ..
+        }) = self.prompt.as_mut()
+        else {
+            return;
+        };
+        use crate::order_intent::Reflex;
+        use crate::palette_order::TypedOrder;
+        *ai_gen = crate::palette_order::next_generation();
+        *ai = Default::default();
+        *error = None;
+        *order = match crate::order_intent::parse(query) {
+            Reflex::NotOrder => None,
+            Reflex::Refused(why) => Some(Box::new(TypedOrder {
+                intent: Err(why),
+                from_ai: false,
+                unclear: false,
+                arrived: None,
+            })),
+            Reflex::Unclear(why) => Some(Box::new(TypedOrder {
+                intent: Err(why),
+                from_ai: false,
+                unclear: true,
+                arrived: None,
+            })),
+            Reflex::Parsed(p) => Some(Box::new(TypedOrder {
+                intent: Ok(p),
+                from_ai: false,
+                unclear: false,
+                arrived: None,
+            })),
+        };
+        // A card (re)typed takes the focus; â†“ moves it to the commands.
+        *ticket_focused = order.is_some();
+        if order.as_ref().is_some_and(|o| o.unclear) {
+            self.palette_ask_ai(false, cx);
+        }
+    }
+
+    /// Ask the local model about the palette's words (`now`: Tab; else after the pause, if
+    /// nothing was typed since). Only for words the grammar didn't refuse; never when off.
+    fn palette_ask_ai(&mut self, now: bool, cx: &mut Context<Self>) {
+        let s = crate::picker_view::settings(cx);
+        let Some(cfg) = crate::local_ai::config(
+            s.local_ai,
+            s.local_ai_url.as_deref(),
+            s.local_ai_model.as_deref(),
+        ) else {
+            return;
+        };
+        let Some(Prompt::Palette {
+            query,
+            order,
+            ai,
+            ai_gen,
+            ..
+        }) = self.prompt.as_mut()
+        else {
+            return;
+        };
+        // A refusal (a negation, a condition, two orders) is final; a parsed order needs no model.
+        let refused = order
+            .as_ref()
+            .is_some_and(|o| !o.unclear && (o.intent.is_err() || !o.from_ai));
+        // Tab on a command search asks nothing: only words naming a side may be an order.
+        let order_like = order.is_some() || crate::order_intent::mentions_side(query);
+        if refused
+            || !order_like
+            || query.trim().is_empty()
+            || *ai == crate::palette_order::AiAsk::Asking
+        {
+            return;
+        }
+        // Words that can never be an order never reach the model.
+        if let Some(why) = crate::order_intent::refusal(query) {
+            *order = Some(Box::new(crate::palette_order::TypedOrder {
+                intent: Err(why),
+                from_ai: false,
+                unclear: false,
+                arrived: None,
+            }));
+            return;
+        }
+        let cfg = match cfg {
+            Ok(c) => c,
+            Err(e) => {
+                *ai = crate::palette_order::AiAsk::Failed(e);
+                return;
+            }
+        };
+        // Tab asks at once: a pause's request still waiting is superseded.
+        if now {
+            *ai_gen = crate::palette_order::next_generation();
+        }
+        let (asked, text) = (*ai_gen, query.clone());
+        if now {
+            *ai = crate::palette_order::AiAsk::Asking;
+        }
+        cx.spawn(async move |this, cx| {
+            if !now {
+                cx.background_executor()
+                    .timer(crate::local_ai::DEBOUNCE)
+                    .await;
+                let current = this
+                    .update(cx, |w, cx| {
+                        let Some(Prompt::Palette { ai, ai_gen, .. }) = w.prompt.as_mut() else {
+                            return false;
+                        };
+                        if *ai_gen != asked {
+                            return false;
+                        }
+                        *ai = crate::palette_order::AiAsk::Asking;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
+            }
+            let answer = cx
+                .background_executor()
+                .spawn(async move { crate::local_ai::ask(&cfg, &text) })
+                .await;
+            let _ = this.update(cx, |w, cx| {
+                let Some(Prompt::Palette {
+                    order,
+                    ticket_focused,
+                    ai,
+                    ai_gen,
+                    error,
+                    ..
+                }) = w.prompt.as_mut()
+                else {
+                    return;
+                };
+                if *ai_gen != asked {
+                    return;
+                }
+                match answer {
+                    Ok(p) => {
+                        *ai = Default::default();
+                        // A fresh ticket: an earlier ticket's refusal no longer applies, and
+                        // the new card takes the focus.
+                        *error = None;
+                        *ticket_focused = true;
+                        *order = Some(Box::new(crate::palette_order::TypedOrder {
+                            intent: Ok(p),
+                            from_ai: true,
+                            unclear: false,
+                            arrived: Some(Instant::now()),
+                        }));
+                    }
+                    Err(e) => {
+                        // Asked by Tab about words that weren't an order: the card says why.
+                        if order.is_none() {
+                            *ticket_focused = true;
+                        }
+                        order.get_or_insert_with(|| {
+                            Box::new(crate::palette_order::TypedOrder {
+                                intent: Err("not an order".to_owned()),
+                                from_ai: false,
+                                unclear: true,
+                                arrived: None,
+                            })
+                        });
+                        *ai = crate::palette_order::AiAsk::Failed(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The tab's panes, the focused one first.
+    fn tab_panes(&self) -> (Option<PaneHandle>, Vec<PaneHandle>) {
+        if self.tabs.is_empty() {
+            return (None, Vec::new());
+        }
+        let tab = self.tab();
+        (
+            tab.focused_handle().cloned(),
+            tab.handles().cloned().collect(),
+        )
+    }
+
+    /// The palette's order ticket: Enter stages it on a chart, Ctrl+Enter (`send`) sends it.
+    /// Done, the palette closes with a notice; refused, it stays open and says why.
+    fn palette_order(&mut self, send: bool, cx: &mut Context<Self>) {
+        let Some(Prompt::Palette {
+            order: Some(typed), ..
+        }) = self.prompt.as_ref()
+        else {
+            return;
+        };
+        let (focused, panes) = self.tab_panes();
+        let target = crate::palette_order::target_pane(focused.as_ref(), &panes);
+        let settling = typed
+            .arrived
+            .is_some_and(|at| at.elapsed() < crate::palette_order::AI_SETTLE);
+        let done = match &typed.intent {
+            Err(e) => Err(e.clone()),
+            Ok(_) if settling => Err(crate::palette_order::AI_JUST_ARRIVED.to_owned()),
+            Ok(intent) => crate::palette_order::resolve_in(intent, target.as_ref(), &panes, cx)
+                .and_then(|t| {
+                    if send {
+                        let switches = dom_switches(cx, Some((self.window_id, &self.tabs)));
+                        crate::palette_order::send(&t, target.as_ref(), &switches, cx)
+                    } else {
+                        crate::palette_order::stage(&t, target.as_ref(), &panes, cx)
+                    }
+                }),
+        };
+        match done {
+            Ok(note) => {
+                self.prompt = None;
+                self.refuse(&note, cx);
+            }
+            Err(e) => {
+                if let Some(Prompt::Palette { error, .. }) = self.prompt.as_mut() {
+                    *error = Some(e);
+                }
+            }
         }
         cx.notify();
     }
@@ -4114,6 +4449,7 @@ impl WindowView {
             *q = query.to_owned();
             *shown = palette_rank(items, q, history);
             *selected = 0;
+            self.palette_retyped(cx);
         }
         cx.notify();
         Ok(())
@@ -4705,22 +5041,33 @@ impl WindowView {
                 query,
                 shown,
                 selected,
+                order,
+                ticket_focused,
+                ai,
+                error,
                 ..
             } => {
+                let on_ticket = crate::palette_order::ticket_has_focus(
+                    order.is_some(),
+                    *ticket_focused,
+                    shown.len(),
+                );
                 let mut list = div().relative().flex().flex_col().py_1();
                 // A window of rows around the selection.
                 let first = selected.saturating_sub(13);
                 // Rows past the window's end: a fade says the list goes on.
                 let more = first + 14 < shown.len();
                 for (i, cmd) in shown.iter().enumerate().skip(first).take(14) {
-                    let sel = i == *selected;
+                    // A row shows selected only while it, not the ticket card, has the focus.
+                    let sel = !on_ticket && i == *selected;
                     list = list.child(
                         row("palette-row", i, sel, cx)
                             .child(div().text_color(t.text_main).child(commands::label(*cmd)))
                             .children(crate::keycap::caps(*cmd, &t)),
                     );
                 }
-                if shown.is_empty() {
+                // With an order card the typed words are the order, not a command search.
+                if shown.is_empty() && order.is_none() {
                     list = list.child(
                         div()
                             .px_3()
@@ -4741,22 +5088,77 @@ impl WindowView {
                     .py_2()
                     .border_b_1()
                     .border_color(t.axis_line)
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(if query.is_empty() {
-                        div().text_color(t.text_dim).child("Type a command")
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(t.text_dim)
+                            .child("Type a command or order (e.g. buy 10 MES at 7700 10pt bracket)")
                     } else {
-                        div().text_color(t.text_main).child(query.clone())
+                        // A long sentence keeps its end (and the caret) in view: its start
+                        // clips at the left edge, never spilling past the right border.
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .flex_shrink(1.0)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(t.text_main)
+                                    .child(query.clone()),
+                            )
                     })
                     .child(
                         div()
+                            .flex_none()
                             .w(crate::zoom::ui(2.0))
                             .h(crate::zoom::ui(15.0))
                             .bg(t.accent),
                     );
+                let ticket = order.as_ref().map(|typed| {
+                    let (focused, panes) = self.tab_panes();
+                    let target = crate::palette_order::target(focused.as_ref(), &panes, cx);
+                    let resolved = typed.intent.as_ref().ok().map(|i| {
+                        crate::palette_order::resolve_in(i, target.pane.as_ref(), &panes, cx)
+                    });
+                    let ai_on = crate::picker_view::settings(cx).local_ai
+                        != crate::local_ai::LocalAiMode::Off;
+                    let view = cx.entity().downgrade();
+                    let view2 = view.clone();
+                    crate::palette_order::card(
+                        typed,
+                        resolved.as_ref(),
+                        &target,
+                        ai,
+                        ai_on,
+                        on_ticket,
+                        pnl_mode(cx),
+                        &t,
+                        move |_, _, cx| {
+                            let _ = view.update(cx, |w, cx| w.palette_order(false, cx));
+                        },
+                        move |_, _, cx| {
+                            let _ = view2.update(cx, |w, cx| w.palette_order(true, cx));
+                        },
+                    )
+                });
                 (
                     crate::popover::Panel::Palette,
                     "Commands",
-                    div().flex().flex_col().child(input).child(list),
-                    None,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(input)
+                        .children(ticket)
+                        .child(list),
+                    error.clone(),
                 )
             }
         };
@@ -6646,6 +7048,41 @@ fn clear_synced_times(cx: &mut App) {
 }
 
 /// The app's P&L display (menus show and set it).
+/// What a key does in an open prompt before the prompt's own editing and moving.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PromptKey {
+    Close,
+    /// Enter, Ctrl+Enter or the palette's Tab repeating while held: nothing.
+    Held,
+    /// Ctrl+Enter (âŒ˜Enter on macOS) on an order ticket: send it.
+    Send,
+    Enter,
+    /// Tab in the palette: ask the local model now.
+    AskAi,
+    Other,
+}
+
+/// `k` in an open prompt (`palette`: the Commands menu, `ticket`: with an order card). The
+/// send key is the platform's secondary modifier only (Ctrl, âŒ˜ on macOS, as
+/// `commands::command_for`): Win+Enter is plain Enter.
+fn prompt_key_action(k: &gpui::Keystroke, held: bool, palette: bool, ticket: bool) -> PromptKey {
+    let m = k.modifiers;
+    let secondary = if cfg!(target_os = "macos") {
+        m.platform
+    } else {
+        m.control
+    };
+    match k.key.as_str() {
+        "escape" => PromptKey::Close,
+        "enter" if held => PromptKey::Held,
+        "enter" if secondary && ticket => PromptKey::Send,
+        "enter" => PromptKey::Enter,
+        "tab" if palette && held => PromptKey::Held,
+        "tab" if palette => PromptKey::AskAi,
+        _ => PromptKey::Other,
+    }
+}
+
 fn pnl_mode(cx: &App) -> crate::pnl::PnlDisplay {
     cx.try_global::<crate::picker_view::AppSettings>()
         .map(|s| s.settings.pnl_display)
@@ -6704,5 +7141,77 @@ pub(crate) fn journal_filter(
             true
         }
         F::Pick(key) => v.pick_filter(key, cx),
+    }
+}
+
+#[cfg(test)]
+mod prompt_key_tests {
+    use super::{PromptKey, prompt_key_action};
+
+    fn k(s: &'static str) -> gpui::Keystroke {
+        gpui::Keystroke::parse(s).unwrap()
+    }
+
+    #[test]
+    fn held_enter_and_tab_do_nothing_in_a_prompt() {
+        let send = if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        // A held Ctrl+Enter repeating never confirms a held order or sends a just-arrived
+        // local AI ticket; a held Enter never stages twice; a held Tab never asks again.
+        assert_eq!(
+            prompt_key_action(&k(send), true, true, true),
+            PromptKey::Held
+        );
+        assert_eq!(
+            prompt_key_action(&k("enter"), true, true, true),
+            PromptKey::Held
+        );
+        assert_eq!(
+            prompt_key_action(&k("enter"), true, false, false),
+            PromptKey::Held
+        );
+        assert_eq!(
+            prompt_key_action(&k("tab"), true, true, false),
+            PromptKey::Held
+        );
+        // First presses act.
+        assert_eq!(
+            prompt_key_action(&k(send), false, true, true),
+            PromptKey::Send
+        );
+        assert_eq!(
+            prompt_key_action(&k("enter"), false, true, true),
+            PromptKey::Enter
+        );
+        assert_eq!(
+            prompt_key_action(&k("tab"), false, true, false),
+            PromptKey::AskAi
+        );
+        assert_eq!(
+            prompt_key_action(&k("escape"), true, true, true),
+            PromptKey::Close
+        );
+        // Without a ticket the send key is plain Enter.
+        assert_eq!(
+            prompt_key_action(&k(send), false, true, false),
+            PromptKey::Enter
+        );
+    }
+
+    #[test]
+    fn only_the_platforms_secondary_modifier_sends() {
+        // The other modifier (Win on Windows and Linux, Ctrl on macOS) is not the send key.
+        let other = if cfg!(target_os = "macos") {
+            "ctrl-enter"
+        } else {
+            "cmd-enter"
+        };
+        assert_eq!(
+            prompt_key_action(&k(other), false, true, true),
+            PromptKey::Enter
+        );
     }
 }
