@@ -770,6 +770,9 @@ impl GroupPage {
                 .list
                 .key(&k.key, k.key_char.as_deref(), std::time::Instant::now())
             {
+                // A held key changes a copy setting once: each repeat would send another
+                // `SetCopy` (a held space would flip a mapping at key-repeat rate).
+                Outcome::Pick(_) | Outcome::Toggle(_) | Outcome::Submit(_) if ev.is_held => {}
                 Outcome::Pick(i) | Outcome::Toggle(i) => {
                     // `copy_row` chooses it again (an unavailable row stays unpicked there).
                     self.copy_row(Some(i), None, cx);

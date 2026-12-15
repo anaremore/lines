@@ -114,7 +114,13 @@ impl TradingCore {
                 self.accounts.get(a).map(|acc| acc.cfg.rules.clone())
             }
         })?;
-        if settings.leader.is_some() && settings.copy == Some(group::CopyMode::WorkingOrders) {
+        // Like a policy, judged only when the leader or the mode changes (members are
+        // judged in `set_group_members`), so a pause is never refused over it.
+        let g = &self.groups[i];
+        if settings.leader.is_some()
+            && settings.copy == Some(group::CopyMode::WorkingOrders)
+            && (settings.leader != g.leader || settings.copy != g.copy)
+        {
             self.working_orders_followers(&self.groups[i].members, settings.leader.as_ref())?;
         }
         settings.apply(&mut self.groups[i]);

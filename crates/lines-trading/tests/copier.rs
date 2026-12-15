@@ -1557,6 +1557,26 @@ fn a_pause_is_never_refused_over_a_policy_saved_earlier() {
         .pct = 30;
     let e = send(&mut r, s).unwrap_err();
     assert!(e.message.contains("profit target"), "{}", e.message);
+    // A follower paused on its own and then removed leaves the group's pauses too, so the
+    // group's next whole settings (a resume here) are still taken.
+    let cid = r.core.submit(
+        r.now(),
+        Source::Palette,
+        Instant::now(),
+        Command::RemovePaperAccount { account: id("g") },
+    );
+    r.pump();
+    assert!(
+        r.events
+            .iter()
+            .any(|e| matches!(e, Event::Command { id, result: Ok(_), .. } if *id == cid))
+    );
+    let g = &r.core.groups()[0];
+    assert!(!g.paused_followers.contains(&id("g")));
+    let mut s = CopySettings::of(g);
+    s.paused = false;
+    assert!(send(&mut r, s).is_ok());
+    assert!(!r.core.groups()[0].paused);
 }
 
 /// Working-orders mode mirrors to paper followers only for now: a member this core doesn't
