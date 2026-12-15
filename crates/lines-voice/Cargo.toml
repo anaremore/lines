@@ -1,0 +1,34 @@
+[package]
+name = "lines-voice"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "GPUI-free voice input for Lines: push-to-talk capture, speech endpointing, trading transcript tidying, offline Parakeet and loopback HTTP speech-to-text, and the opt-in pinned voice pack installer."
+
+[dependencies]
+# Microphone capture. Opened only while recording; the stream is dropped on stop.
+cpal = "0.15"
+# Lock-free single-producer ring buffer between the real-time audio callback and the drain thread.
+rtrb = "0.3"
+# ONNX Runtime loaded at run time from the pinned, SHA-256-verified library the installer put in
+# `<voice_dir>/lib/`: no `download-binaries`, no `copy-dylibs`, so builds and tests never download
+# or link anything native. `2.0.0-rc.10` is the release built against ONNX Runtime 1.22, the
+# pinned runtime version.
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic", "ndarray"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2.6"
+thiserror.workspace = true
+tracing.workspace = true
+# Blocking HTTP: loopback speech-to-text and the opt-in installer. Never follows redirects on its
+# own; the installer checks every hop against its host allowlist.
+ureq.workspace = true
+url = "2.5"
+zeroize = "1"
+# Reads one member out of the ONNX Runtime NuGet package. Pure Rust inflate (zlib-rs).
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3.27"
