@@ -433,6 +433,26 @@ fn agent_bracket_legs_must_sit_on_the_protective_side_of_the_entry() {
     );
     assert_eq!(last_err(&mut core).code, RejectCode::Agent);
 
+    // A market entry's legs must still be in order.
+    send(
+        &mut core,
+        t0,
+        agent,
+        Command::PlaceBracket(BracketSpec {
+            entry: OrderSpec {
+                account: acct.clone(),
+                contract,
+                side: Side::Buy,
+                qty: Qty(1),
+                kind: OrderKind::Market,
+            },
+            stop_loss: Some(Price(601_000)),
+            take_profit: Some(Price(599_000)),
+        }),
+    );
+    let err = last_err(&mut core);
+    assert!(err.message.contains("inverted"), "{err:?}");
+
     // Correct buy and sell brackets pass the gate.
     send(
         &mut core,

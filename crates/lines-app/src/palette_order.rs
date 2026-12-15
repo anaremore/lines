@@ -35,6 +35,21 @@ pub struct TypedOrder {
     pub from_ai: bool,
     /// The grammar didn't know a word: the local model may try (never for a refusal).
     pub unclear: bool,
+    /// When a local model's ticket arrived: Enter and Ctrl+Enter wait [`AI_SETTLE`] after it,
+    /// so a ticket that lands as a key is pressed is never acted on unseen.
+    pub arrived: Option<Instant>,
+}
+
+/// How long a local model's ticket shows before Enter or Ctrl+Enter act on it.
+pub const AI_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
+/// Enter or Ctrl+Enter on a local model's ticket that just arrived.
+pub const AI_JUST_ARRIVED: &str = "the local AI's ticket just changed: check it, then press again";
+
+/// The palette's generation for the local model: one counter for the app's life, so an answer
+/// from an earlier palette never matches a later one.
+pub fn next_generation() -> u64 {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The local model's part in the menu.
@@ -165,35 +180,53 @@ pub fn resolve_in(
     resolve(intent, &product, contract, market)
 }
 
-/// The tab's chart to stage on: the focused one, else the first.
+/// The chart to stage on: the target itself when it is a chart; with a DOM as the target, the
+/// tab's first chart on the same account (or group), so the order is staged on the account the
+/// card shows. `Err`: why there is none.
 pub fn stage_chart(
-    focused: Option<&PaneHandle>,
+    target: Option<&PaneHandle>,
     panes: &[PaneHandle],
-) -> Option<gpui::Entity<crate::chart_view::ChartView>> {
-    focused
-        .into_iter()
-        .chain(panes.iter())
-        .find_map(|h| match h {
-            PaneHandle::Chart(c) => Some(c.clone()),
-            _ => None,
-        })
+    cx: &App,
+) -> Result<gpui::Entity<crate::chart_view::ChartView>, &'static str> {
+    let same = |a: &crate::trade_bar::PaneTrade, b: &crate::trade_bar::PaneTrade| {
+        a.account == b.account && a.group.as_ref().map(|g| &g.0) == b.group.as_ref().map(|g| &g.0)
+    };
+    match target {
+        Some(PaneHandle::Chart(c)) => Ok(c.clone()),
+        Some(PaneHandle::Dom(d)) => {
+            let dom = d.read(cx).trade_ref();
+            let mut charts = panes.iter().filter_map(|h| match h {
+                PaneHandle::Chart(c) => Some(c),
+                _ => None,
+            });
+            let any = charts.clone().next().is_some();
+            charts
+                .find(|c| same(c.read(cx).trade_ref(), dom))
+                .cloned()
+                .ok_or(if any { NO_CHART_ON_ACCOUNT } else { NO_CHART })
+        }
+        _ => Err(NO_CHART),
+    }
 }
 
 /// No chart to stage on.
 pub const NO_CHART: &str = "open a chart to stage on chart, or press Ctrl+Enter to send";
+/// The focused DOM's account has no chart in the tab.
+pub const NO_CHART_ON_ACCOUNT: &str =
+    "no chart on this account in the tab: focus a chart, or press Ctrl+Enter to send";
 /// A market order on Enter.
 pub const MARKET_NOT_STAGED: &str = "a market order can't be staged: press Ctrl+Enter to send";
-/// Nothing on the product to send from.
-pub const NO_PANE: &str = "open a DOM or chart on this product to send from it";
+/// No DOM or chart to send from.
+pub const NO_PANE: &str = "focus a DOM or chart on this product to send from it";
 
-/// Stage `t` on the tab's chart. `Ok(note)`: what to say.
+/// Stage `t` on the chart for the card's `target`. `Ok(note)`: what to say.
 pub fn stage(
     t: &Ticket,
-    focused: Option<&PaneHandle>,
+    target: Option<&PaneHandle>,
     panes: &[PaneHandle],
     cx: &mut App,
 ) -> Result<String, String> {
-    let chart = stage_chart(focused, panes).ok_or(NO_CHART)?;
+    let chart = stage_chart(target, panes, cx)?;
     let (stop, price) = match t.kind {
         OrderKind::Limit { price } => (false, price),
         OrderKind::Stop { trigger } => (true, trigger),
@@ -221,30 +254,20 @@ pub fn stage(
     })
 }
 
-/// Send `t` from a DOM or chart in the tab showing its product (the target first). `Ok`: it
-/// went to the pane's checked path (which flashes any refusal on the pane).
-pub fn send(
-    t: &Ticket,
-    target: Option<&PaneHandle>,
-    panes: &[PaneHandle],
-    cx: &mut App,
-) -> Result<(), String> {
-    let on_product = |h: &&PaneHandle, cx: &App| match h {
-        PaneHandle::Chart(c) => c.read(cx).trade_product().id == t.product.id,
-        PaneHandle::Dom(d) => d.read(cx).trade_product().id == t.product.id,
-        _ => false,
+/// Send `t` from the card's `target` pane only (the account it shows), never another pane:
+/// it must show the order's product. `Ok(note)`: what happened.
+pub fn send(t: &Ticket, target: Option<&PaneHandle>, cx: &mut App) -> Result<String, String> {
+    let on_product = match target {
+        Some(PaneHandle::Chart(c)) => c.read(cx).trade_product().id == t.product.id,
+        Some(PaneHandle::Dom(d)) => d.read(cx).trade_product().id == t.product.id,
+        _ => return Err(NO_PANE.into()),
     };
-    let all: Vec<PaneHandle> = target.into_iter().chain(panes.iter()).cloned().collect();
-    // A DOM on the product first (its switch is the trading gate), else a chart on it.
-    let pane = all
-        .iter()
-        .find(|h| matches!(h, PaneHandle::Dom(_)) && on_product(h, cx))
-        .or_else(|| {
-            all.iter()
-                .find(|h| matches!(h, PaneHandle::Chart(_)) && on_product(h, cx))
-        })
-        .cloned()
-        .ok_or(NO_PANE)?;
+    if !on_product {
+        return Err(format!(
+            "the focused pane shows another product: switch it to {} to send",
+            t.product.symbol
+        ));
+    }
     let issued = Instant::now();
     let ticket = t.clone();
     let build = move |ctx: &crate::dom_trade::EntryCtx| {
@@ -255,8 +278,9 @@ pub fn send(
         }
         Ok(ticket.command(ctx.account.clone()))
     };
-    match pane {
-        PaneHandle::Dom(d) => d.update(cx, |v, cx| {
+    let headline = t.headline();
+    match target {
+        Some(PaneHandle::Dom(d)) => d.update(cx, |v, cx| {
             if !v.trade_ref().arming.is_armed() {
                 return Err(crate::dom_trade::ENABLE_TO_TRADE.to_owned());
             }
@@ -265,12 +289,34 @@ pub fn send(
             if let Some(why) = crate::trade_bar::size_refusal(v, &cmd, cx) {
                 return Err(why);
             }
-            crate::trade_bar::send(v, Source::Palette, issued, cmd, cx);
-            Ok(())
+            let cmd = crate::trade_bar::for_pane(v.trade_ref(), cmd).map_err(str::to_owned)?;
+            let act = crate::trade_bar::group_act(&cmd);
+            let check = crate::trade_bar::pane_check(v, cx);
+            let trading =
+                crate::trading::Trading::try_global(cx).ok_or("trading is not running")?;
+            let (id, outcome) = trading.submit_checked(Source::Palette, issued, cmd, Some(check));
+            match outcome {
+                crate::trading::SubmitOutcome::Sent => {
+                    if let Some(act) = act {
+                        v.trade().group_sent(id, act);
+                    }
+                    Ok(format!("Sent: {headline}"))
+                }
+                // Held for the cross-source check: the DOM asks to CONFIRM (a second send).
+                crate::trading::SubmitOutcome::Confirm(why) => Err(format!(
+                    "Not sent yet: {why} (press Ctrl+Enter again to confirm)"
+                )),
+                crate::trading::SubmitOutcome::Denied(why) => Err(format!("Not sent: {why}")),
+            }
         }),
-        PaneHandle::Chart(c) => {
-            c.update(cx, |v, cx| v.send_typed(build, cx));
-            Ok(())
+        Some(PaneHandle::Chart(c)) => {
+            if c.update(cx, |v, cx| v.send_typed(build, cx)) {
+                Ok(format!(
+                    "Sent through the chart: {headline} (a refusal shows on the chart)"
+                ))
+            } else {
+                Err("Not sent: the chart says why".into())
+            }
         }
         _ => Err(NO_PANE.into()),
     }

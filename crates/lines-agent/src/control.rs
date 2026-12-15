@@ -519,7 +519,7 @@ impl ControlLayer {
                         let ttl = Duration::from_secs(
                             prop.ttl_secs.clamp(MIN_ORDER_TTL_SECS, MAX_ORDER_TTL_SECS),
                         );
-                        (ActionProposal::PlaceOrder(prop), sum, ttl)
+                        (ActionProposal::PlaceOrder(Box::new(prop)), sum, ttl)
                     }
                     Err(e) => {
                         self.audit.record(AuditRecord {

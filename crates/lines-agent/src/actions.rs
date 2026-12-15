@@ -75,7 +75,8 @@ pub struct OrderProposal {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ActionProposal {
-    PlaceOrder(OrderProposal),
+    /// Boxed: the order (with its bracket legs) is far larger than the other actions.
+    PlaceOrder(Box<OrderProposal>),
     CancelOrder {
         account: String,
         order_id: u64,

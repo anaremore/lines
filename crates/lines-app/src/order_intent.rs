@@ -57,6 +57,42 @@ const REFUSE: &[(&str, &str)] = &[
     ("then", "one order at a time"),
     ("don't", "a negation can't be an order"),
     ("dont", "a negation can't be an order"),
+    ("won't", "a negation can't be an order"),
+    ("wont", "a negation can't be an order"),
+    ("can't", "a negation can't be an order"),
+    ("cant", "a negation can't be an order"),
+    ("cannot", "a negation can't be an order"),
+    ("without", "a negation can't be an order"),
+    (
+        "once",
+        "a condition can't be an order: place it when it applies",
+    ),
+    (
+        "after",
+        "a condition can't be an order: place it when it applies",
+    ),
+    (
+        "before",
+        "a condition can't be an order: place it when it applies",
+    ),
+    (
+        "until",
+        "a condition can't be an order: place it when it applies",
+    ),
+    (
+        "whenever",
+        "a condition can't be an order: place it when it applies",
+    ),
+    (
+        "hits",
+        "a condition can't be an order: place it when it applies",
+    ),
+    (
+        "breaks",
+        "a condition can't be an order: place it when it applies",
+    ),
+    ("tomorrow", "only an order to place now"),
+    ("later", "only an order to place now"),
     ("not", "a negation can't be an order"),
     ("never", "a negation can't be an order"),
     ("no", "a negation can't be an order"),
@@ -160,7 +196,9 @@ fn amount_text(n: &str, u: BracketUnits) -> String {
 /// Lowercase words, numbers and `@`; a thousands comma inside a number goes, any other comma
 /// separates words.
 fn tokens(text: &str) -> Vec<Tok> {
-    let lower = text.to_lowercase();
+    let lower = text
+        .to_lowercase()
+        .replace(['\u{2019}', '\u{2018}', '`'], "'");
     let chars: Vec<char> = lower.chars().collect();
     let mut clean = String::with_capacity(lower.len() + 8);
     for (i, &c) in chars.iter().enumerate() {
@@ -252,6 +290,12 @@ fn leg_at(toks: &[Tok], i: usize) -> Option<(LegWord, usize)> {
     }
 }
 
+/// Why the grammar stopped: [`Reflex`]'s two refusals, without a parsed order's weight.
+enum Halt {
+    Refused(String),
+    Unclear(String),
+}
+
 #[derive(Default)]
 struct Draft {
     side: Option<&'static str>,
@@ -263,9 +307,9 @@ struct Draft {
     target: Option<String>,
 }
 
-fn set(slot: &mut Option<String>, v: String, what: &str) -> Result<(), Reflex> {
+fn set(slot: &mut Option<String>, v: String, what: &str) -> Result<(), Halt> {
     if slot.is_some() {
-        return Err(Reflex::Refused(format!("two {what}s: one order at a time")));
+        return Err(Halt::Refused(format!("two {what}s: one order at a time")));
     }
     *slot = Some(v);
     Ok(())
@@ -295,7 +339,8 @@ fn parse_with(text: &str, is_symbol: impl Fn(&str) -> bool) -> Reflex {
     }
     match walk(&toks, &is_symbol) {
         Ok(d) => finish(d),
-        Err(r) => r,
+        Err(Halt::Refused(why)) => Reflex::Refused(why),
+        Err(Halt::Unclear(why)) => Reflex::Unclear(why),
     }
 }
 
@@ -310,6 +355,14 @@ fn refusal_in(toks: &[Tok]) -> Option<String> {
     })
 }
 
+/// Whether `text` names a side (buy, sell, long, short): only such words are asked of a
+/// local model.
+pub fn mentions_side(text: &str) -> bool {
+    tokens(text)
+        .iter()
+        .any(|t| matches!(t, Tok::Word(w) if side_of(w).is_some()))
+}
+
 /// Why `text` can never be an order (a negation, a condition, a question, a second order),
 /// whether or not it reads as one: checked before a local model is asked, so no model ever
 /// turns such words into an order.
@@ -317,7 +370,7 @@ pub fn refusal(text: &str) -> Option<String> {
     refusal_in(&tokens(text))
 }
 
-fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Reflex> {
+fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Halt> {
     let mut d = Draft::default();
     let mut i = 0;
     let num = |j: usize| match toks.get(j) {
@@ -338,7 +391,7 @@ fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Reflex
             Tok::Word(w) if side_of(w).is_some() => {
                 let s = side_of(w);
                 if d.side.is_some_and(|x| Some(x) != s) {
-                    return Err(Reflex::Refused(
+                    return Err(Halt::Refused(
                         "both buy and sell: one order at a time".into(),
                     ));
                 }
@@ -365,7 +418,7 @@ fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Reflex
                             d.entry = Some(n.clone());
                             i += 1;
                         } else {
-                            return Err(Reflex::Unclear(format!("what is {n}?")));
+                            return Err(Halt::Unclear(format!("what is {n}?")));
                         }
                     }
                 }
@@ -425,7 +478,7 @@ fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Reflex
                 let value = match toks.get(i) {
                     Some(Tok::Num(n)) | Some(Tok::Amount(n)) => n.clone(),
                     _ => {
-                        return Err(Reflex::Unclear(
+                        return Err(Halt::Unclear(
                             "a stop or target needs a price or a distance".into(),
                         ));
                     }
@@ -454,7 +507,7 @@ fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Reflex
                     }
                 }
                 if legs.is_empty() {
-                    return Err(Reflex::Unclear(format!(
+                    return Err(Halt::Unclear(format!(
                         "say what {a} is for: stop, target or bracket"
                     )));
                 }
@@ -469,23 +522,23 @@ fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Reflex
                 i += 1;
             }
             Tok::Word(w) => {
-                return Err(Reflex::Unclear(format!("unknown word \u{201c}{w}\u{201d}")));
+                return Err(Halt::Unclear(format!("unknown word \u{201c}{w}\u{201d}")));
             }
-            Tok::At => return Err(Reflex::Unclear("@ needs a price".into())),
+            Tok::At => return Err(Halt::Unclear("@ needs a price".into())),
         }
     }
     Ok(d)
 }
 
-fn set_kind(d: &mut Draft, k: &'static str) -> Result<(), Reflex> {
+fn set_kind(d: &mut Draft, k: &'static str) -> Result<(), Halt> {
     if d.kind.is_some_and(|x| x != k) {
-        return Err(Reflex::Refused("two order types: say one".into()));
+        return Err(Halt::Refused("two order types: say one".into()));
     }
     d.kind = Some(k);
     Ok(())
 }
 
-fn put_leg(d: &mut Draft, leg: LegWord, v: String) -> Result<(), Reflex> {
+fn put_leg(d: &mut Draft, leg: LegWord, v: String) -> Result<(), Halt> {
     if matches!(leg, LegWord::Stop | LegWord::Both) {
         set(&mut d.stop, v.clone(), "stop")?;
     }
@@ -730,6 +783,25 @@ pub fn resolve(
     };
     let stop = stop_leg.map(|l| place(l, -s)).transpose()?;
     let target = target_leg.map(|l| place(l, s)).transpose()?;
+    if anchor.is_none() && (stop.is_some() || target.is_some()) {
+        return Err(
+            "no live quote to check the stop and target against: open the product's chart or DOM"
+                .into(),
+        );
+    }
+    // A price leg far from the entry is most likely a distance typed without its unit
+    // (`stop 10` meaning 10 points): refused, never placed at 10.00.
+    for (leg, p) in [(stop_leg, stop), (target_leg, target)] {
+        if let (Some(Leg::At(_)), Some(p), Some(a)) = (leg, p, anchor)
+            && (p.0 - a.0).abs().saturating_mul(10) > a.0.abs()
+        {
+            return Err(format!(
+                "{} is far from {}: for a distance give its unit (10pt, 40t)",
+                fmt_price(p, product),
+                fmt_price(a, product)
+            ));
+        }
+    }
     let ticks_from = |p: Price| anchor.map(|a| (p.0 - a.0).abs() / tick);
     if let Some(a) = anchor {
         let what = if entry.is_some() { "entry" } else { "market" };
@@ -1043,7 +1115,7 @@ mod tests {
             assert_eq!(parse(text), Reflex::NotOrder, "{text:?}");
         }
         assert!(matches!(
-            parse("buy 10 MES at 7700 tomorrow"),
+            parse("buy 10 MES at 7700 quickly"),
             Reflex::Unclear(_)
         ));
         assert!(
@@ -1097,6 +1169,37 @@ mod tests {
             ..parsed("buy 1 MES at 7700")
         };
         assert!(resolve(&i, &p, c(&p), Market::default()).is_err());
+    }
+
+    #[test]
+    fn quote_less_market_legs_and_unitless_far_legs_are_refused() {
+        let p = mes();
+        let e = resolve(
+            &parsed("buy 1 MES market stop 7710 target 7690"),
+            &p,
+            c(&p),
+            Market::default(),
+        )
+        .unwrap_err();
+        assert!(e.contains("no live quote"), "{e}");
+        let e = resolve(
+            &parsed("buy 10 MES at 7700 stop 10"),
+            &p,
+            c(&p),
+            Market::default(),
+        )
+        .unwrap_err();
+        assert!(e.contains("give its unit"), "{e}");
+        for text in [
+            "buy 10 MES at 7700 once NQ hits 21000",
+            "don\u{2019}t buy 10 MES at 7700",
+            "buy 10 MES at 7700 until 3pm",
+        ] {
+            assert!(matches!(parse(text), Reflex::Refused(_)), "{text}");
+            assert!(refusal(text).is_some(), "{text}");
+        }
+        assert!(mentions_side("long 3 cl at the open"));
+        assert!(!mentions_side("open chart"));
     }
 
     #[test]

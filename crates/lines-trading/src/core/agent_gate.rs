@@ -62,13 +62,26 @@ impl Default for AgentGateState {
 
 /// A bracket's protective legs must sit on the protective side of a priced entry: below it
 /// (stop) and above it (target) for a buy, the reverse for a sell. A market entry has no price
-/// to compare against here; the broker checks those legs against the fill.
+/// to compare against here, but its two legs must still be in order (a buy's stop below its
+/// target).
 fn check_bracket_sides(b: &BracketSpec) -> Result<(), Reject> {
     let entry = match b.entry.kind {
         OrderKind::Limit { price } => price,
         OrderKind::Stop { trigger } => trigger,
         OrderKind::StopLimit { limit, .. } => limit,
-        OrderKind::Market => return Ok(()),
+        OrderKind::Market => {
+            if let (Some(s), Some(t)) = (b.stop_loss, b.take_profit) {
+                let ok = if b.entry.side == Side::Buy {
+                    s < t
+                } else {
+                    s > t
+                };
+                if !ok {
+                    return Err(deny("bracket stop loss and take profit are inverted"));
+                }
+            }
+            return Ok(());
+        }
     };
     let (stop_ok, target_ok) = match b.entry.side {
         Side::Buy => (

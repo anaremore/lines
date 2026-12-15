@@ -804,7 +804,7 @@ enum Prompt {
         recall: crate::palette_rank::Recall,
         /// An order in the typed words (`crate::palette_order`): its ticket card shows above
         /// the commands, and Enter stages it, Ctrl+Enter sends it.
-        order: Option<crate::palette_order::TypedOrder>,
+        order: Option<Box<crate::palette_order::TypedOrder>>,
         /// The local model's part (Settings › General › Local AI order parser).
         ai: crate::palette_order::AiAsk,
         /// Bumped on every edit: a model's answer for an older query is dropped.
@@ -1861,7 +1861,7 @@ impl WindowView {
                     recall: Default::default(),
                     order: None,
                     ai: Default::default(),
-                    ai_gen: 0,
+                    ai_gen: crate::palette_order::next_generation(),
                     error: None,
                 });
             }
@@ -3445,26 +3445,29 @@ impl WindowView {
         };
         use crate::order_intent::Reflex;
         use crate::palette_order::TypedOrder;
-        *ai_gen += 1;
+        *ai_gen = crate::palette_order::next_generation();
         *ai = Default::default();
         *error = None;
         *order = match crate::order_intent::parse(query) {
             Reflex::NotOrder => None,
-            Reflex::Refused(why) => Some(TypedOrder {
+            Reflex::Refused(why) => Some(Box::new(TypedOrder {
                 intent: Err(why),
                 from_ai: false,
                 unclear: false,
-            }),
-            Reflex::Unclear(why) => Some(TypedOrder {
+                arrived: None,
+            })),
+            Reflex::Unclear(why) => Some(Box::new(TypedOrder {
                 intent: Err(why),
                 from_ai: false,
                 unclear: true,
-            }),
-            Reflex::Parsed(p) => Some(TypedOrder {
+                arrived: None,
+            })),
+            Reflex::Parsed(p) => Some(Box::new(TypedOrder {
                 intent: Ok(p),
                 from_ai: false,
                 unclear: false,
-            }),
+                arrived: None,
+            })),
         };
         if order.as_ref().is_some_and(|o| o.unclear) {
             self.palette_ask_ai(false, cx);
@@ -3496,16 +3499,23 @@ impl WindowView {
         let refused = order
             .as_ref()
             .is_some_and(|o| !o.unclear && (o.intent.is_err() || !o.from_ai));
-        if refused || query.trim().is_empty() || *ai == crate::palette_order::AiAsk::Asking {
+        // Tab on a command search asks nothing: only words naming a side may be an order.
+        let order_like = order.is_some() || crate::order_intent::mentions_side(query);
+        if refused
+            || !order_like
+            || query.trim().is_empty()
+            || *ai == crate::palette_order::AiAsk::Asking
+        {
             return;
         }
         // Words that can never be an order never reach the model.
         if let Some(why) = crate::order_intent::refusal(query) {
-            *order = Some(crate::palette_order::TypedOrder {
+            *order = Some(Box::new(crate::palette_order::TypedOrder {
                 intent: Err(why),
                 from_ai: false,
                 unclear: false,
-            });
+                arrived: None,
+            }));
             return;
         }
         let cfg = match cfg {
@@ -3558,18 +3568,22 @@ impl WindowView {
                 match answer {
                     Ok(p) => {
                         *ai = Default::default();
-                        *order = Some(crate::palette_order::TypedOrder {
+                        *order = Some(Box::new(crate::palette_order::TypedOrder {
                             intent: Ok(p),
                             from_ai: true,
                             unclear: false,
-                        });
+                            arrived: Some(Instant::now()),
+                        }));
                     }
                     Err(e) => {
                         // Asked by Tab about words that weren't an order: the card says why.
-                        order.get_or_insert_with(|| crate::palette_order::TypedOrder {
-                            intent: Err("not an order".to_owned()),
-                            from_ai: false,
-                            unclear: true,
+                        order.get_or_insert_with(|| {
+                            Box::new(crate::palette_order::TypedOrder {
+                                intent: Err("not an order".to_owned()),
+                                from_ai: false,
+                                unclear: true,
+                                arrived: None,
+                            })
                         });
                         *ai = crate::palette_order::AiAsk::Failed(e);
                     }
@@ -3603,15 +3617,18 @@ impl WindowView {
         };
         let (focused, panes) = self.tab_panes();
         let target = crate::palette_order::target_pane(focused.as_ref(), &panes);
+        let settling = typed
+            .arrived
+            .is_some_and(|at| at.elapsed() < crate::palette_order::AI_SETTLE);
         let done = match &typed.intent {
             Err(e) => Err(e.clone()),
+            Ok(_) if settling => Err(crate::palette_order::AI_JUST_ARRIVED.to_owned()),
             Ok(intent) => crate::palette_order::resolve_in(intent, target.as_ref(), &panes, cx)
                 .and_then(|t| {
                     if send {
-                        crate::palette_order::send(&t, target.as_ref(), &panes, cx)
-                            .map(|()| format!("Sent: {}", t.headline()))
+                        crate::palette_order::send(&t, target.as_ref(), cx)
                     } else {
-                        crate::palette_order::stage(&t, focused.as_ref(), &panes, cx)
+                        crate::palette_order::stage(&t, target.as_ref(), &panes, cx)
                     }
                 }),
         };
