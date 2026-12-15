@@ -134,6 +134,9 @@ pub enum Command {
     DomTrail,
     /// The focused DOM's trail half-life: the next preset (0.5, 1, 1.5, 3, 5 s).
     DomTrailHalfLife,
+    /// Which trades the focused DOM's Volume column counts: this session, the last 5 to 60
+    /// minutes of the market clock, or all since data start. No key: palette and pane menu.
+    DomVolume(lines_core::VapWindow),
     /// Show the trade journal: focus its pane, else open one in a new tab (roadmap 8c).
     OpenJournal,
     /// Show an option chain: focus one, else open one in a new tab (decision 0028).
@@ -960,6 +963,7 @@ pub fn label(c: Command) -> String {
         Command::ToggleLatencyHud => "Latency HUD on/off (chart headers)".into(),
         Command::DomTrail => "DOM: price trail on/off".into(),
         Command::DomTrailHalfLife => "DOM: price trail half-life (next)".into(),
+        Command::DomVolume(w) => format!("DOM: volume counts {}", w.words()),
         Command::OpenJournal => "Open journal".into(),
         Command::OpenChain => "Open option chain".into(),
         Command::OpenPositions => "Open positions".into(),
@@ -1176,6 +1180,12 @@ pub fn palette() -> Vec<Command> {
         Command::ToggleLatencyHud,
         Command::DomTrail,
         Command::DomTrailHalfLife,
+        Command::DomVolume(lines_core::VapWindow::Session),
+        Command::DomVolume(lines_core::VapWindow::Minutes(5)),
+        Command::DomVolume(lines_core::VapWindow::Minutes(15)),
+        Command::DomVolume(lines_core::VapWindow::Minutes(30)),
+        Command::DomVolume(lines_core::VapWindow::Minutes(60)),
+        Command::DomVolume(lines_core::VapWindow::All),
         Command::OpenJournal,
         Command::OpenChain,
         Command::OpenPositions,
@@ -1882,6 +1892,17 @@ mod tests {
             BINDINGS
                 .iter()
                 .all(|b| !matches!(b.cmd, Command::DomTrail | Command::DomTrailHalfLife))
+        );
+        // The DOM's volume window: every choice in the palette, none on a key.
+        let volume = filter("dom volume counts", &p);
+        assert_eq!(
+            volume,
+            lines_core::VapWindow::ALL.map(Command::DomVolume).to_vec()
+        );
+        assert!(
+            BINDINGS
+                .iter()
+                .all(|b| !matches!(b.cmd, Command::DomVolume(_)))
         );
     }
 }

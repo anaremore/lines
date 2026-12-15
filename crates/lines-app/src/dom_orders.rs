@@ -234,6 +234,19 @@ pub struct OrdersLayer {
     pub drag: Option<DragOrder>,
     /// A stack's drag: every order moving (`drag.order` among them; empty for one order).
     pub drag_stack: Vec<OrderId>,
+    /// The edge markers drawn last frame (`[top, bottom]`): where each is and the price of the
+    /// nearest order beyond its edge, for a press on one (`edge_at`).
+    edges: std::cell::Cell<[Option<EdgeMarker>; 2]>,
+}
+
+/// An edge marker as drawn: its rectangle (window px) and the nearest order beyond its edge.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct EdgeMarker {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    nearest: Price,
 }
 
 impl Default for OrdersLayer {
@@ -248,6 +261,7 @@ impl Default for OrdersLayer {
             ghosts: Vec::with_capacity(8),
             drag: None,
             drag_stack: Vec::new(),
+            edges: std::cell::Cell::new([None; 2]),
         }
     }
 }
@@ -400,6 +414,22 @@ impl OrdersLayer {
                 slots.iter().take(n).any(|s| s.0.id == id && s.2 == 1)
             }
         })
+    }
+
+    /// No edge markers until the next paint draws them (a frame that paints no orders).
+    pub fn forget_edges(&self) {
+        self.edges.set([None; 2]);
+    }
+
+    /// The edge marker under a window point, if one was drawn there last frame: the price of the
+    /// nearest order beyond that edge (a press centres the ladder on it).
+    pub fn edge_at(&self, x: f32, y: f32) -> Option<Price> {
+        self.edges
+            .get()
+            .into_iter()
+            .flatten()
+            .find(|e| x >= e.x && x < e.x + e.w && y >= e.y && y < e.y + e.h)
+            .map(|e| e.nearest)
     }
 
     /// Whether order `id`'s mark is on the row containing `price`.
@@ -647,9 +677,22 @@ impl OrdersLayer {
         // Refusals: a short tag in the orders cell of their row (`DENIED: closed`, or just
         // `closed` when the column is narrow), clipped to the cell. Without an orders column
         // the header's list is where they show.
+        self.edges.set([None; 2]);
         let Some((ox, ow)) = orders else {
             return;
         };
+        self.paint_edges(
+            glyphs,
+            t,
+            rows,
+            units,
+            pos_row,
+            (ox, ow),
+            oy,
+            row_h,
+            window,
+            cx,
+        );
         // Refused prices off the visible rows: counted in the orders column's title cell
         // ("2 hidden"), never in a price row (it would read as a refusal at that row's price),
         // never a bare number (it would read as an order count): beside the "Ord" title when
@@ -665,15 +708,24 @@ impl OrdersLayer {
             );
             let n = edges[0].n + edges[1].n;
             // Orders off the visible rows (the owner's case: a target nobody could see): the
-            // title cell names the nearest one ("↑ T1 5820.00"), or both edges in short
-            // ("↑T1 ↓S1"); refusals, brief and urgent, take the cell first.
+            // edge markers on the rows count them; when neither is drawn (its row's mark shows
+            // its − and +, its row has an order, or the column is too narrow for it), the title
+            // cell names that edge's nearest one ("↑Tgt 5820.00") instead, never the same edge
+            // twice (two arrows reading as more orders). Refusals, brief and urgent, take the cell first.
+            let drawn = self.edges.get();
             if n == 0 && ow > 0.0 {
-                let orders = crate::dom_trade::offscreen_orders(
+                let mut orders = crate::dom_trade::offscreen_orders(
                     &self.marks,
                     row_of(top.price.0, units),
                     row_of(bottom.price.0, units),
                     units,
                 );
+                // An edge its marker counts isn't named again here.
+                for (o, d) in orders.iter_mut().zip(drawn) {
+                    if d.is_some() {
+                        *o = None;
+                    }
+                }
                 // The nearest of the off-screen orders (fewest rows away), as "↑Tgt 5819.50",
                 // else "↑Tgt" when the price doesn't fit; never cut.
                 let near = match orders {
@@ -776,6 +828,122 @@ impl OrdersLayer {
             });
         }
     }
+}
+
+impl OrdersLayer {
+    /// Orders beyond the visible rows, on the ladder itself: `↑ 2 Sell` on the orders column's
+    /// top row, `↓ 1 Buy` on its bottom row (how many orders past that edge, by side; `↑ 1B 2S`
+    /// when narrow), on an opaque pill at the cell's left (no outline: a pending order's look) (order labels sit at the right). The
+    /// side in words and the direction in the arrow, never color alone; not ▲/▼, which are the
+    /// position's size in this column. A press on one centres the ladder
+    /// on the nearest of those orders (C goes back to the market). Not on a row whose mark
+    /// shows its − and + (they'd be covered), nor when the column is too narrow for it whole.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_edges(
+        &self,
+        glyphs: &mut Glyphs,
+        t: &Theme,
+        rows: &[LadderRow],
+        units: i64,
+        pos_row: Option<i64>,
+        (ox, ow): (f32, f32),
+        oy: f32,
+        row_h: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (Some(top), Some(bottom)) = (rows.first(), rows.last()) else {
+            return;
+        };
+        if rows.len() < 2 {
+            return;
+        }
+        let (top_r, bot_r) = (row_of(top.price.0, units), row_of(bottom.price.0, units));
+        let beyond = crate::dom_trade::offscreen_orders(&self.marks, top_r, bot_r, units);
+        let sides = crate::dom_trade::offscreen_sides(&self.marks, top_r, bot_r, units);
+        let hovered_row = self
+            .hover
+            .and_then(|id| self.price_of(id))
+            .map(|p| row_of(p.0, units));
+        let mut drawn = [None; 2];
+        for (k, edge) in beyond.iter().enumerate() {
+            let Some((nearest, _)) = edge else {
+                continue;
+            };
+            let above = k == 0;
+            let (i, r) = if above {
+                (0, top_r)
+            } else {
+                (rows.len() - 1, bot_r)
+            };
+            // Never beside an order, the position or a refusal on its row (a count next to a size
+            // reads as one label), nor over a mark showing its − and +: the title cell names
+            // that edge's nearest order instead.
+            let flashed = self.flashes.iter().any(|f| row_of(f.price.0, units) == r);
+            if !edge_row_free(&self.marks, r, units, pos_row, hovered_row) || flashed {
+                continue;
+            }
+            // Inset like the column's title; the side in words, else in letters.
+            const INSET: f32 = 4.0;
+            let mut s = lines_core::FixedStr::<32>::new();
+            let _ = crate::dom_trade::write_edge_count(&mut s, above, sides[k], false);
+            let mut pw = glyphs.width(s.as_str(), t.text_main, true, window) + 8.0;
+            if pw + INSET + 1.0 > ow {
+                s.clear();
+                let _ = crate::dom_trade::write_edge_count(&mut s, above, sides[k], true);
+                pw = glyphs.width(s.as_str(), t.text_main, true, window) + 8.0;
+            }
+            if pw + INSET + 1.0 > ow {
+                continue;
+            }
+            let y = oy + i as f32 * row_h;
+            let pill = Bounds::new(
+                point(px(ox + INSET), px(y + 1.0)),
+                size(px(pw), px(row_h - 2.0)),
+            );
+            window.with_content_mask(Some(gpui::ContentMask { bounds: pill }), |window| {
+                window.paint_quad(fill(pill, t.panel));
+                // No outline: an outlined box is a pending order's look.
+                // Opaque over the left of a mark on that row, clipped to the pill.
+                crate::layout_rec::set_layer(1);
+                glyphs.paint(
+                    s.as_str(),
+                    ox + INSET + 4.0,
+                    y,
+                    row_h,
+                    t.text_main,
+                    true,
+                    window,
+                    cx,
+                );
+                crate::layout_rec::set_layer(0);
+            });
+            // Pressed a pixel past its row each way (20 px at 100 %, as the − and +), and at
+            // least 20 px wide.
+            drawn[k] = Some(EdgeMarker {
+                x: ox + INSET,
+                y: y - 1.0,
+                w: pw.max(20.0),
+                h: row_h + 2.0,
+                nearest: nearest.price,
+            });
+        }
+        self.edges.set(drawn);
+    }
+}
+
+/// Whether ladder row `r` may hold an edge marker: no order's mark there, not the position's
+/// row, and not the row of a mark showing its − and + (`hovered_row`).
+fn edge_row_free(
+    marks: &[OrderMark],
+    r: i64,
+    units: i64,
+    pos_row: Option<i64>,
+    hovered_row: Option<i64>,
+) -> bool {
+    !marks.iter().any(|m| row_of(m.price.0, units) == r)
+        && pos_row != Some(r)
+        && hovered_row != Some(r)
 }
 
 /// The marks of the orders `on_row` picks: up to two kinds, each its first order, what is left
@@ -884,6 +1052,60 @@ fn outline(window: &mut Window, b: Bounds<Pixels>, c: Hsla, hair: f32, dashed: b
 
 #[cfg(test)]
 mod tests {
+    /// A press lands on an edge marker as drawn (a pixel past its row each way), and nowhere
+    /// once it is gone.
+    /// An edge marker never shares its row with an order, the position or a hovered mark.
+    #[test]
+    fn an_edge_marker_keeps_off_occupied_rows() {
+        let mark = OrderMark {
+            id: OrderId(1),
+            side: Side::Sell,
+            price: Price(10 * 25),
+            style: MarkStyle::Working,
+            qty: lines_core::Qty(1),
+            filled: lines_core::Qty(0),
+            stop: false,
+            role: lines_trading::order::Role::Single,
+            exit: false,
+        };
+        assert!(edge_row_free(&[mark], 11, 25, None, None));
+        assert!(
+            !edge_row_free(&[mark], 10, 25, None, None),
+            "an order there"
+        );
+        assert!(
+            !edge_row_free(&[], 11, 25, Some(11), None),
+            "the position there"
+        );
+        assert!(
+            !edge_row_free(&[], 11, 25, None, Some(11)),
+            "a hovered mark there"
+        );
+    }
+
+    #[test]
+    fn an_edge_marker_takes_presses_only_where_drawn() {
+        let layer = OrdersLayer::default();
+        assert_eq!(layer.edge_at(10.0, 10.0), None);
+        let m = |y, nearest| {
+            Some(EdgeMarker {
+                x: 4.0,
+                y,
+                w: 40.0,
+                h: 20.0,
+                nearest: Price(nearest),
+            })
+        };
+        layer.edges.set([m(99.0, 605_000), m(299.0, 599_000)]);
+        assert_eq!(layer.edge_at(10.0, 99.0), Some(Price(605_000)));
+        assert_eq!(layer.edge_at(43.9, 118.9), Some(Price(605_000)));
+        assert_eq!(layer.edge_at(10.0, 300.0), Some(Price(599_000)));
+        assert_eq!(layer.edge_at(44.0, 100.0), None, "past its right edge");
+        assert_eq!(layer.edge_at(10.0, 200.0), None, "between the edges");
+        layer.forget_edges();
+        assert_eq!(layer.edge_at(10.0, 100.0), None);
+    }
+
     /// The owner's Sierra chart (2026-11-20): orders flashed off while the pump held the trading
     /// cache. A frame that finds the cache busy keeps drawing the last frame's orders and
     /// position, on the DOM and on the chart, and the panel keeps its last data.

@@ -191,7 +191,9 @@ fn counter_detects_allocations() {
 fn dom_and_tape_paint_paths_do_not_allocate() {
     use lines_core::ladder::{LadderView, build_ladder, inside_row};
     use lines_core::tape::write_tape_time;
-    use lines_core::{Aggressor, OrderBook, Print, Side, Tape, VolumeAtPrice};
+    use lines_core::{
+        Aggressor, OrderBook, Print, Side, Tape, VapWindow, VapWindows, VolumeAtPrice,
+    };
 
     let fmt = PriceFormat::new(
         PriceScale::decimal(2),
@@ -206,6 +208,15 @@ fn dom_and_tape_paint_paths_do_not_allocate() {
         book.set(Side::Bid, Price(600_000 - k * 25), Qty(1 + k % 37), 0);
         book.set(Side::Ask, Price(600_025 + k * 25), Qty(1 + k % 41), 0);
         vap.add(Price(600_000 + (k % 80 - 40) * 25), Qty(k + 1));
+    }
+    // The DOM's session and rolling windows (fed on the feed side, read in paint).
+    let mut windows = VapWindows::new(None);
+    for k in 0..2_000i64 {
+        windows.add(
+            UtcMillis(k * 1_000),
+            Price(600_000 + (k % 80 - 40) * 25),
+            Qty(k + 1),
+        );
     }
     for i in 0..5_000i64 {
         tape.push(Print {
@@ -239,9 +250,10 @@ fn dom_and_tape_paint_paths_do_not_allocate() {
                 view.scroll(if frame % 2 == 0 { 3 } else { -3 });
             }
             let top = view.top_row(n_rows).unwrap();
+            let window = VapWindow::ALL[frame as usize % VapWindow::ALL.len()];
             let st = build_ladder(
                 &book,
-                &vap,
+                windows.get(window).unwrap_or(&vap),
                 Some(Price(600_000)),
                 units,
                 top,

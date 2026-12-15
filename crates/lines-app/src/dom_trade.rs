@@ -940,6 +940,54 @@ pub fn offscreen_orders(
     out
 }
 
+/// Orders past each edge of the visible rows by side: `[above, below]`, each `(buys, sells)`.
+/// Pure and allocation-free.
+pub fn offscreen_sides(
+    marks: &[OrderMark],
+    top_row: i64,
+    bottom_row: i64,
+    units: i64,
+) -> [(usize, usize); 2] {
+    let mut out = [(0, 0); 2];
+    for m in marks {
+        let row = m.price.0.div_euclid(units.max(1));
+        let k = if row > top_row {
+            0
+        } else if row < bottom_row {
+            1
+        } else {
+            continue;
+        };
+        if m.side == Side::Buy {
+            out[k].0 += 1;
+        } else {
+            out[k].1 += 1;
+        }
+    }
+    out
+}
+
+/// The ladder's edge marker for orders past an edge, with their side in words: `↑ 2 Sell`
+/// above the top row, `↓ 1 Buy` below the bottom one, `↑ 1 Buy 2 Sell` for both; `short`:
+/// `↑ 2S`, `↑ 1B 2S`. Arrows, not ▲/▼ (the position's size in the same column); the counts
+/// are orders, as the header's.
+pub fn write_edge_count(
+    out: &mut impl std::fmt::Write,
+    above: bool,
+    (buys, sells): (usize, usize),
+    short: bool,
+) -> std::fmt::Result {
+    out.write_str(if above { "↑" } else { "↓" })?;
+    let (b, s) = if short { ("B", "S") } else { (" Buy", " Sell") };
+    if buys > 0 {
+        write!(out, " {buys}{b}")?;
+    }
+    if sells > 0 {
+        write!(out, " {sells}{s}")?;
+    }
+    Ok(())
+}
+
 /// Refused prices above the top row and below the bottom row (rows as `price / units`
 /// floored), each with its word: `[above, below]`. Warnings are not refusals. Pure and
 /// allocation-free.
@@ -1092,6 +1140,22 @@ mod tests {
         let (bottom, n) = e[1].unwrap();
         assert_eq!((bottom.price, n), (Price(3 * 25), 1));
         assert_eq!(offscreen_orders(&marks[2..3], 10, 6, 25), [None, None]);
+        assert_eq!(n, 1);
+        // Both above are sells, the one below too (all `mk` are sells); a buy below joins it.
+        let mut marks = marks.to_vec();
+        marks[3].side = Side::Buy;
+        assert_eq!(offscreen_sides(&marks, 10, 6, 25), [(0, 2), (1, 0)]);
+        let text = |above, sides, short| {
+            let mut s = String::new();
+            write_edge_count(&mut s, above, sides, short).unwrap();
+            s
+        };
+        // The side in words, the direction in the arrow: never color alone.
+        assert_eq!(text(true, (0, 2), false), "↑ 2 Sell");
+        assert_eq!(text(false, (1, 0), false), "↓ 1 Buy");
+        assert_eq!(text(true, (1, 2), false), "↑ 1 Buy 2 Sell");
+        assert_eq!(text(true, (1, 2), true), "↑ 1B 2S");
+        assert_eq!(text(false, (0, 12), true), "↓ 12S");
     }
 
     /// The ladder accounts for every refusal the header counts: ones off the visible rows are

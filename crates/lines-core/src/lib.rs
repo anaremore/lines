@@ -59,5 +59,5 @@ pub use tape::{Aggressor, Print, Tape};
 pub use ticks::{BarKind, BarScale, TickBars, TickReset};
 pub use time::UtcMillis;
 pub use timeframe::{BarsView, Derived, Timeframe};
-pub use vap::VolumeAtPrice;
+pub use vap::{VapWindow, VapWindows, VolumeAtPrice};
 pub use viewport::Viewport;

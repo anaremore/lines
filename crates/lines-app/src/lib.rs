@@ -614,6 +614,10 @@ struct Cli {
     /// benchmark). In the app: the DOM's pane menu or the palette.
     #[arg(long)]
     dom_trail: bool,
+    /// What DOMs' Volume column counts: session, 5m, 15m, 30m, 60m or all (default; a DOM's
+    /// saved window other than all wins). In the app: the DOM's pane menu (Volume) or the palette.
+    #[arg(long, value_parser = parse_vap_window)]
+    dom_volume: Option<lines_core::VapWindow>,
     /// Time & sales: highlight prints of at least this size (in the product's units, e.g.
     /// 20 or 0.5). Default: 10 contracts, or 1 unit of a fractional product.
     #[arg(long)]
@@ -1373,6 +1377,12 @@ fn parse_time(s: &str) -> Result<UtcMillis, String> {
     UtcMillis::parse_iso(s).ok_or_else(|| {
         format!("expected an ISO-8601 UTC time like 2026-11-06T14:05:00Z, got {s:?}")
     })
+}
+
+/// `--dom-volume`: `session`, `5m`, `15m`, `30m`, `60m` or `all`.
+fn parse_vap_window(s: &str) -> Result<lines_core::VapWindow, String> {
+    lines_core::VapWindow::parse(s)
+        .ok_or_else(|| format!("expected session, 5m, 15m, 30m, 60m or all, got {s:?}"))
 }
 
 fn parse_size(s: &str) -> Result<(f32, f32), String> {
@@ -2403,6 +2413,7 @@ where
             trail: cli.dom_trail,
             grouping_from_cli: cli.dom_grouping.is_some(),
             trail_from_cli: cli.dom_trail,
+            volume: cli.dom_volume.unwrap_or_default(),
         },
         tape: TapeOptions { large_print },
         record: std::cell::RefCell::new(record),

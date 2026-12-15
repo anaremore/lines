@@ -83,6 +83,8 @@ pub struct DomOptions {
     pub grouping_from_cli: bool,
     /// `--dom-trail` was given.
     pub trail_from_cli: bool,
+    /// What the Volume column counts (`--dom-volume`; a DOM's saved choice wins).
+    pub volume: lines_core::VapWindow,
 }
 
 impl Default for DomOptions {
@@ -92,6 +94,7 @@ impl Default for DomOptions {
             trail: false,
             grouping_from_cli: false,
             trail_from_cli: false,
+            volume: lines_core::VapWindow::All,
         }
     }
 }
@@ -152,6 +155,11 @@ pub struct DomView {
     has_panel: bool,
     /// Where price just traded (`crate::dom_trail`), off by default.
     trail: DomTrail,
+    /// Which trades the Volume column counts (all by default; saved per pane).
+    vap_window: lines_core::VapWindow,
+    /// The window the Volume column's title names now (`Session` without a calendar counts
+    /// every trade, so it reads as all).
+    vap_shown: lines_core::VapWindow,
 }
 
 impl EventEmitter<FeedChanged> for DomView {}
@@ -253,6 +261,8 @@ impl Pane for DomView {
             grouping: self.grouping,
             columns: self.cols.save(&DomCol::ALL),
             trail: self.trail.doc(),
+            volume: (self.vap_window != lines_core::VapWindow::All)
+                .then(|| self.vap_window.key().to_owned()),
         });
         doc.trade = self.trade.doc();
     }
@@ -382,6 +392,8 @@ impl DomView {
             cols_zoom: crate::zoom::generation(),
             has_panel: false,
             trail,
+            vap_window: opts.volume,
+            vap_shown: lines_core::VapWindow::All,
         }
     }
 
@@ -425,6 +437,7 @@ impl DomView {
         if state.trail.is_some() {
             self.trail.restore(state.trail);
         }
+        self.vap_window = restored_window(state.volume.as_deref(), self.vap_window);
         let hidden = state.columns.get(&DomCol::Trail).and_then(|c| c.shown) == Some(false);
         sync_trail_column(&mut self.cols, &self.trail, hidden);
     }
@@ -443,6 +456,16 @@ impl DomView {
         let ms = self.trail.cycle_half_life();
         cx.notify();
         ms
+    }
+
+    /// Count the Volume column over `w` (session, last N minutes, or all).
+    pub fn set_vap_window(&mut self, w: lines_core::VapWindow, cx: &mut Context<Self>) {
+        self.vap_window = w;
+        cx.notify();
+    }
+
+    pub fn vap_window(&self) -> lines_core::VapWindow {
+        self.vap_window
     }
 
     pub fn trail(&self) -> &DomTrail {
@@ -661,6 +684,16 @@ impl DomView {
         if let Some((id, step)) = self.hover_step(ev.position) {
             self.send_resize(id, step, ev.modifiers.alt, cx);
             cx.stop_propagation();
+            return;
+        }
+        // An edge marker (`↑ 2 Sell`): centre the ladder on the nearest order past that edge. The
+        // rows move because the trader asked; a double-click's second press lands on nothing.
+        if let Some(p) = self.orders.edge_at(f(ev.position.x), f(ev.position.y)) {
+            self.view
+                .recentre(Some(dom_trade::row_of(p.0, self.row_units())));
+            crate::popover::mark_moved_under_pointer();
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         let (Some(price), Some(col)) = (self.row_at(ev.position), self.column_at(ev.position))
@@ -1071,6 +1104,7 @@ impl DomView {
         // (what was last drawn is no market to aim at).
         if !self.ladder_showing() {
             self.rows.clear();
+            self.orders.forget_edges();
             self.orders.hover = None;
             return;
         }
@@ -1085,11 +1119,26 @@ impl DomView {
             let inside = inside_row(&d.book, d.last_trade, units);
             self.view.follow(inside, rows, hovered);
             self.inside = ladder::inside(&d.book);
+            // The Volume column's window; a session without a calendar is every trade.
+            let shown = shown_window(self.vap_window, d.vap_windows.has_sessions());
+            if shown != self.vap_shown {
+                self.vap_shown = shown;
+                // Its title changes width: measured again, hovered or not (only after the
+                // trader's own choice, from a menu or the palette, or a symbol change). A column
+                // may move under a still pointer: a double-click's second press does nothing.
+                self.cols_measured = false;
+                crate::popover::mark_moved_under_pointer();
+            }
+            self.cols.set_volume_header(match shown {
+                lines_core::VapWindow::All => "",
+                w => w.title(),
+            });
+            let vap = d.vap_windows.get(shown).unwrap_or(&d.vap);
             match self.view.top_row(rows) {
                 Some(top) => {
                     self.stats = build_ladder(
                         &d.book,
-                        &d.vap,
+                        vap,
                         d.last_trade,
                         units,
                         top,
@@ -1114,6 +1163,8 @@ impl DomView {
         let rect =
             |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
         window.paint_quad(fill(bounds, t.bg));
+        // Drawn again below if this frame paints the orders.
+        self.orders.forget_edges();
         let fmt = self.product.price;
         let qf = self.product.qty;
         let mut s = FixedStr::<48>::new();
@@ -1579,6 +1630,24 @@ impl DomView {
 }
 
 /// Whether this frame measures the ladder's columns from its numbers.
+/// The Volume window a restored DOM counts: its saved one (a name this build doesn't know, a
+/// newer one's, reads as all), else `current` (`--dom-volume`, or all). A DOM saved on all
+/// saves nothing, so that flag wins over it.
+fn restored_window(saved: Option<&str>, current: lines_core::VapWindow) -> lines_core::VapWindow {
+    saved.map_or(current, |w| {
+        lines_core::VapWindow::parse(w).unwrap_or_default()
+    })
+}
+
+/// The window the Volume column shows and names: a session without a calendar is every trade,
+/// so it reads plain "Vol".
+fn shown_window(w: lines_core::VapWindow, has_sessions: bool) -> lines_core::VapWindow {
+    match w {
+        lines_core::VapWindow::Session if !has_sessions => lines_core::VapWindow::All,
+        w => w,
+    }
+}
+
 fn measures_columns(hovered: bool, measured: bool) -> bool {
     !hovered || !measured
 }
@@ -1932,6 +2001,20 @@ mod tests {
             ladder_shows(false, rows.ladder, 85.0),
             "no panel: no quantity to hide"
         );
+    }
+
+    /// A saved window wins, an unknown one reads as all, none keeps the flag's; a session
+    /// with no calendar shows as all.
+    #[test]
+    fn the_volume_window_restores_and_falls_back() {
+        use lines_core::VapWindow as W;
+        assert_eq!(restored_window(Some("15m"), W::All), W::Minutes(15));
+        assert_eq!(restored_window(Some("session"), W::Minutes(5)), W::Session);
+        assert_eq!(restored_window(Some("2h"), W::Minutes(5)), W::All);
+        assert_eq!(restored_window(None, W::Minutes(30)), W::Minutes(30));
+        assert_eq!(shown_window(W::Session, false), W::All);
+        assert_eq!(shown_window(W::Session, true), W::Session);
+        assert_eq!(shown_window(W::Minutes(60), false), W::Minutes(60));
     }
 
     #[test]

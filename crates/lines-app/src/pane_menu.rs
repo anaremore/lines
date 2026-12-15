@@ -79,6 +79,8 @@ pub enum ChartOrders {
 pub struct DomMenu {
     pub trail: bool,
     pub half_life_ms: u32,
+    /// Which trades the Volume column counts.
+    pub volume: lines_core::VapWindow,
 }
 
 #[derive(Clone, Debug)]
@@ -425,6 +427,21 @@ pub fn items(m: &PaneMenu) -> Vec<MenuItem> {
                     ..row("Next trail half-life", Command::DomTrailHalfLife)
                 },
             ],
+        ));
+        // Which trades the Volume column counts; the current choice is the hint.
+        v.push(MenuItem::submenu(
+            "Volume",
+            &capitalized(d.volume.words()),
+            lines_core::VapWindow::ALL
+                .iter()
+                .map(|&w| {
+                    pick(
+                        &capitalized(w.words()),
+                        Command::DomVolume(w),
+                        w == d.volume,
+                    )
+                })
+                .collect(),
         ));
         v.push(MenuItem::submenu(
             "P&L",
@@ -862,6 +879,31 @@ mod tests {
         assert_eq!((r.key, r.hint.as_str()), (None, "1.5 s"));
     }
 
+    /// The DOM's Volume submenu names the current window and checks it; every choice is a
+    /// palette command too.
+    #[test]
+    fn the_volume_menu_shows_its_window() {
+        let rows = items(&pane_of(PaneKind::Dom));
+        let vol = rows
+            .iter()
+            .flat_map(|r| std::iter::once(r).chain(r.sub.iter()))
+            .find(|r| r.label == "Volume")
+            .expect("volume submenu");
+        assert_eq!(vol.hint, "Last 15 min");
+        let picks: Vec<_> = vol.sub.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            picks,
+            [
+                "This session",
+                "Last 5 min",
+                "Last 15 min",
+                "Last 30 min",
+                "Last 60 min",
+                "Since data start"
+            ]
+        );
+    }
+
     fn pane_of(kind: PaneKind) -> PaneMenu {
         PaneMenu {
             kind,
@@ -870,6 +912,7 @@ mod tests {
             dom: (kind == PaneKind::Dom).then_some(DomMenu {
                 trail: true,
                 half_life_ms: 1500,
+                volume: lines_core::VapWindow::Minutes(15),
             }),
             journal: (kind == PaneKind::Journal).then_some(JournalMenu {
                 group: JournalGroup::Trades,
