@@ -1,15 +1,18 @@
 //! Settings › Groups: account groups (decision 0006) and new paper accounts.
 //!
 //! The page lists the groups (name and member count) with "New group", and edits the one
-//! chosen: its name, its members (a box per paper account, with its kind), Rename and Delete
+//! chosen: its name, its members (a box per account, paper and broker venues', with its kind),
+//! Rename and Delete
 //! group. "New paper account…" opens a short form under the members: a name, a starting
 //! balance and prop rules (a preset; it sets the balance to its account size). Every change is
 //! a trading command (`Command::CreateGroup`, `SetGroupMembers`, `AddPaperAccount`, …) sent as
 //! a person's; the core answers, and the line under the editor says how it went. Nothing here
 //! is saved by Settings: groups and accounts live in the trading file.
 //!
-//! Groups hold paper accounts only for now (the paper core keeps them; a broker venue's
-//! accounts aren't listed here). Every control is reachable from the keyboard: ↑/↓ move between
+//! A group may hold paper and venue accounts (the paper core keeps the groups; a group order
+//! is split by venue, `Trading::submit_group`). A member whose venue doesn't list it now (not
+//! connected this run) stays, dimmed and said: "<name> · not connected". Every control is
+//! reachable from the keyboard: ↑/↓ move between
 //! them, Enter or Space press, typing goes to a field being typed (Enter applies, Esc goes
 //! back).
 
@@ -113,9 +116,60 @@ enum Sent {
     Account(String),
 }
 
-/// Under the members: groups list paper accounts until the cross-venue copier joins venue
-/// accounts.
-const VENUE_NOTE: &str = "Paper accounts for now; venue accounts join with the cross-venue copier.";
+/// One account's row under a group's members.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MemberRow {
+    pub(crate) id: AccountId,
+    /// Its name (its id when no venue lists it).
+    pub(crate) name: String,
+    /// Its kind (PAPER, SIM, LIVE); `None`: a member no venue lists this run (kind unknown).
+    pub(crate) badge: Option<&'static str>,
+    /// Listed and connected (else dimmed, with the words).
+    pub(crate) connected: bool,
+}
+
+/// Beside a member its venue doesn't list now (words, never only the dimming).
+pub(crate) const NOT_CONNECTED: &str = "· not connected";
+
+#[cfg(test)]
+impl MemberRow {
+    /// The row's words, as drawn: "<name> · not connected" while not connected.
+    pub(crate) fn label(&self) -> String {
+        if self.connected {
+            self.name.clone()
+        } else {
+            format!("{} {NOT_CONNECTED}", self.name)
+        }
+    }
+}
+
+/// The rows: every account listed (paper first, then each venue's), then the group's members
+/// no venue lists this run (saved, kept until their venue connects), by id.
+pub(crate) fn member_rows(
+    accounts: &[crate::trading::AccountInfo],
+    members: &[AccountId],
+) -> Vec<MemberRow> {
+    let mut rows: Vec<MemberRow> = accounts
+        .iter()
+        .map(|a| MemberRow {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            badge: Some(a.badge),
+            connected: a.read_only.as_deref() != Some(crate::trading::NOT_LISTED),
+        })
+        .collect();
+    for m in members {
+        if !accounts.iter().any(|a| &a.id == m) {
+            rows.push(MemberRow {
+                id: m.clone(),
+                name: m.0.clone(),
+                badge: None,
+                connected: false,
+            });
+        }
+    }
+    rows
+}
 
 /// How long a first Delete group press waits for its second.
 pub(crate) const DELETE_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
@@ -818,11 +872,7 @@ pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>
     let Some(trading) = crate::trading::Trading::try_global(cx) else {
         return small("Trading is not running", t).into_any_element();
     };
-    let accounts: Vec<crate::trading::AccountInfo> = trading
-        .accounts()
-        .into_iter()
-        .filter(|a| a.venue.is_none())
-        .collect();
+    let accounts: Vec<crate::trading::AccountInfo> = trading.accounts();
     let groups: Vec<lines_trading::group::AccountGroup> = trading
         .cache
         .try_read()
@@ -954,14 +1004,7 @@ pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>
                 .child(div().flex_1().child("ACCOUNT"))
                 .child(div().flex_none().child("KIND")),
         );
-        // Why only paper accounts are listed (said once, quietly).
-        editor = editor.child(
-            div()
-                .text_size(crate::zoom::ui(11.0))
-                .text_color(t.text_dim)
-                .child(VENUE_NOTE),
-        );
-        for (n, a) in accounts.iter().enumerate() {
+        for (n, a) in member_rows(&accounts, &g.members).iter().enumerate() {
             let on = g.members.contains(&a.id);
             let act = Action::Toggle(a.id.clone());
             let focused = ctl.take(&act);
@@ -1000,13 +1043,30 @@ pub(crate) fn list(page: &GroupPage, t: &Theme, cx: &mut Context<SettingsWindow>
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(t.text_main)
-                            .child(a.name.clone()),
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_color(if a.connected { t.text_main } else { t.text_dim })
+                                    .child(a.name.clone()),
+                            )
+                            // Its words stay whole however narrow: the name clips first.
+                            .when(!a.connected, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .text_color(t.text_dim)
+                                        .child(NOT_CONNECTED),
+                                )
+                            }),
                     )
-                    .child(chip(a.badge, t)),
+                    .when_some(a.badge, |d, b| d.child(chip(b, t))),
             );
         }
     }
@@ -1247,6 +1307,43 @@ mod tests {
         f.preset = None;
         f.balance = "x".into();
         assert!(f.command().is_err());
+    }
+
+    /// Every listed account is a row (paper and venues'); a member its venue doesn't list now
+    /// is still one, dimmed with words, and so is one no venue lists this run (by id).
+    #[test]
+    fn members_not_connected_are_rows_with_words() {
+        use crate::trading::{AccountInfo, NOT_LISTED};
+        let mut venue = AccountInfo::paper(AccountId::new("v1"), "Venue 1".into(), None);
+        venue.paper = false;
+        venue.venue = Some(0);
+        venue.badge = "SIM";
+        let mut gone = venue.clone();
+        gone.id = AccountId::new("v2");
+        gone.name = "Venue 2".into();
+        gone.read_only = Some(NOT_LISTED.into());
+        let paper = AccountInfo::paper(AccountId::new("p"), "Paper".into(), None);
+        let rows = member_rows(
+            &[paper, venue, gone],
+            &[
+                AccountId::new("p"),
+                AccountId::new("v2"),
+                AccountId::new("saved"),
+            ],
+        );
+        let labels: Vec<String> = rows.iter().map(MemberRow::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Paper",
+                "Venue 1",
+                "Venue 2 · not connected",
+                "saved · not connected"
+            ]
+        );
+        assert_eq!(rows[1].badge, Some("SIM"));
+        assert_eq!(rows[3].badge, None, "kind unknown");
+        assert!(rows[1].connected && !rows[2].connected && !rows[3].connected);
     }
 
     #[test]

@@ -181,6 +181,8 @@ pub fn group_words(
     let mut others = 0;
     for m in results {
         let why = match &m.result {
+            // Not known yet (a venue that hasn't answered): never a refusal, never "nothing".
+            _ if m.pending => crate::trading::NO_ANSWER.to_owned(),
             Err(r) => r.message.clone(),
             Ok(ids) if ids.is_empty() && !nothing.is_empty() => nothing.to_owned(),
             Ok(_) => continue,
@@ -457,10 +459,8 @@ impl PaneTrade {
             let answers: Option<Vec<lines_trading::group::MemberResult>> = sent
                 .iter()
                 .map(|(id, account)| {
-                    c.result(*id).map(|r| lines_trading::group::MemberResult {
-                        account: account.clone(),
-                        command: *id,
-                        result: r.clone(),
+                    c.result(*id).map(|r| {
+                        lines_trading::group::MemberResult::new(account.clone(), *id, r.clone())
                     })
                 })
                 .collect();
@@ -2142,7 +2142,8 @@ fn group_data(
 ) {
     let member_name = |a: &AccountId| t.account(a).map_or_else(|| a.0.clone(), |i| i.name);
     data.account_name = format!("Group: {name} ({})", members.len());
-    data.badge = "PAPER";
+    // Its most real member's kind: a group may span paper and venues (never understated).
+    data.badge = crate::footer::group_word(members.iter().map(|m| t.account(m).map(|a| a.badge)));
     data.read_only = None;
     data.venue = None;
     data.rules.clear();
@@ -6777,16 +6778,12 @@ mod tests {
         use lines_trading::group::MemberResult;
         use lines_trading::{CommandId, Reject, RejectCode};
         let r = [
-            MemberResult {
-                account: AccountId::new("a"),
-                command: CommandId(1),
-                result: Ok(vec![OrderId(1)]),
-            },
-            MemberResult {
-                account: AccountId::new("b"),
-                command: CommandId(2),
-                result: Err(Reject::new(RejectCode::Risk, "price band")),
-            },
+            MemberResult::new(AccountId::new("a"), CommandId(1), Ok(vec![OrderId(1)])),
+            MemberResult::new(
+                AccountId::new("b"),
+                CommandId(2),
+                Err(Reject::new(RejectCode::Risk, "price band")),
+            ),
         ];
         assert_eq!(
             group_words(GroupAct::Move, "", &r, |a| a.0.to_uppercase()),
@@ -6799,10 +6796,8 @@ mod tests {
     fn group_outcomes_name_the_members_that_didnt() {
         use lines_trading::group::MemberResult;
         use lines_trading::{CommandId, Reject, RejectCode};
-        let m = |a: &str, r: Result<Vec<OrderId>, Reject>| MemberResult {
-            account: AccountId::new(a),
-            command: CommandId(1),
-            result: r,
+        let m = |a: &str, r: Result<Vec<OrderId>, Reject>| {
+            MemberResult::new(AccountId::new(a), CommandId(1), r)
         };
         let name = |a: &AccountId| a.0.to_uppercase();
         let all = [
@@ -6838,6 +6833,14 @@ mod tests {
             .collect();
         let w = group_words(GroupAct::Place, "G", &many, name);
         assert!(w.ends_with("· 3 more"), "{w}");
+        // A venue that hasn't answered: said as such, never "nothing open" or a refusal.
+        let mut unknown = m("v", Ok(vec![]));
+        unknown.pending = true;
+        let mixed = [m("a", Ok(vec![OrderId(1)])), unknown];
+        assert_eq!(
+            group_words(GroupAct::Flatten, "Copy", &mixed, name),
+            "Flattened 1 of 2 · Copy · V: no answer from the venue yet"
+        );
     }
 
     /// On a group, new orders become one per member and Flatten / Cancel all the group's; a

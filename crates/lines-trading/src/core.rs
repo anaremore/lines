@@ -214,6 +214,9 @@ pub struct TradingCore {
     /// Each group order's member orders, by order id: the group command that placed it
     /// (`core/groups.rs`; for the copier's drift view, roadmap 14).
     group_origin: HashMap<OrderId, CommandId>,
+    /// Accounts other cores hold (broker venues', listed by the app): a group may name them
+    /// (`core/groups.rs`).
+    foreign_accounts: BTreeSet<AccountId>,
     /// Ids of removed paper accounts, never given again (`core/accounts.rs`).
     retired: BTreeSet<AccountId>,
     /// The limits a paper account added by command starts with.
@@ -322,6 +325,7 @@ impl TradingCore {
             groups: Vec::new(),
             retired: BTreeSet::new(),
             group_origin: HashMap::new(),
+            foreign_accounts: BTreeSet::new(),
             new_paper_limits: RiskLimits::default(),
             orders: BTreeMap::new(),
             marks: HashMap::new(),
@@ -1331,7 +1335,10 @@ impl TradingCore {
             | Command::SetGroupMembers { .. }
             | Command::GroupCancelAll { .. }
             | Command::GroupPlace { .. }
-            | Command::GroupFlatten { .. } => unreachable!("handled by group_command"),
+            | Command::GroupFlatten { .. }
+            | Command::GroupPlaceMembers { .. }
+            | Command::GroupCancelMembers { .. }
+            | Command::GroupFlattenMembers { .. } => unreachable!("handled by group_command"),
             Command::AddPaperAccount { .. } | Command::RemovePaperAccount { .. } => {
                 unreachable!("handled by account_command")
             }

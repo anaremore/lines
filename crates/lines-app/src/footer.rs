@@ -467,13 +467,37 @@ pub(crate) fn accounts(
     cx: &gpui::App,
 ) -> (usize, Option<&'static str>) {
     let trading = crate::trading::Trading::try_global(cx);
+    // Read only when a pane trades a group (never waits: the cache busy, see below).
+    let groups = panes
+        .iter()
+        .any(|(id, _)| {
+            id.as_ref()
+                .is_some_and(|id| id.0.starts_with(crate::trade_bar::GROUP_SWITCH))
+        })
+        .then(|| trading.and_then(|t| t.cache.try_read().map(|c| c.groups().to_vec())))
+        .flatten();
     let mut switches: Vec<(Option<Option<&'static str>>, bool)> = panes
         .iter()
         .map(|(id, on)| {
             let badge = id.as_ref().map(|id| {
-                // A group holds paper accounts only (its commands go to the paper core).
-                if id.0.starts_with(crate::trade_bar::GROUP_SWITCH) {
-                    return Some("PAPER");
+                // A group's word is its most real member's: it may hold venue accounts.
+                if let Some(name) = id.0.strip_prefix(crate::trade_bar::GROUP_SWITCH) {
+                    let members = groups.as_ref().and_then(|gs| {
+                        gs.iter()
+                            .find(|g| lines_trading::group::same_name(&g.name, name))
+                            .map(|g| g.members.clone())
+                    });
+                    return match members {
+                        Some(m) => {
+                            Some(group_word(m.iter().map(|m| {
+                                trading.and_then(|t| t.account(m)).map(|a| a.badge)
+                            })))
+                        }
+                        // Not known this instant (the cache busy): paper only while no broker
+                        // venue runs, else never shown as less real than it may be.
+                        None if trading.is_some_and(|t| !t.has_venues()) => Some("PAPER"),
+                        None => None,
+                    };
                 }
                 trading.and_then(|t| t.account(id)).map(|a| a.badge)
             });
@@ -483,6 +507,15 @@ pub(crate) fn accounts(
     let doms = switches.iter().filter(|d| d.1).count();
     switches.extend(elsewhere.iter().map(|w| (Some(Some(*w)), true)));
     (doms, armed_and_word(&switches).1)
+}
+
+/// A group's word: its most real member's badge (a member not listed now reads LIVE, never
+/// simulated); PAPER for a group with no members.
+pub fn group_word(badges: impl Iterator<Item = Option<&'static str>>) -> &'static str {
+    badges
+        .map(|b| b.unwrap_or("LIVE"))
+        .reduce(more_real)
+        .unwrap_or("PAPER")
 }
 
 /// [`accounts`] without the app: each DOM's account (`None`: none chosen; `Some(None)`: a
@@ -929,6 +962,11 @@ mod tests {
         assert_eq!(more_real("LIVE", "SIM"), "LIVE");
         assert_eq!(more_real("PAPER", "SIM"), "SIM");
         assert_eq!(more_real("PAPER", "PAPER"), "PAPER");
+        // A group reads as its most real member (it may span paper and venues).
+        assert_eq!(group_word([Some("PAPER"), Some("SIM")].into_iter()), "SIM");
+        assert_eq!(group_word([Some("PAPER"), None].into_iter()), "LIVE");
+        assert_eq!(group_word([Some("PAPER")].into_iter()), "PAPER");
+        assert_eq!(group_word(std::iter::empty()), "PAPER");
         use lines_feed::store::FeedStatus as S;
         assert_eq!(feed_word(false, &S::Live), None);
         assert_eq!(feed_word(true, &S::Live), Some("stale"));
