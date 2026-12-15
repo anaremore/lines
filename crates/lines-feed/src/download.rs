@@ -302,8 +302,10 @@ pub enum Update {
     /// A download job: the day's data was asked for. A paid day may be billed from here,
     /// whatever happens next (stopped, failed).
     Requested { date: CivilDate },
-    /// A download job: bytes received so far for the day.
+    /// A download job: bytes received so far for the day (as sent: compressed).
     Progress { date: CivilDate, received: u64 },
+    /// A download job: every byte of the day has arrived; it is being converted and stored.
+    Fetched { date: CivilDate },
     /// A download job: how a day ended.
     Day { date: CivilDate, outcome: Outcome },
     /// The job is over (every day reported).
@@ -655,6 +657,9 @@ impl DaySink for Sink<'_> {
     }
 
     fn fetched(&mut self) {
+        if !self.fetched {
+            let _ = self.tx.send(Update::Fetched { date: self.date });
+        }
         self.fetched = true;
     }
 }

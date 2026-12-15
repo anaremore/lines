@@ -225,6 +225,9 @@ pub enum State {
     },
     /// On, but not part of this run (turned on, or set up, after it started).
     NextStart,
+    /// Its saved key has the wrong shape, so it is never used (the reason is under the
+    /// field).
+    KeyInvalid,
     /// In this run, and no pane shows its symbols: nothing is connected.
     Idle,
     Connecting,
@@ -270,6 +273,7 @@ impl State {
                 started: true,
             } => format!("Not set up: needs {needs} to connect"),
             State::NextStart => "On when Lines restarts".to_owned(),
+            State::KeyInvalid => "Not set up: the key isn't valid".to_owned(),
             State::Idle => "Idle: connects when a pane shows its symbols".to_owned(),
             State::Connecting => "Connecting…".to_owned(),
             State::Connected { feeds: 1 } => "Connected: 1 symbol".to_owned(),
@@ -303,7 +307,9 @@ impl State {
             State::Venue {
                 connected: false, ..
             } => Tone::Busy,
-            State::NotSetUp { .. } | State::Refused(_) | State::Retrying(_) => Tone::Bad,
+            State::NotSetUp { .. } | State::KeyInvalid | State::Refused(_) | State::Retrying(_) => {
+                Tone::Bad
+            }
         }
     }
 }
@@ -640,6 +646,30 @@ pub fn not_set_up(source: &str) -> Option<&'static str> {
         .unwrap_or_else(|e| e.into_inner())
         .get(source)
         .copied()
+}
+
+/// Whether `value` may be saved as `source`'s secret `field` (`Err`: why not, in words, never
+/// the value). Databento's key has a fixed shape (32 printable ASCII characters): a mistyped
+/// one is refused here rather than saved and then ignored by its own lookup.
+pub fn check_secret(field: &Field, value: &str) -> Result<(), String> {
+    if field.keychain == Some(lines_databento::key::CREDENTIAL) {
+        return lines_databento::key::check_format(value);
+    }
+    Ok(())
+}
+
+/// After `source`'s secret `field` was saved: while Databento is in this run with a key, its
+/// cached key status is looked up again (kept when the lookup fails, `key::refresh`). Never when it isn't in the run (it starts at the next start,
+/// and a pane saved on it keeps saying it isn't set up until then) and never on a remove (its
+/// feeds keep the key they connected with; the card says "not set up"). Reads the keychain:
+/// call it off the UI thread.
+pub fn secret_saved(source: &str, key: &str) {
+    if source == crate::DATABENTO
+        && key == "api-key"
+        && lines_databento::key::status_if_known() == Some(Ok(()))
+    {
+        let _ = lines_databento::key::refresh();
+    }
 }
 
 /// The first required setting of a registered source with no value (its environment

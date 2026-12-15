@@ -1684,7 +1684,7 @@ pub fn databento_set_up() -> bool {
 /// [`databento_set_up`] if it was looked up (`None`: this run never needed it). The UI reads
 /// this: it never starts the lookup.
 pub fn databento_known() -> Option<bool> {
-    lines_databento::key::status_if_known().map(Result::is_ok)
+    lines_databento::key::status_if_known().map(|s| s.is_ok())
 }
 
 /// The sources a run without `--source` has, in preference order (decision 0030): each

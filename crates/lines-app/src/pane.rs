@@ -442,8 +442,15 @@ pub fn market_link_chip(link: LinkGroup, theme: &Theme) -> gpui::AnyElement {
     .into_any_element()
 }
 
+/// Whether an unavailable pane's reason is fixed in Settings › Connections (a source not set
+/// up, or switched off), so its body offers "Open Connections…".
+pub fn reason_needs_connections(reason: &str) -> bool {
+    reason.contains("Settings › Connections") || reason.contains(" is off or not in this build")
+}
+
 /// The body of a pane whose target the source can't serve: the symbol and the reason, greyed,
-/// and (when `offer`) a one-click switch to the source's own symbol, also on Enter.
+/// (when `offer`) a one-click switch to the source's own symbol, also on Enter, and, when the
+/// reason is a source not set up or off, a button opening Settings › Connections.
 pub fn unavailable_body<V: Pane>(
     feed: &PaneFeed,
     theme: &Theme,
@@ -472,6 +479,34 @@ pub fn unavailable_body<V: Pane>(
                 }),
             )
     });
+    let connections = reason_needs_connections(&u.reason).then(|| {
+        div()
+            .id("open-connections")
+            .mt_2()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.axis_line)
+            .text_size(crate::zoom::ui(12.0))
+            .text_color(theme.text_main)
+            .cursor_pointer()
+            .hover(|d| d.bg(theme.element_hover))
+            .child("Open Connections…")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_: &mut V, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    // After this update: opening (or raising) Settings updates its window.
+                    cx.defer(|cx| {
+                        crate::settings_view::open_section(
+                            crate::settings_schema::Section::Connections,
+                            cx,
+                        )
+                    });
+                }),
+            )
+    });
     Some(
         div()
             .flex_1()
@@ -491,10 +526,15 @@ pub fn unavailable_body<V: Pane>(
             )
             .child(
                 div()
+                    .max_w(crate::zoom::ui(420.0))
+                    .px_4()
+                    .text_center()
+                    .whitespace_normal()
                     .text_size(crate::zoom::ui(12.0))
                     .child(format!("unavailable: {}", u.reason)),
             )
             .children(button)
+            .children(connections)
             .child(
                 div()
                     .text_size(crate::zoom::ui(11.0))
@@ -851,6 +891,23 @@ const HEADER_CHAR_PX: f32 = 7.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pane unavailable because its source isn't set up or is off offers Settings ›
+    /// Connections; one whose symbol the source doesn't serve doesn't.
+    #[test]
+    fn a_source_not_set_up_offers_connections() {
+        // `sources::missing_reason`'s words.
+        for why in [
+            "Databento is not set up: no API key. Set it up in Settings › Connections",
+            "Acme isn't set up: needs API key. Set it up in Settings › Connections",
+        ] {
+            assert!(reason_needs_connections(why), "{why}");
+        }
+        assert!(reason_needs_connections(
+            "Kraken is off or not in this build"
+        ));
+        assert!(!reason_needs_connections("no such symbol on Coinbase"));
+    }
 
     fn tw7(s: &str) -> f32 {
         s.chars().count() as f32 * HEADER_CHAR_PX

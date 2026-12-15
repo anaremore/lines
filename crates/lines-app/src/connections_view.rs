@@ -45,6 +45,9 @@ pub(crate) struct Loaded {
     needs: HashMap<String, Option<&'static str>>,
     /// The keychain's complaint, if any (never a secret).
     error: Option<String>,
+    /// Source → why its saved secret can't be used (a Databento key of the wrong shape),
+    /// never the secret.
+    invalid: HashMap<String, String>,
 }
 
 /// A text or secret field being typed.
@@ -52,6 +55,8 @@ pub(crate) struct Edit {
     pub source: String,
     pub field: Field,
     pub buf: String,
+    /// Why Enter or Save refused what is typed (kept in the field, nothing saved).
+    pub refused: Option<String>,
 }
 
 struct Test {
@@ -169,6 +174,11 @@ impl ConnPage {
                         l.error.get_or_insert(e);
                         None
                     });
+                    // The value in force (an environment variable overrides the saved one).
+                    let used = lines_feed::extension::field_setting(&r.name, f).or(v.clone());
+                    if let Some(why) = used.and_then(|u| conn::check_secret(f, &u).err()) {
+                        l.invalid.insert(r.name.clone(), why);
+                    }
                     l.secrets
                         .insert((r.name.clone(), f.key), v.as_deref().map(conn::masked));
                 }
@@ -670,10 +680,12 @@ impl ConnPage {
             "escape" => self.edit = None,
             "backspace" => {
                 edit.buf.pop();
+                edit.refused = None;
             }
             _ => {
                 if let Some(c) = k.key_char.as_deref().filter(|_| !m.control && !m.alt) {
                     edit.buf.extend(c.chars().filter(|c| !c.is_control()));
+                    edit.refused = None;
                 }
             }
         }
@@ -692,14 +704,25 @@ impl ConnPage {
         if edit.field.kind == FieldKind::Secret && op != crate::field_clip::Clip::Paste {
             return None;
         }
+        // What is typed changes: an earlier refusal no longer applies.
+        edit.refused = None;
         crate::field_clip::apply(&mut edit.buf, op, pasted, usize::MAX, |_| true)
     }
 
     /// Enter or Save: what the edit writes. An empty secret writes nothing (Remove clears
     /// one); an emptied plain field clears its value.
     pub(crate) fn finish(&mut self) -> Option<Commit> {
-        let e = self.edit.take()?;
+        let mut e = self.edit.take()?;
         let value = e.buf.trim().to_owned();
+        if e.field.kind == FieldKind::Secret
+            && !value.is_empty()
+            && let Err(why) = conn::check_secret(&e.field, &value)
+        {
+            // A secret of the wrong shape stays typed with the reason under it: never saved.
+            e.refused = Some(why);
+            self.edit = Some(e);
+            return None;
+        }
         match e.field.kind {
             FieldKind::Secret if value.is_empty() => None,
             FieldKind::Secret => Some(Commit::Secret(e.source, e.field.key, value)),
@@ -876,6 +899,25 @@ fn field_box(text: String, editing: bool, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// A refusal under a field: "!" in `destructive` and the reason in words, in the field's
+/// column.
+fn refusal_line(why: String, t: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .gap_1()
+        .pl(crate::zoom::ui(110.0 + 8.0))
+        .child(div().flex_none().text_color(t.destructive).child("!"))
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(t.text_main)
+                .child(why),
+        )
+        .into_any_element()
+}
+
 /// An empty field: "Not set", dimmed so it never reads as a saved value.
 fn empty_box(t: &Theme) -> AnyElement {
     div()
@@ -988,6 +1030,17 @@ pub(crate) fn list(
             // A broker's state is its venue's (it has no feeds).
             Some(_) => conn::broker_state(&name, on),
             None if on && disconnected => conn::State::Disconnected,
+            // A saved key of the wrong shape is never used: say so, not "On when Lines
+            // restarts" (its own feeds, if any, say what they are doing).
+            None if on
+                && feeds.is_empty()
+                && page
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|l| l.invalid.contains_key(&name)) =>
+            {
+                conn::State::KeyInvalid
+            }
             None => conn::state(on, in_run, needs, &feeds),
         };
         // The calendar's state is its refresh's, in words.
@@ -1289,6 +1342,19 @@ pub(crate) fn list(
                 }
             };
             card = card.child(line(f.label, content, t));
+            // Under the field: why what is typed was refused, else why the saved one can't
+            // be used ("!" and words, never color alone).
+            let why = match editing {
+                Some(e) => e.refused.clone(),
+                None if f.kind == FieldKind::Secret => page
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| l.invalid.get(&name).cloned()),
+                None => None,
+            };
+            if let Some(why) = why {
+                card = card.child(refusal_line(why, t));
+            }
         }
         // The logos its connector requires on its connection screen (`crate::attribution`).
         if let Some(logos) = crate::attribution::card_logos(&name, t, scale) {
@@ -1370,9 +1436,34 @@ mod tests {
                     keychain: None,
                 },
                 buf: buf.into(),
+                refused: None,
             }),
             ..ConnPage::default()
         }
+    }
+
+    /// A Databento key of the wrong shape is refused where it is typed: kept in the field with
+    /// the reason (its length, never the key), nothing saved; typing clears the reason, and a
+    /// 32-character key saves.
+    #[test]
+    fn a_mistyped_databento_key_is_refused_never_saved() {
+        let short = format!("{}-{}", "db", "ABCDEFGHIJKLMNOPQRSTUVWXYZ01");
+        let full = format!("{short}2");
+        let mut p = edit(FieldKind::Secret, &short);
+        p.edit.as_mut().unwrap().field.keychain = Some(lines_databento::key::CREDENTIAL);
+        assert_eq!(p.finish(), None, "31 characters: nothing written");
+        let e = p.edit.as_ref().expect("the field stays open");
+        assert_eq!(e.buf, short, "what was typed is kept");
+        let why = e.refused.as_deref().unwrap();
+        assert!(
+            why.contains("32 characters") && why.contains("has 31"),
+            "{why}"
+        );
+        assert!(!why.contains("ABCDEF"), "never the key");
+        p.edit.as_mut().unwrap().buf.push('2');
+        assert_eq!(p.finish(), Some(Commit::Secret("acme".into(), "k", full)));
+        // Another source's secret has no fixed shape.
+        assert!(edit(FieldKind::Secret, "short").finish().is_some());
     }
 
     /// Decisions 0030 §4 and 0035: a typed secret goes to the keychain (trimmed); an empty one writes

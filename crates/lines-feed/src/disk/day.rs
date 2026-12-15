@@ -397,6 +397,57 @@ pub fn pinned(dir: &std::path::Path) -> Vec<CivilDate> {
         .collect()
 }
 
+/// Take `date` off the contract's downloaded list: its segment stays, and retention may now
+/// remove it like any stored day (Download days › Unpin). Not pinned: nothing changes.
+pub fn unpin_day(dir: &ContractDir, date: CivilDate) -> io::Result<()> {
+    if !pinned(&dir.path).contains(&date) {
+        return Ok(());
+    }
+    let _lock = writer_lock(dir)?;
+    unpin(dir, date)
+}
+
+/// The contract's writer lock for a change to its stored days (the `downloaded` list is
+/// rewritten whole, as a day writer's commit does under it): taken, or refused as busy.
+fn writer_lock(dir: &ContractDir) -> io::Result<File> {
+    let lock = File::create(dir.lock_path())?;
+    if lock.try_lock().is_err() {
+        std::thread::sleep(LOCK_RETRY);
+        if lock.try_lock().is_err() {
+            return Err(io::Error::other(
+                "this contract is being recorded or downloaded",
+            ));
+        }
+    }
+    Ok(lock)
+}
+
+/// Remove a stored trade date (Download days › Delete): its segment goes, as retention removes
+/// one (the bar index is a cache and coverage claims count only with their segment), then its
+/// pin. A trade date whose session isn't over is refused: the live writer may still write it.
+/// Returns the bytes removed (0: nothing was stored).
+pub fn delete_day(dir: &ContractDir, date: CivilDate, now: UtcMillis) -> io::Result<u64> {
+    if session_span(&dir.product, date).is_some_and(|(_, close)| close > now) {
+        return Err(io::Error::other("the session isn't over"));
+    }
+    let path = dir.segment_path(date);
+    if !path.exists() && !pinned(&dir.path).contains(&date) {
+        return Ok(0);
+    }
+    // A live writer holds the lock while it writes: never a segment under it.
+    let _lock = writer_lock(dir)?;
+    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if pinned(&dir.path).contains(&date) {
+        unpin(dir, date)?;
+    }
+    Ok(bytes)
+}
+
 fn unpin(dir: &ContractDir, date: CivilDate) -> io::Result<()> {
     let days: Vec<CivilDate> = pinned(&dir.path)
         .into_iter()
@@ -483,6 +534,48 @@ mod tests {
             DayWriter::begin(&r, "test", &es, k, thu, after),
             Err(BeginError::Not(DayState::Stored { .. }))
         ));
+    }
+
+    /// A downloaded day can be unpinned (its segment stays, retention may remove it) or
+    /// deleted (segment and pin go; it can be downloaded again); a day not over is refused.
+    #[test]
+    fn a_downloaded_day_unpins_and_deletes() {
+        let r = root("unpin-delete");
+        let (es, k) = es();
+        let dir = ContractDir::new(&r, "test", &es, k);
+        let thu = CivilDate::new(2026, 11, 5).unwrap();
+        let after = UtcMillis::parse_iso("2026-11-06T00:00:00Z").unwrap();
+        let during = UtcMillis::parse_iso("2026-11-05T15:00:00Z").unwrap();
+        let mut w = DayWriter::begin(&r, "test", &es, k, thu, after).unwrap();
+        let t = w.span().0.0 * 1000 + 5_000_000;
+        w.block(
+            t,
+            &[NativeEvent::Trade {
+                time_us: t,
+                price: Price(600_000),
+                qty: Qty(2),
+                aggressor: native::Aggressor::Buy,
+            }],
+        )
+        .unwrap();
+        let written = w.commit().unwrap();
+        unpin_day(&dir, thu).unwrap();
+        assert!(pinned(&dir.path).is_empty());
+        assert!(dir.segment_path(thu).exists(), "unpinning keeps the day");
+        unpin_day(&dir, thu).unwrap();
+        assert!(delete_day(&dir, thu, during).is_err(), "not over: refused");
+        assert!(dir.segment_path(thu).exists());
+        assert_eq!(delete_day(&dir, thu, after).unwrap(), written.bytes);
+        assert!(!dir.segment_path(thu).exists());
+        assert_eq!(day_state(&dir, thu, after), DayState::Missing);
+        assert_eq!(delete_day(&dir, thu, after).unwrap(), 0, "nothing left");
+        // A held writer lock (a live feed storing the contract) refuses both.
+        let held = File::create(dir.lock_path()).unwrap();
+        held.try_lock().unwrap();
+        std::fs::write(dir.segment_path(thu), b"x").unwrap();
+        assert!(delete_day(&dir, thu, after).is_err(), "busy: refused");
+        assert!(dir.segment_path(thu).exists());
+        drop(held);
     }
 
     /// A commit whose coverage save or rename fails stores nothing: no segment, no pin, no

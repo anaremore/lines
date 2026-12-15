@@ -597,6 +597,10 @@ pub struct CalendarState {
     pub range: crate::econ_table::Range,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub columns: BTreeMap<crate::pane_columns::CalCol, ColumnDoc>,
+    /// The account whose blackout windows it shows (its id). Optional; absent follows the
+    /// focused pane's account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 fn lenient_range<'de, D: serde::Deserializer<'de>>(

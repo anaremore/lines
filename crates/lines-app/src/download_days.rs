@@ -82,7 +82,12 @@ pub enum Status {
     Refused(String),
     /// Waiting its turn in a download.
     Queued,
+    /// Bytes arriving (as sent: compressed, so far fewer than the estimate's size).
     Receiving {
+        received: u64,
+    },
+    /// Every byte arrived (`received` of them): being converted and stored.
+    Converting {
         received: u64,
     },
     /// Downloaded and stored in this session.
@@ -91,6 +96,8 @@ pub enum Status {
     },
     /// An estimate canceled before this day was asked about.
     NotAsked,
+    /// Deleted from the store here (Delete): it can be downloaded again.
+    Deleted,
     /// The cost couldn't be checked on this side (no key, the network): not the provider's
     /// answer.
     CheckFailed(String),
@@ -177,6 +184,46 @@ pub struct Model {
     pub fetching: Vec<CivilDate>,
     /// The day row shown whole (a long message); others are one line ending in "…".
     pub selected: Option<usize>,
+    /// The contract's downloaded (pinned) days, as last read from the store.
+    pub pinned: Vec<CivilDate>,
+    /// Delete pressed once on a day (and when, the window's clock): a second press within
+    /// [`DELETE_CONFIRM_MS`] deletes it.
+    pub delete_armed: Option<(CivilDate, u64)>,
+    /// A stored day's Unpin or Delete being done (its date): nothing else is pressed meanwhile.
+    pub store_busy: Option<CivilDate>,
+}
+
+/// How long a first Delete press waits for its second.
+pub const DELETE_CONFIRM_MS: u64 = 4_000;
+/// The least time between Delete's two presses ([`STOP_AFTER_MS`], as Stop now): a
+/// double-click or a double tap never deletes a paid day.
+pub const DELETE_AFTER_MS: u64 = STOP_AFTER_MS;
+
+/// What can be done to a stored day.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StoreAction {
+    /// Take it off the downloaded list: retention may remove it like a live day.
+    Unpin,
+    /// Remove it from the store (two presses).
+    Delete,
+}
+
+/// A quick range of trade dates ending at the last finished one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Range {
+    LastSession,
+    LastSessions(usize),
+}
+
+impl Range {
+    pub const ALL: [Range; 2] = [Range::LastSession, Range::LastSessions(5)];
+
+    pub fn label(self) -> String {
+        match self {
+            Range::LastSession => "Last session".into(),
+            Range::LastSessions(n) => format!("Last {n} sessions"),
+        }
+    }
 }
 
 /// How long Download stays unpressable after the estimate arrives.
@@ -202,6 +249,12 @@ pub enum CancelAction {
 pub enum Primary {
     CheckCost,
     Download,
+}
+
+/// A day arriving: `9.0 MiB received (compressed)`; the size column keeps the provider's
+/// uncompressed estimate (`~58.2 MiB`), so the two are never read as "x of y".
+pub fn receiving_text(received: u64) -> String {
+    format!("{} received (compressed)", size_text(received))
 }
 
 /// `Thu 2026-11-05`.
@@ -270,6 +323,162 @@ impl Model {
             ready_at: None,
             fetching: Vec::new(),
             selected: None,
+            pinned: Vec::new(),
+            delete_armed: None,
+            store_busy: None,
+        }
+    }
+
+    /// Choose row `k` of a choice's list (Source or Contents).
+    pub fn pick(&mut self, f: Field, k: usize) {
+        if self.busy() {
+            return;
+        }
+        match f {
+            Field::Source if k < self.sources.len() => {
+                if self.source != k {
+                    self.source = k;
+                    self.content = 0;
+                }
+            }
+            Field::Contents if k < self.contents.len() => self.content = k,
+            _ => return,
+        }
+        self.focus = f;
+        self.edited();
+    }
+
+    /// The words of a choice's list (Source or Contents), and the row in force.
+    pub fn choices(&self, f: Field) -> (Vec<String>, usize) {
+        match f {
+            Field::Source => (
+                self.sources.iter().map(|s| s.label.clone()).collect(),
+                self.source,
+            ),
+            Field::Contents => (
+                self.contents.iter().map(|c| c.label.to_owned()).collect(),
+                self.content,
+            ),
+            _ => (Vec::new(), 0),
+        }
+    }
+
+    /// From and To set to `range`, ending at `last` (the last finished trade date): trade
+    /// dates with a session, counted back (weekends and closed holidays skipped).
+    pub fn set_range(&mut self, range: Range, last: CivilDate) {
+        if self.busy() {
+            return;
+        }
+        let n = match range {
+            Range::LastSession => 1,
+            Range::LastSessions(n) => n.max(1),
+        };
+        let product = self.product();
+        let mut from = last;
+        let mut found = 0;
+        let mut d = last;
+        // At most four weeks back (holidays included).
+        for _ in 0..(n * 2 + 28) {
+            let session = product
+                .as_ref()
+                .is_none_or(|p| lines_feed::disk::day::session_span(p, d).is_some());
+            if session {
+                from = d;
+                found += 1;
+                if found == n {
+                    break;
+                }
+            }
+            d = d.add_days(-1);
+        }
+        self.from = from.to_string();
+        self.to = last.to_string();
+        self.edited();
+    }
+
+    /// Whether row `k`'s day is in the store (stored live or downloaded).
+    fn stored(&self, k: usize) -> bool {
+        self.rows.get(k).is_some_and(|r| {
+            matches!(
+                r.status,
+                Status::Store(DayState::Stored { .. }) | Status::Downloaded { .. }
+            )
+        })
+    }
+
+    /// What the selected row's stored day offers (none while a job runs).
+    pub fn store_actions(&self, k: usize) -> Vec<StoreAction> {
+        if self.busy() || self.selected != Some(k) || !self.stored(k) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.pinned.contains(&self.rows[k].date) {
+            out.push(StoreAction::Unpin);
+        }
+        out.push(StoreAction::Delete);
+        out
+    }
+
+    /// Whether Delete on `date` waits for its second press (as of `now_ms`).
+    pub fn delete_asks(&self, date: CivilDate, now_ms: u64) -> bool {
+        self.delete_armed
+            .is_some_and(|(d, at)| d == date && now_ms.saturating_sub(at) < DELETE_CONFIRM_MS)
+    }
+
+    /// A press of a stored day's action. `Some`: do it now (Delete only on its second press
+    /// within [`DELETE_CONFIRM_MS`]; a held key never deletes).
+    pub fn press_store(
+        &mut self,
+        k: usize,
+        a: StoreAction,
+        now_ms: u64,
+        held: bool,
+    ) -> Option<(CivilDate, StoreAction)> {
+        if held || self.store_busy.is_some() || !self.store_actions(k).contains(&a) {
+            return None;
+        }
+        let date = self.rows[k].date;
+        if a == StoreAction::Delete {
+            if !self.delete_asks(date, now_ms) {
+                self.delete_armed = Some((date, now_ms));
+                return None;
+            }
+            // Too soon after the first (a double-click): it stays armed, nothing deleted.
+            if self
+                .delete_armed
+                .is_some_and(|(_, at)| now_ms.saturating_sub(at) < DELETE_AFTER_MS)
+            {
+                return None;
+            }
+        }
+        self.delete_armed = None;
+        self.store_busy = Some(date);
+        Some((date, a))
+    }
+
+    /// How a stored day's action ended: the pins as read after it, and its outcome.
+    pub fn store_done(
+        &mut self,
+        date: CivilDate,
+        a: StoreAction,
+        pinned: Vec<CivilDate>,
+        result: Result<(), String>,
+    ) {
+        self.store_busy = None;
+        self.pinned = pinned;
+        match result {
+            Ok(()) if a == StoreAction::Delete => {
+                if let Some(r) = self.row_mut(date) {
+                    r.status = Status::Deleted;
+                }
+            }
+            Ok(()) => {}
+            Err(e) => {
+                self.error = Some(match a {
+                    StoreAction::Unpin => format!("Couldn't unpin {date}: {e}"),
+                    StoreAction::Delete => format!("Couldn't delete {date}: {e}"),
+                })
+            }
         }
     }
 
@@ -318,6 +527,7 @@ impl Model {
             self.contract_label = None;
             self.ready_at = None;
             self.selected = None;
+            self.delete_armed = None;
             if !self.sources.is_empty() {
                 self.error = None;
             }
@@ -656,7 +866,18 @@ impl Model {
                     r.status = Status::Receiving { received };
                 }
             }
+            Update::Fetched { date } => {
+                if let Some(r) = self.row_mut(date)
+                    && let Status::Receiving { received } = r.status
+                {
+                    r.status = Status::Converting { received };
+                }
+            }
             Update::Day { date, outcome } => {
+                // A stored download is pinned (`disk::day`'s commit).
+                if matches!(outcome, Outcome::Stored(_)) && !self.pinned.contains(&date) {
+                    self.pinned.push(date);
+                }
                 if let Some(r) = self.row_mut(date) {
                     r.status = match outcome {
                         Outcome::Stored(w) => Status::Downloaded { bytes: w.bytes },
@@ -725,7 +946,7 @@ impl Model {
             }
             match r.status {
                 Status::Downloaded { .. } => done += 1,
-                Status::Receiving { .. } => current = Some(i + 1),
+                Status::Receiving { .. } | Status::Converting { .. } => current = Some(i + 1),
                 _ => {}
             }
         }
@@ -817,14 +1038,14 @@ impl Model {
         Some(if held > budget {
             format!(
                 "Passes the {} store budget by {}: older live days are removed first; \
-                 downloaded days are kept.",
+                 downloaded days are pinned.",
                 size_text(budget),
                 size_text(after - budget)
             )
         } else {
             format!(
                 "Up to {} before compression · store budget {}: older live days are removed \
-                 first; downloaded days are kept.",
+                 first; downloaded days are pinned.",
                 size_text(bytes),
                 size_text(budget)
             )
@@ -879,7 +1100,8 @@ impl Model {
         let paid = r.est.map_or(0, |e| e.charge.usd_micros());
         let cost = match (&r.status, r.est) {
             (_, None) => String::new(),
-            (Status::Priced | Status::Queued, _) | (Status::Receiving { .. }, _)
+            (Status::Priced | Status::Queued, _)
+            | (Status::Receiving { .. } | Status::Converting { .. }, _)
                 if !r.requested =>
             {
                 if paid == 0 {
@@ -901,6 +1123,9 @@ impl Model {
         let billed = r.requested && paid > 0;
         let est_size = r.est.map(|e| e.bytes);
         let (status, size, problem, quiet) = match &r.status {
+            Status::Store(DayState::Stored { complete: true }) if self.pinned.contains(&r.date) => {
+                ("Already stored · pinned".into(), String::new(), false, true)
+            }
             Status::Store(DayState::Stored { complete: true }) => {
                 ("Already stored".into(), String::new(), false, true)
             }
@@ -939,12 +1164,21 @@ impl Model {
                 false,
                 false,
             ),
+            // What arrives is compressed and the estimate is the provider's uncompressed
+            // size: never put as "x of y", which would look stuck far short of the end.
             Status::Receiving { received } => (
-                "Downloading…".into(),
-                match est_size {
-                    Some(b) => format!("{} / ~{}", size_text(*received), size_text(b)),
-                    None => size_text(*received),
-                },
+                receiving_text(*received),
+                est_size
+                    .map(|b| format!("~{}", size_text(b)))
+                    .unwrap_or_default(),
+                false,
+                false,
+            ),
+            Status::Converting { received } => (
+                format!("Converting… · {} received", size_text(*received)),
+                est_size
+                    .map(|b| format!("~{}", size_text(b)))
+                    .unwrap_or_default(),
                 false,
                 false,
             ),
@@ -952,6 +1186,12 @@ impl Model {
                 ("✓ Downloaded".into(), size_text(*bytes), false, false)
             }
             Status::NotAsked => ("Not checked".into(), String::new(), false, true),
+            Status::Deleted => (
+                "Deleted: can be downloaded again".into(),
+                String::new(),
+                false,
+                true,
+            ),
             Status::CheckFailed(m) => (
                 format!("✕ Couldn't check the cost: {m}"),
                 String::new(),
@@ -1238,6 +1478,105 @@ mod tests {
         assert!(m.begin_download().is_empty());
     }
 
+    /// Source and Contents open lists: a pick sets the choice and drops the estimate.
+    #[test]
+    fn a_choices_list_picks_its_row() {
+        let mut m = model();
+        assert_eq!(
+            m.choices(Field::Contents),
+            (
+                vec![demo::TOB.label.to_owned(), demo::DEPTH.label.to_owned()],
+                0
+            )
+        );
+        plan(&mut m, vec![(d(5), DayState::Missing)]);
+        m.apply(Update::Finished);
+        m.pick(Field::Contents, 1);
+        assert_eq!(m.contents_id(), Some(demo::DEPTH.id));
+        assert_eq!(m.phase, Phase::Editing, "the estimate was for other inputs");
+        assert!(m.rows.is_empty());
+        m.pick(Field::Contents, 9);
+        assert_eq!(m.content, 1, "no such row: nothing changes");
+    }
+
+    /// The quick ranges end at the last finished trade date and count sessions back, skipping
+    /// the weekend.
+    #[test]
+    fn a_quick_range_counts_sessions_back() {
+        let mut m = model();
+        m.set_range(Range::LastSessions(5), d(9));
+        assert_eq!(
+            (m.from.as_str(), m.to.as_str()),
+            ("2026-11-03", "2026-11-09")
+        );
+        m.set_range(Range::LastSession, d(9));
+        assert_eq!(
+            (m.from.as_str(), m.to.as_str()),
+            ("2026-11-09", "2026-11-09")
+        );
+        assert_eq!(Range::LastSessions(5).label(), "Last 5 sessions");
+    }
+
+    /// A stored day, selected, offers Unpin (when downloaded) and Delete; Delete takes two
+    /// presses within the window, a held key never deletes, and a deleted day says so.
+    #[test]
+    fn a_stored_day_unpins_and_deletes_on_a_second_press() {
+        let mut m = model();
+        plan(
+            &mut m,
+            vec![
+                (d(5), DayState::Stored { complete: true }),
+                (d(6), DayState::Missing),
+            ],
+        );
+        m.apply(Update::Finished);
+        m.pinned = vec![d(5)];
+        assert!(m.store_actions(0).is_empty(), "only the selected row");
+        m.selected = Some(0);
+        assert_eq!(
+            m.store_actions(0),
+            vec![StoreAction::Unpin, StoreAction::Delete]
+        );
+        assert_eq!(m.row_text(&m.rows[0]).status, "Already stored · pinned");
+        m.selected = Some(1);
+        assert!(m.store_actions(1).is_empty(), "nothing stored");
+        m.selected = Some(0);
+        assert_eq!(
+            m.press_store(0, StoreAction::Unpin, 0, false),
+            Some((d(5), StoreAction::Unpin))
+        );
+        assert_eq!(
+            m.press_store(0, StoreAction::Delete, 10, false),
+            None,
+            "busy"
+        );
+        m.store_done(d(5), StoreAction::Unpin, Vec::new(), Ok(()));
+        assert_eq!(m.store_actions(0), vec![StoreAction::Delete]);
+        assert_eq!(m.press_store(0, StoreAction::Delete, 100, false), None);
+        assert!(m.delete_asks(d(5), 200));
+        assert_eq!(
+            m.press_store(0, StoreAction::Delete, 300, true),
+            None,
+            "held"
+        );
+        assert_eq!(
+            m.press_store(0, StoreAction::Delete, 220, false),
+            None,
+            "a double-click is too soon"
+        );
+        assert!(!m.delete_asks(d(5), 100 + DELETE_CONFIRM_MS));
+        assert_eq!(
+            m.press_store(0, StoreAction::Delete, 500, false),
+            Some((d(5), StoreAction::Delete))
+        );
+        m.store_done(d(5), StoreAction::Delete, Vec::new(), Ok(()));
+        assert_eq!(
+            m.row_text(&m.rows[0]).status,
+            "Deleted: can be downloaded again"
+        );
+        assert!(m.store_actions(0).is_empty());
+    }
+
     #[test]
     fn the_budget_note_shows_when_the_days_may_not_fit() {
         let mut m = estimated(&[5], 0);
@@ -1249,7 +1588,7 @@ mod tests {
             m.budget_note().as_deref(),
             Some(
                 "Up to 58.2 MiB before compression · store budget 95.4 MiB: older live days are \
-                 removed first; downloaded days are kept."
+                 removed first; downloaded days are pinned."
             )
         );
         m.store_bytes = Some(120_000_000);
@@ -1257,7 +1596,7 @@ mod tests {
             m.budget_note().as_deref(),
             Some(
                 "Passes the 95.4 MiB store budget by 77.2 MiB: older live days are removed \
-                 first; downloaded days are kept."
+                 first; downloaded days are pinned."
             )
         );
     }
@@ -1337,11 +1676,21 @@ mod tests {
             date: d(4),
             received: 12 * 1024 * 1024,
         });
-        assert_eq!(m.row_text(&m.rows[1]).size, "12.0 MiB / ~58.2 MiB");
+        // Compressed bytes against an uncompressed estimate: said as such, never "x of y".
+        let rt = m.row_text(&m.rows[1]);
+        assert_eq!(rt.status, "12.0 MiB received (compressed)");
+        assert_eq!(rt.size, "~58.2 MiB");
         assert_eq!(
             m.summary(),
             "Day 1 of 2 · 0 done · Charged $1.63 of est. $3.26 · 1\u{a0}unavailable"
         );
+        // Every byte in: converting, still the day in flight.
+        m.apply(Update::Fetched { date: d(4) });
+        assert_eq!(
+            m.row_text(&m.rows[1]).status,
+            "Converting… · 12.0 MiB received"
+        );
+        assert!(m.summary().starts_with("Day 1 of 2 · 0 done"));
         m.apply(Update::Day {
             date: d(4),
             outcome: Outcome::Stored(Written {

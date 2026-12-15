@@ -423,6 +423,7 @@ fn days(
                 }
             },
             Update::Finished => break,
+            Update::Fetched { date } => println!("{date}  converting"),
             Update::Estimate { .. } | Update::Plan { .. } | Update::Requested { .. } => {}
         }
     }
