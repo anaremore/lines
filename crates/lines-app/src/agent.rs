@@ -624,6 +624,7 @@ fn source_name(s: Option<TradeSource>) -> String {
         Some(TradeSource::Test) => "test".to_owned(),
         Some(TradeSource::Strategy(id)) => format!("strategy {id}"),
         Some(TradeSource::Agent(id)) => format!("agent {id}"),
+        Some(TradeSource::Copier(id)) => format!("copier {}", id.0),
     }
 }
 

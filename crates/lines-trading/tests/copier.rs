@@ -1,0 +1,788 @@
+//! The trade copier end to end on paper (roadmap 14, brief B3–B7): a real `TradingCore` with
+//! the paper broker, its events pumped through `CopierEngine`, and the engine's actions
+//! submitted back as `Source::Copier`. Deterministic: time and trade dates are passed in.
+
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+use lines_core::{CivilDate, ContractKey, Month, Price, Qty, Side as BookSide, UtcMillis};
+use lines_feed::catalog;
+use lines_trading::copier::origins::{CopyResult, OriginRecord};
+use lines_trading::copier::{ActionKind, CopierAction, CopierEngine, drift::Drift};
+use lines_trading::extension::AccountKind;
+use lines_trading::group::{
+    AccountGroup, Ceiling, CeilingBase, ContractMap, CopyMode, FollowerPolicy, MemberSize, OnReach,
+    Tier,
+};
+use lines_trading::rules::{DrawdownMode, RulePreset, TrailingDrawdown};
+use lines_trading::{
+    AccountConfig, AccountId, Broker, BrokerCaps, BrokerEvent, BrokerRequest, BrokerSnapshot,
+    Command, CopierPermissions, CopyGroupId, Event, FillModel, MarketInput, Money, OrderId,
+    OrderKind, OrderSpec, PaperBroker, PaperConfig, RejectCode, Side, Source, TradingCore,
+};
+
+const LAT: i64 = 20;
+
+fn nq() -> ContractKey {
+    ContractKey::monthly(catalog::NQ, 2026, Month::new(12).unwrap())
+}
+
+fn mnq() -> ContractKey {
+    ContractKey::monthly(catalog::MNQ, 2026, Month::new(12).unwrap())
+}
+
+fn px(p: f64) -> Price {
+    Price((p * 100.0).round() as i64)
+}
+
+fn id(s: &str) -> AccountId {
+    AccountId::new(s)
+}
+
+/// A prop preset with a profit target and a trailing drawdown, nothing that blocks here.
+fn rules(target: i64, dd: i64) -> RulePreset {
+    RulePreset {
+        name: "copier test".into(),
+        label: lines_trading::rules::APPROXIMATION.into(),
+        account_size: 50_000,
+        trailing_drawdown: Some(TrailingDrawdown {
+            amount: dd,
+            mode: DrawdownMode::Intraday,
+            lock_at_start_plus: None,
+        }),
+        daily_loss_limit: None,
+        max_micro_contracts: None,
+        profit_target: Some(target),
+        consistency: None,
+        liquidate_on_breach: false,
+        on_breach: Default::default(),
+        news: None,
+    }
+}
+
+struct Rig {
+    core: TradingCore,
+    engine: CopierEngine,
+    t: i64,
+    date: CivilDate,
+    events: Vec<Event>,
+    log: Vec<CopierAction>,
+    records: Vec<OriginRecord>,
+}
+
+impl Rig {
+    /// Accounts `l` (leader), `f` and `g` (followers), $50,000 each, prop rules on the
+    /// followers, and one copy group.
+    fn new(group: AccountGroup) -> Rig {
+        let paper = PaperConfig {
+            latency_ms: LAT,
+            fill_model: FillModel::TradeThrough,
+            ..Default::default()
+        };
+        let mut b = PaperBroker::new(paper);
+        for a in ["l", "f", "g"] {
+            b.open_account(id(a), Money::whole(50_000));
+        }
+        let mut core = TradingCore::new(Box::new(b));
+        for a in ["l", "f", "g"] {
+            let mut cfg = AccountConfig::paper(a, 50_000);
+            if a != "l" {
+                cfg.rules = Some(rules(3_000, 2_000));
+            }
+            core.add_account(cfg, None);
+        }
+        core.restore_groups(vec![group]);
+        let t = UtcMillis::parse_iso("2026-11-10T15:00:00Z").unwrap().0;
+        let mut r = Rig {
+            core,
+            engine: CopierEngine::new(1),
+            t,
+            date: CivilDate::new(2026, 11, 10).unwrap(),
+            events: Vec::new(),
+            log: Vec::new(),
+            records: Vec::new(),
+        };
+        let groups = r.core.groups().to_vec();
+        r.engine.set_groups(&groups);
+        // The app seeds the engine with each account's latest view from its cache; here a
+        // settings command publishes one (a flat account has no other event yet).
+        for a in ["f", "g"] {
+            r.core.submit(
+                r.now(),
+                Source::Test,
+                Instant::now(),
+                Command::SetMaxOrderQty {
+                    account: id(a),
+                    max: None,
+                },
+            );
+        }
+        r.pump();
+        r.market(nq(), 21_000.0);
+        r.market(mnq(), 21_000.0);
+        r
+    }
+
+    fn now(&self) -> UtcMillis {
+        UtcMillis(self.t)
+    }
+
+    /// Core events through the engine, its actions back into the core, until quiet.
+    fn pump(&mut self) {
+        self.engine.tick(self.now(), self.date);
+        loop {
+            let actions = self.engine.take_actions();
+            for a in &actions {
+                let cid = self
+                    .core
+                    .submit(self.now(), a.source(), Instant::now(), a.command());
+                self.engine.sent(a.origin, cid);
+            }
+            self.log.extend(actions);
+            let evs = self.core.drain();
+            if evs.is_empty() {
+                break;
+            }
+            for e in &evs {
+                self.engine.on_event(self.now(), self.date, e);
+            }
+            self.events.extend(evs);
+        }
+        self.records.extend(self.engine.take_records());
+    }
+
+    /// The next trade date, for the core (its clock) and the engine alike.
+    fn next_day(&mut self) {
+        self.t += 86_400_000;
+        self.date = self.date.add_days(1);
+    }
+
+    fn market(&mut self, contract: ContractKey, last: f64) {
+        self.t += 1;
+        let t = UtcMillis(self.t);
+        self.core.market(
+            self.now(),
+            contract,
+            &[
+                MarketInput::BookClear,
+                MarketInput::Book {
+                    side: BookSide::Bid,
+                    price: px(last - 0.25),
+                    qty: Qty(500),
+                },
+                MarketInput::Book {
+                    side: BookSide::Ask,
+                    price: px(last + 0.25),
+                    qty: Qty(500),
+                },
+                MarketInput::Trade {
+                    time: t,
+                    price: px(last),
+                    qty: Qty(1_000),
+                },
+            ],
+        );
+        self.pump();
+    }
+
+    /// Both contracts print `last`.
+    fn both(&mut self, last: f64) {
+        self.market(nq(), last);
+        self.market(mnq(), last);
+    }
+
+    fn wait(&mut self) {
+        for _ in 0..3 {
+            self.t += LAT + 1;
+            self.core.tick(self.now());
+            self.pump();
+        }
+    }
+
+    fn leader(&mut self, side: Side, qty: i64, kind: OrderKind) -> OrderId {
+        let cid = self.core.submit(
+            self.now(),
+            Source::Dom,
+            Instant::now(),
+            Command::PlaceOrder(OrderSpec {
+                account: id("l"),
+                contract: nq(),
+                side,
+                qty: Qty(qty),
+                kind,
+            }),
+        );
+        self.pump();
+        self.events
+            .iter()
+            .find_map(|e| match e {
+                Event::Command {
+                    id, result: Ok(o), ..
+                } if *id == cid => Some(o[0]),
+                _ => None,
+            })
+            .expect("the leader's order is accepted")
+    }
+
+    /// The leader's market order, filled.
+    fn leader_market(&mut self, side: Side, qty: i64) {
+        self.leader(side, qty, OrderKind::Market);
+        self.wait();
+    }
+
+    fn pos(&self, a: &str, c: ContractKey) -> i64 {
+        self.core.position(&id(a), c)
+    }
+
+    fn places_for(&self, a: &str) -> Vec<(Side, i64, ContractKey)> {
+        self.log
+            .iter()
+            .filter(|x| x.follower == id(a))
+            .filter_map(|x| match &x.kind {
+                ActionKind::Place(s) => Some((s.side, s.qty.0, s.contract)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn copy_group(sizing: &[(&str, MemberSize)]) -> AccountGroup {
+    AccountGroup {
+        name: "Copy".into(),
+        members: vec![id("l"), id("f"), id("g")],
+        sizing: sizing.iter().map(|(a, s)| (id(a), *s)).collect(),
+        leader: Some(id("l")),
+        ..Default::default()
+    }
+}
+
+/// Fills mode sizes from the leader's whole position, not each fill: NQ 2 at 1:2 filling
+/// 1 + 1 copies nothing after the first (1/2 isn't whole) and 1 after the second. The leader
+/// going flat closes it. Every action is `Source::Copier`.
+#[test]
+fn fills_mode_copies_the_cumulative_position() {
+    let half = MemberSize { num: 1, den: 2 };
+    let mut r = Rig::new(copy_group(&[("f", half), ("g", MemberSize::ONE)]));
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("l", nq()), 1);
+    assert_eq!(r.pos("f", nq()), 0, "1/2 isn't whole yet");
+    assert_eq!(r.pos("g", nq()), 1);
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("f", nq()), 1);
+    assert_eq!(r.pos("g", nq()), 2);
+    r.leader_market(Side::Sell, 2);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 0));
+    assert_eq!(
+        r.places_for("f"),
+        vec![(Side::Buy, 1, nq()), (Side::Sell, 1, nq())]
+    );
+    let gid = r.engine.group_id("copy").unwrap();
+    assert!(r.log.iter().all(|a| a.source() == Source::Copier(gid)));
+    assert!(r.events.iter().any(|e| matches!(
+        e,
+        Event::Command { source: Source::Copier(g), result: Ok(_), .. } if *g == gid
+    )));
+    // One origin record per follower action, every one placed.
+    assert_eq!(r.records.len(), r.log.len());
+    assert!(r.records.iter().all(|x| x.result == CopyResult::Placed));
+    // In line now.
+    let d = r.engine.drift("Copy", &id("f"), nq()).unwrap();
+    assert_eq!(d.drift, Drift::Exact(0));
+}
+
+/// A contract map composes with the ratio: NQ 1 → MNQ 10 at 1:1.
+#[test]
+fn a_contract_map_copies_micros() {
+    let mut g = copy_group(&[]);
+    g.maps.insert(
+        id("f"),
+        ContractMap([("NQ".to_owned(), "MNQ".to_owned())].into()),
+    );
+    let mut r = Rig::new(g);
+    r.leader_market(Side::Sell, 1);
+    assert_eq!(r.pos("f", mnq()), -10);
+    assert_eq!(r.pos("f", nq()), 0);
+    assert_eq!(r.pos("g", nq()), -1);
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("f", mnq()), 0);
+}
+
+/// Drift shows a follower out of line, with the copy's failure; Match leader closes it
+/// through `Source::Copier`.
+#[test]
+fn drift_and_match_leader() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    assert_eq!(r.pos("f", nq()), 2);
+    // A person closes one of f's contracts by hand: f drifts by 1.
+    r.core.submit(
+        r.now(),
+        Source::Dom,
+        Instant::now(),
+        Command::PlaceOrder(OrderSpec {
+            account: id("f"),
+            contract: nq(),
+            side: Side::Sell,
+            qty: Qty(1),
+            kind: OrderKind::Market,
+        }),
+    );
+    r.pump();
+    r.wait();
+    assert_eq!(r.pos("f", nq()), 1);
+    assert_eq!(
+        r.engine.drift("Copy", &id("f"), nq()).unwrap().drift,
+        Drift::Exact(1)
+    );
+    // Unknown while the follower's venue is down; never zero.
+    r.engine.set_connected(&id("f"), false);
+    assert_eq!(
+        r.engine.drift("Copy", &id("f"), nq()).unwrap().drift,
+        Drift::Unknown
+    );
+    assert!(r.engine.match_leader("Copy", &id("f"), nq()).is_err());
+    r.engine.set_connected(&id("f"), true);
+    r.engine.match_leader("Copy", &id("f"), nq()).unwrap();
+    r.pump();
+    r.wait();
+
+    assert_eq!(r.pos("f", nq()), 2);
+    let e = r.engine.match_leader("Copy", &id("f"), nq()).unwrap_err();
+    assert_eq!(e.message, "already matches the leader");
+}
+
+fn with_policy(follower: &str, p: FollowerPolicy) -> AccountGroup {
+    let mut g = copy_group(&[]);
+    g.throttle.insert(id(follower), p);
+    g
+}
+
+/// The consistency ceiling (10 % of a $3,000 target = $300 today) pauses entries on the mark
+/// that crosses it, not only on a fill; exits are still copied; a new trade date resets it.
+#[test]
+fn the_consistency_ceiling_pauses_entries_but_not_exits() {
+    let p = FollowerPolicy {
+        consistency_ceiling: Some(Ceiling {
+            pct: 10,
+            of: CeilingBase::ProfitTarget,
+            on_reach: OnReach::Pause,
+        }),
+        ..Default::default()
+    };
+    let mut r = Rig::new(with_policy("f", p));
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("f", nq()), 1);
+    // NQ +10 points: $200 open on f: 6.67 % (warning band from 7 %: not yet).
+    r.both(21_010.0);
+    let s = r.engine.status("Copy", &id("f")).unwrap();
+    assert_eq!((s.paused, s.warning), (None, None));
+    // +14: $280 = 9.33 %: warning band.
+    r.both(21_014.0);
+    let s = r.engine.status("Copy", &id("f")).unwrap();
+    assert!(s.paused.is_none());
+    assert!(s.warning.unwrap().contains("pauses at 10 %"));
+    // +15.5: $310 ≥ $300: paused on the mark.
+    r.both(21_015.5);
+    let s = r.engine.status("Copy", &id("f")).unwrap();
+    assert_eq!(
+        s.paused.as_deref(),
+        Some("Paused: consistency ceiling (10 % of target today)")
+    );
+    // A new leader entry reaches g only.
+    r.leader_market(Side::Buy, 1);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (1, 2));
+    assert!(r.records.iter().any(|x| {
+        x.follower == id("f")
+            && x.result == CopyResult::Refused
+            && x.reason
+                .as_deref()
+                .is_some_and(|m| m.contains("consistency ceiling"))
+    }));
+    // The exit still follows: f closes what it holds, never stranded.
+    r.leader_market(Side::Sell, 2);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 0));
+    // The next trade date: copying again.
+    r.next_day();
+    r.both(21_015.5);
+    assert_eq!(r.engine.status("Copy", &id("f")).unwrap().paused, None);
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("f", nq()), 1);
+}
+
+/// "Resume copying" lifts the pause for the rest of the day; PauseAndFlatten flattens the
+/// follower as `Source::Copier`.
+#[test]
+fn resume_and_pause_and_flatten() {
+    let p = FollowerPolicy {
+        consistency_ceiling: Some(Ceiling {
+            pct: 10,
+            of: CeilingBase::ProfitTarget,
+            on_reach: OnReach::PauseAndFlatten,
+        }),
+        ..Default::default()
+    };
+    let mut r = Rig::new(with_policy("f", p));
+    r.leader_market(Side::Buy, 1);
+    r.both(21_016.0);
+    r.wait();
+    assert!(
+        r.log
+            .iter()
+            .any(|a| a.follower == id("f") && a.kind == ActionKind::Flatten)
+    );
+    assert_eq!(r.pos("f", nq()), 0, "flattened");
+    assert_eq!(r.pos("l", nq()), 1, "the leader is untouched");
+    r.engine.resume("Copy", &id("f"), r.date).unwrap();
+    assert_eq!(r.engine.status("Copy", &id("f")).unwrap().paused, None);
+    // Resumed: still over the ceiling on the next mark, but not paused again today.
+    r.both(21_016.0);
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("f", nq()), 2, "owes the whole position again");
+}
+
+/// Drawdown tiers: the follower's copies shrink as its cushion narrows. A step down never
+/// trims an open copy (adds wait until flat); a new open is at the new tier; a step up only
+/// comes with the next trade date.
+#[test]
+fn drawdown_tiers_step_down_without_trimming_and_up_next_day() {
+    let p = FollowerPolicy {
+        buffer_tiers: Tier::defaults(),
+        ..Default::default()
+    };
+    let mut r = Rig::new(with_policy("f", p));
+    r.both(21_000.0);
+    assert_eq!(
+        r.engine.status("Copy", &id("f")).unwrap().size,
+        Some(MemberSize::ONE)
+    );
+    r.leader_market(Side::Buy, 4);
+    assert_eq!(r.pos("f", nq()), 4);
+    // NQ −15: f loses $1,200 (4 × 15 × $20): cushion 800 of 2,000 = 40 % → 1/4 at once.
+    r.both(20_985.0);
+    let s = r.engine.status("Copy", &id("f")).unwrap();
+    assert_eq!(s.size, Some(MemberSize { num: 1, den: 4 }));
+    assert_eq!(r.pos("f", nq()), 4, "never trimmed");
+    // An add waits (the open copies are 1/1); the exit follows in full.
+    r.leader_market(Side::Buy, 4);
+    assert_eq!(r.pos("f", nq()), 4);
+    assert!(
+        r.engine
+            .status("Copy", &id("f"))
+            .unwrap()
+            .last_failure
+            .unwrap()
+            .starts_with("Adds wait")
+    );
+    r.leader_market(Side::Sell, 8);
+    assert_eq!(r.pos("f", nq()), 0);
+    // A new position opens at the tier in force: 4 × 1/4 = 1.
+    r.leader_market(Side::Buy, 4);
+    assert_eq!(r.pos("f", nq()), 1);
+    // A bounce the same day (+$2,300 open on f's one contract: the cushion is back to 100 %)
+    // doesn't step up.
+    r.both(21_100.0);
+    assert_eq!(
+        r.engine.status("Copy", &id("f")).unwrap().size,
+        Some(MemberSize { num: 1, den: 4 })
+    );
+    r.leader_market(Side::Sell, 4);
+    assert_eq!(r.pos("f", nq()), 0);
+    // The next trade date does.
+    r.next_day();
+    r.both(21_100.0);
+    assert_eq!(
+        r.engine.status("Copy", &id("f")).unwrap().size,
+        Some(MemberSize::ONE)
+    );
+}
+
+/// Working-orders mode mirrors a leader's limit (mapped to micros), its move and its cancel;
+/// a mirrored order that fills on both sides sends no market copy on top.
+#[test]
+fn working_orders_mode_mirrors_place_modify_cancel() {
+    let mut g = copy_group(&[]);
+    g.members = vec![id("l"), id("f")];
+    g.copy = Some(CopyMode::WorkingOrders);
+    g.maps.insert(
+        id("f"),
+        ContractMap([("NQ".to_owned(), "MNQ".to_owned())].into()),
+    );
+    let mut r = Rig::new(g);
+    let lo = r.leader(
+        Side::Buy,
+        1,
+        OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    );
+    r.wait();
+    let mirror = r.log.iter().find_map(|a| match &a.kind {
+        ActionKind::Place(s) => Some(s.clone()),
+        _ => None,
+    });
+    let mirror = mirror.expect("mirrored");
+    assert_eq!(
+        (mirror.contract, mirror.qty, mirror.kind),
+        (
+            mnq(),
+            Qty(10),
+            OrderKind::Limit {
+                price: px(20_990.0)
+            }
+        )
+    );
+    // The leader moves it: the mirror moves.
+    r.core.submit(
+        r.now(),
+        Source::Dom,
+        Instant::now(),
+        Command::ModifyOrder {
+            account: id("l"),
+            order: lo,
+            qty: None,
+            price: Some(px(20_995.0)),
+            move_bracket: false,
+        },
+    );
+    r.pump();
+    r.wait();
+    assert!(r.log.iter().any(|a| matches!(
+        a.kind,
+        ActionKind::Modify { price: Some(p), qty: None, .. } if p == px(20_995.0)
+    )));
+    // The leader cancels: the mirror is canceled.
+    r.core.submit(
+        r.now(),
+        Source::Dom,
+        Instant::now(),
+        Command::CancelOrder {
+            account: id("l"),
+            order: lo,
+        },
+    );
+    r.pump();
+    r.wait();
+    assert!(
+        r.log
+            .iter()
+            .any(|a| matches!(a.kind, ActionKind::Cancel { .. }))
+    );
+    assert_eq!(r.core.open_orders(&id("f")).count(), 0);
+    // A new limit, and the market trades through it on both contracts.
+    r.leader(
+        Side::Buy,
+        1,
+        OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    );
+    r.wait();
+    r.both(20_989.0);
+    r.wait();
+    assert_eq!((r.pos("l", nq()), r.pos("f", mnq())), (1, 10));
+    let places = r.places_for("f");
+    assert_eq!(places.len(), 2, "two mirrors, no market copy: {places:?}");
+}
+
+/// The same inputs copy the same way: actions and records are identical across two runs.
+#[test]
+fn the_engine_is_deterministic() {
+    let run = || {
+        let mut g = copy_group(&[("f", MemberSize { num: 1, den: 2 })]);
+        g.throttle.insert(
+            id("g"),
+            FollowerPolicy {
+                buffer_tiers: Tier::defaults(),
+                ..Default::default()
+            },
+        );
+        let mut r = Rig::new(g);
+        for (side, q, px_) in [
+            (Side::Buy, 1, 21_000.0),
+            (Side::Buy, 3, 20_990.0),
+            (Side::Sell, 2, 20_970.0),
+            (Side::Sell, 2, 21_010.0),
+        ] {
+            r.both(px_);
+            r.leader_market(side, q);
+        }
+        (r.log, r.records)
+    };
+    let (a, b) = (run(), run());
+    assert!(!a.0.is_empty());
+    assert_eq!(a, b);
+}
+
+// ---- the copier gate -----------------------------------------------------------------------
+
+/// A venue broker that accepts every request silently.
+struct Venue;
+
+impl Broker for Venue {
+    fn name(&self) -> &str {
+        "venue"
+    }
+    fn capabilities(&self) -> BrokerCaps {
+        BrokerCaps {
+            market_orders: true,
+            stop_orders: true,
+            modify: true,
+            server_brackets: true,
+            oco: true,
+            fractional_qty: false,
+            external_fills: false,
+        }
+    }
+    fn request(&mut self, _now: UtcMillis, _req: BrokerRequest) {}
+    fn market(&mut self, _now: UtcMillis, _c: ContractKey, _i: &MarketInput) {}
+    fn poll(&mut self, _now: UtcMillis, _out: &mut Vec<BrokerEvent>) {}
+    fn next_wake(&self) -> Option<UtcMillis> {
+        None
+    }
+    fn snapshot(&self) -> BrokerSnapshot {
+        BrokerSnapshot::default()
+    }
+}
+
+fn result(
+    core: &mut TradingCore,
+    source: Source,
+    c: Command,
+) -> Result<Vec<OrderId>, lines_trading::Reject> {
+    let t = UtcMillis::parse_iso("2026-11-10T15:00:00Z").unwrap();
+    let cid = core.submit(t, source, Instant::now(), c);
+    core.drain()
+        .into_iter()
+        .find_map(|e| match e {
+            Event::Command { id, result, .. } if id == cid => Some(result),
+            _ => None,
+        })
+        .expect("a result")
+}
+
+fn place(account: &str) -> Command {
+    Command::PlaceOrder(OrderSpec {
+        account: id(account),
+        contract: nq(),
+        side: Side::Buy,
+        qty: Qty(1),
+        kind: OrderKind::Limit {
+            price: px(21_000.0),
+        },
+    })
+}
+
+/// Paper followers are always allowed; a simulated venue follower needs the Sim switch; a
+/// live one (or one whose venue doesn't say) needs the live gate and its own confirmation.
+/// The copier's own Flatten is held too; a person's never is.
+#[test]
+fn the_copier_gate_holds_venue_followers() {
+    let copier = Source::Copier(CopyGroupId(1));
+    // Paper.
+    let mut b = PaperBroker::new(PaperConfig::default());
+    b.open_account(id("p"), Money::whole(50_000));
+    let mut paper = TradingCore::new(Box::new(b));
+    paper.add_account(AccountConfig::paper("p", 50_000), None);
+    assert!(result(&mut paper, copier, place("p")).is_ok());
+
+    let mut core = TradingCore::new(Box::new(Venue));
+    core.add_account(AccountConfig::paper("v", 50_000), None);
+    let denied = |r: Result<Vec<OrderId>, lines_trading::Reject>| {
+        r.expect_err("denied").code == RejectCode::Copier
+    };
+    // Unknown kind: live, off.
+    assert!(denied(result(&mut core, copier, place("v"))));
+    assert!(denied(result(
+        &mut core,
+        copier,
+        Command::Flatten {
+            account: id("v"),
+            contract: None
+        }
+    )));
+    // A person's Flatten and Cancel all are never gated.
+    assert!(
+        result(
+            &mut core,
+            Source::Dom,
+            Command::Flatten {
+                account: id("v"),
+                contract: None
+            }
+        )
+        .is_ok()
+    );
+    assert!(
+        result(
+            &mut core,
+            Source::Palette,
+            Command::CancelAll {
+                account: id("v"),
+                contract: None
+            }
+        )
+        .is_ok()
+    );
+    // Simulated: needs the Sim switch.
+    core.set_account_kind(id("v"), AccountKind::Simulated);
+    assert!(denied(result(&mut core, copier, place("v"))));
+    core.set_copier_permissions(CopierPermissions {
+        sim: true,
+        ..Default::default()
+    });
+    assert!(result(&mut core, copier, place("v")).is_ok());
+    // Live: the gate, then the follower's own confirmation.
+    core.set_account_kind(id("v"), AccountKind::Live);
+    assert!(denied(result(&mut core, copier, place("v"))));
+    core.set_copier_permissions(CopierPermissions {
+        sim: true,
+        live: true,
+        live_followers: BTreeSet::new(),
+    });
+    let e = result(&mut core, copier, place("v")).unwrap_err();
+    assert!(e.message.contains("isn't confirmed"), "{}", e.message);
+    core.set_copier_permissions(CopierPermissions {
+        sim: true,
+        live: true,
+        live_followers: [id("v")].into(),
+    });
+    assert!(result(&mut core, copier, place("v")).is_ok());
+}
+
+/// The copier sends order actions on one account only: never brackets, reverses, group or
+/// account commands, or controls (not even StopAgent).
+#[test]
+fn the_copier_never_sends_other_commands() {
+    let copier = Source::Copier(CopyGroupId(1));
+    let mut b = PaperBroker::new(PaperConfig::default());
+    b.open_account(id("p"), Money::whole(50_000));
+    let mut core = TradingCore::new(Box::new(b));
+    core.add_account(AccountConfig::paper("p", 50_000), None);
+    for c in [
+        Command::Reverse {
+            account: id("p"),
+            contract: nq(),
+            take_profit: None,
+            stop_loss: None,
+        },
+        Command::CreateGroup {
+            name: "x".into(),
+            members: vec![id("p")],
+        },
+        Command::StopAgent {
+            id: None,
+            flatten: true,
+        },
+        Command::PlaceBracket(lines_trading::BracketSpec {
+            entry: match place("p") {
+                Command::PlaceOrder(s) => s,
+                _ => unreachable!(),
+            },
+            take_profit: None,
+            stop_loss: None,
+        }),
+    ] {
+        let e = result(&mut core, copier, c).unwrap_err();
+        assert_eq!(e.code, RejectCode::Copier);
+    }
+}

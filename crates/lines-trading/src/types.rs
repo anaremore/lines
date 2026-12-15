@@ -30,6 +30,18 @@ pub struct OrderId(pub u64);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CommandId(pub u64);
 
+/// A copy group as the trade copier names it in [`crate::Source::Copier`] (roadmap 14): a
+/// small id the copier gives each copy group for the run, not the group's name (`Source` is
+/// `Copy`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CopyGroupId(pub u32);
+
+impl fmt::Display for CopyGroupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "copy group {}", self.0)
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {

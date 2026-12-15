@@ -179,13 +179,15 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// `Rule` (prop-rule liquidation), `Api` and strategies are automated; everything else is
-    /// a person.
+    /// `Rule` (prop-rule liquidation), `Api`, strategies, agents and the copier are automated;
+    /// everything else is a person.
     pub fn of(source: Source) -> Origin {
         match source {
-            Source::Rule | Source::Api | Source::Strategy(_) | Source::Agent(_) => {
-                Origin::Automated
-            }
+            Source::Rule
+            | Source::Api
+            | Source::Strategy(_)
+            | Source::Agent(_)
+            | Source::Copier(_) => Origin::Automated,
             Source::Dom | Source::Chart | Source::Hotkey | Source::Palette | Source::Test => {
                 Origin::Manual
             }
