@@ -629,6 +629,7 @@ impl CopierEngine {
         origin
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         origin: Option<OriginId>,

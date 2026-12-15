@@ -295,7 +295,12 @@ impl OriginStore {
     pub fn prune(&mut self, keep: usize) -> Result<usize> {
         let loaded = read(&self.path)?.unwrap_or_default();
         let dates: BTreeSet<CivilDate> = loaded.records.iter().map(|r| r.date).collect();
-        let Some(&oldest_kept) = dates.iter().rev().take(keep.max(1)).last() else {
+        let Some(&oldest_kept) = dates
+            .iter()
+            .rev()
+            .nth(keep.max(1) - 1)
+            .or_else(|| dates.first())
+        else {
             return Ok(0);
         };
         let (kept, dropped): (Vec<_>, Vec<_>) = loaded

@@ -83,7 +83,7 @@ pub fn ceiling(c: &Ceiling, view: &AccountView) -> Result<CeilingFigures, String
 /// Tiers from the largest cushion down (the order ranks are counted in).
 pub fn sorted(tiers: &[Tier]) -> Vec<Tier> {
     let mut v = tiers.to_vec();
-    v.sort_by(|a, b| b.min_cushion_pct.cmp(&a.min_cushion_pct));
+    v.sort_by_key(|t| std::cmp::Reverse(t.min_cushion_pct));
     v
 }
 
