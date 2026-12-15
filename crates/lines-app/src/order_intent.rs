@@ -200,36 +200,27 @@ fn amount_text(n: &str, u: BracketUnits) -> String {
 }
 
 /// Lowercase words, numbers and `@`; a thousands comma inside a number goes, any other comma
-/// separates words.
-fn tokens(text: &str) -> Vec<Tok> {
+/// separates words. A catalog symbol with `/`, `-` or `.` in it (`BTC/USD`, `BTC-PERP.KR`)
+/// stays one word, and a minus sign before a number stays on it (`-10`: refused, never read as
+/// `10`).
+fn tokens(text: &str, is_symbol: &dyn Fn(&str) -> bool) -> Vec<Tok> {
     let lower = text
         .to_lowercase()
         .replace(['\u{2019}', '\u{2018}', '`'], "'");
-    let chars: Vec<char> = lower.chars().collect();
     let mut clean = String::with_capacity(lower.len() + 8);
-    for (i, &c) in chars.iter().enumerate() {
-        match c {
-            ',' => {
-                let digit = |j: Option<&char>| j.is_some_and(|c| c.is_ascii_digit());
-                let thousands = i > 0
-                    && digit(chars.get(i - 1))
-                    && chars
-                        .get(i + 1..i + 4)
-                        .is_some_and(|d| d.iter().all(char::is_ascii_digit))
-                    && !digit(chars.get(i + 4));
-                if !thousands {
-                    clean.push(' ');
-                }
-            }
-            '@' => clean.push_str(" @ "),
-            '$' => clean.push(' '),
-            '-' | ';' | ':' | '!' | '(' | ')' => clean.push(' '),
-            // Kept as its own word: refused below.
-            '?' => clean.push_str(" ? "),
-            // A sentence's full stop, never a decimal point.
-            '.' if !chars.get(i + 1).is_some_and(char::is_ascii_digit) => clean.push(' '),
-            _ => clean.push(c),
+    for raw in lower.split_whitespace() {
+        let start = raw.len() - raw.trim_start_matches('(').len();
+        let core = raw[start..].trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
+        if core.contains(['/', '-', '.']) && !is_number(core) && is_symbol(core) {
+            clean_word(&raw[..start], &mut clean);
+            clean.push(' ');
+            clean.push_str(core);
+            clean.push(' ');
+            clean_word(&raw[start + core.len()..], &mut clean);
+        } else {
+            clean_word(raw, &mut clean);
         }
+        clean.push(' ');
     }
     let words: Vec<&str> = clean.split_whitespace().collect();
     let mut out = Vec::with_capacity(words.len());
@@ -259,6 +250,45 @@ fn tokens(text: &str) -> Vec<Tok> {
         i += 1;
     }
     out
+}
+
+/// One whitespace-free piece of the lowercased text into `clean`, punctuation as spaces.
+fn clean_word(word: &str, clean: &mut String) {
+    let chars: Vec<char> = word.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            // A minus sign: kept on the number it starts (`-10`), so a negative size or price
+            // is refused rather than read without its sign. Between words or numbers
+            // (`stop-loss`, `7700-7710`) it separates them.
+            '-' if chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_digit() || *c == '.')
+                && (i == 0 || !chars[i - 1].is_alphanumeric()) =>
+            {
+                clean.push('-');
+            }
+            ',' => {
+                let digit = |j: Option<&char>| j.is_some_and(|c| c.is_ascii_digit());
+                let thousands = i > 0
+                    && digit(chars.get(i - 1))
+                    && chars
+                        .get(i + 1..i + 4)
+                        .is_some_and(|d| d.iter().all(char::is_ascii_digit))
+                    && !digit(chars.get(i + 4));
+                if !thousands {
+                    clean.push(' ');
+                }
+            }
+            '@' => clean.push_str(" @ "),
+            '$' => clean.push(' '),
+            '-' | ';' | ':' | '!' | '(' | ')' => clean.push(' '),
+            // Kept as its own word: refused below.
+            '?' => clean.push_str(" ? "),
+            // A sentence's full stop, never a decimal point.
+            '.' if !chars.get(i + 1).is_some_and(char::is_ascii_digit) => clean.push(' '),
+            _ => clean.push(c),
+        }
+    }
 }
 
 fn side_of(w: &str) -> Option<&'static str> {
@@ -324,11 +354,15 @@ fn set(slot: &mut Option<String>, v: String, what: &str) -> Result<(), Halt> {
 /// The typed text as one order, or why not. Allocation is fine (once per keystroke); no
 /// floats, no lookups beyond the product catalog.
 pub fn parse(text: &str) -> Reflex {
-    parse_with(text, |s| lines_feed::catalog::by_symbol(s).is_some())
+    parse_with(text, catalog_symbol)
+}
+
+fn catalog_symbol(s: &str) -> bool {
+    lines_feed::catalog::by_symbol(s).is_some()
 }
 
 fn parse_with(text: &str, is_symbol: impl Fn(&str) -> bool) -> Reflex {
-    let toks = tokens(text);
+    let toks = tokens(text, &is_symbol);
     // Order-like at all: a side, a size and a product.
     let has_side = toks
         .iter()
@@ -336,7 +370,12 @@ fn parse_with(text: &str, is_symbol: impl Fn(&str) -> bool) -> Reflex {
     let has_symbol = toks
         .iter()
         .any(|t| matches!(t, Tok::Word(w) if side_of(w).is_none() && is_symbol(w)));
-    let has_num = toks.iter().any(|t| matches!(t, Tok::Num(_)));
+    let has_num = toks.iter().any(|t| match t {
+        Tok::Num(_) => true,
+        // `-10`: refused below as a negative number.
+        Tok::Word(w) => w.strip_prefix('-').is_some_and(|r| is_number(r)),
+        _ => false,
+    });
     if !(has_side && has_symbol && has_num) {
         return Reflex::NotOrder;
     }
@@ -353,6 +392,13 @@ fn parse_with(text: &str, is_symbol: impl Fn(&str) -> bool) -> Reflex {
 fn refusal_in(toks: &[Tok]) -> Option<String> {
     toks.iter().find_map(|t| match t {
         Tok::Word(w) if w == "?" => Some("a question can't be an order".to_owned()),
+        // `-10`: a negative size or price, never read as `10`.
+        Tok::Word(w)
+            if w.strip_prefix('-')
+                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit() || c == '.')) =>
+        {
+            Some("a size or price can't be negative".to_owned())
+        }
         // Any contraction of "not" (shouldn't, doesn't, isn't…), with or without its apostrophe.
         Tok::Word(w) if w.ends_with("n't") || NOT_WORDS.contains(&w.as_str()) => {
             Some("a negation can't be an order".to_owned())
@@ -368,7 +414,7 @@ fn refusal_in(toks: &[Tok]) -> Option<String> {
 /// Whether `text` names a side (buy, sell, long, short): only such words are asked of a
 /// local model.
 pub fn mentions_side(text: &str) -> bool {
-    tokens(text)
+    tokens(text, &catalog_symbol)
         .iter()
         .any(|t| matches!(t, Tok::Word(w) if side_of(w).is_some()))
 }
@@ -377,7 +423,7 @@ pub fn mentions_side(text: &str) -> bool {
 /// whether or not it reads as one: checked before a local model is asked, so no model ever
 /// turns such words into an order.
 pub fn refusal(text: &str) -> Option<String> {
-    refusal_in(&tokens(text))
+    refusal_in(&tokens(text, &catalog_symbol))
 }
 
 fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Halt> {
@@ -749,6 +795,10 @@ pub fn resolve(
         .filter(|s| !s.trim().is_empty())
         .map(|s| parse_price(s, product))
         .transpose()?;
+    // Refused as soon as it is read: no arithmetic below ever sees a price at or under zero.
+    if entry.is_some_and(|p| p.0 <= 0) {
+        return Err("the price must be above zero".into());
+    }
     let kind = match (intent.kind.trim().to_lowercase().as_str(), entry) {
         ("market" | "mkt", None) => OrderKind::Market,
         ("market" | "mkt", Some(_)) => return Err("a market order has no price".into()),
@@ -763,14 +813,15 @@ pub fn resolve(
             ));
         }
     };
-    if entry.is_some_and(|p| p.0 <= 0) {
-        return Err("the price must be above zero".into());
-    }
     let leg = |s: &Option<String>| {
         s.as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| parse_leg(s, product))
             .transpose()
+            .and_then(|l| match l {
+                Some(Leg::At(p)) if p.0 <= 0 => Err("a leg's price must be above zero".to_owned()),
+                l => Ok(l),
+            })
     };
     let (stop_leg, target_leg) = (leg(&intent.stop_leg)?, leg(&intent.target_leg)?);
     let touch = match side {
@@ -781,14 +832,21 @@ pub fn resolve(
     let mut warnings = Vec::new();
     let tick = product.price.tick;
     let s = side.sign();
+    // In i128: an anchor near `i64::MAX` plus a huge distance is refused, never overflows.
     let place = |l: Leg, away: i64| -> Result<Price, String> {
         match l {
             Leg::At(p) => Ok(p),
-            Leg::Ticks(n) => anchor
-                .map(|a| Price(a.0 + away * i64::from(n) * tick))
-                .ok_or_else(|| {
-                    "no live quote to measure the legs from: give them as prices".into()
-                }),
+            Leg::Ticks(n) => {
+                let a = anchor.ok_or_else(|| {
+                    "no live quote to measure the legs from: give them as prices".to_owned()
+                })?;
+                let p = i128::from(a.0) + i128::from(away) * i128::from(n) * i128::from(tick);
+                i64::try_from(p)
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .map(Price)
+                    .ok_or_else(|| "a leg's price must be above zero".to_owned())
+            }
         }
     };
     let stop = stop_leg.map(|l| place(l, -s)).transpose()?;
@@ -799,11 +857,12 @@ pub fn resolve(
                 .into(),
         );
     }
-    // A price leg far from the entry is most likely a distance typed without its unit
-    // (`stop 10` meaning 10 points): refused, never placed at 10.00.
+    // A price leg more than half the entry away is most likely a distance typed without its
+    // unit (`stop 10` meaning 10 points): refused, never placed at 10.00. Half, not less: a
+    // natural gas or crypto swing stop (NG 2.50 stop 2.80, BTC 90000 stop 80000) is a price.
     for (leg, p) in [(stop_leg, stop), (target_leg, target)] {
         if let (Some(Leg::At(_)), Some(p), Some(a)) = (leg, p, anchor)
-            && (p.0 - a.0).abs().saturating_mul(10) > a.0.abs()
+            && (i128::from(p.0) - i128::from(a.0)).abs() * 2 > i128::from(a.0).abs()
         {
             return Err(format!(
                 "{} is far from {}: for a distance give its unit (10pt, 40t)",
@@ -812,7 +871,11 @@ pub fn resolve(
             ));
         }
     }
-    let ticks_from = |p: Price| anchor.map(|a| (p.0 - a.0).abs() / tick);
+    let ticks_from = |p: Price| {
+        anchor.and_then(|a| {
+            i64::try_from((i128::from(p.0) - i128::from(a.0)).abs() / i128::from(tick)).ok()
+        })
+    };
     if let Some(a) = anchor {
         let what = if entry.is_some() { "entry" } else { "market" };
         if let Some(p) = stop {
@@ -921,8 +984,11 @@ impl Ticket {
     pub fn leg_money(&self, at: Price) -> Option<Money> {
         let a = self.anchor?;
         let mpu = crate::chart_trade::money_per_unit(&self.product)?;
-        let units = (at.0 - a.0) * self.side.sign();
-        Some(Money(i128::from(units) * i128::from(self.qty.0) * mpu))
+        let units = at.0.checked_sub(a.0)?.checked_mul(self.side.sign())?;
+        i128::from(units)
+            .checked_mul(i128::from(self.qty.0))?
+            .checked_mul(mpu)
+            .map(Money)
     }
 
     /// `▲ BUY 10 MES limit 7700.00` (the glyph and the word both carry the side).
@@ -966,7 +1032,7 @@ impl Ticket {
 }
 
 /// One line of a leg: `TP 7710.00   40 t  +$500.00` as `mode` shows P&L (ticks only, money
-/// only, both, or the distance in ticks alone when P&L is off: a distance isn't P&L).
+/// only or both). With P&L off only the leg's price shows: no money or tick count anywhere.
 pub fn leg_line(t: &Ticket, at: Price, ticks: Option<i64>, mode: crate::pnl::PnlDisplay) -> String {
     let mut s = fmt_price(at, &t.product);
     match (ticks, t.leg_money(at)) {
@@ -979,7 +1045,9 @@ pub fn leg_line(t: &Ticket, at: Price, ticks: Option<i64>, mode: crate::pnl::Pnl
                 money,
             );
         }
-        (Some(n), _) => {
+        // No exact money per unit: the distance shows only where ticks do (never with P&L
+        // off, never as a stand-in for currency).
+        (Some(n), _) if mode.ticks() => {
             let _ = write!(s, "   {n} t");
         }
         _ => {}
@@ -1327,6 +1395,181 @@ mod tests {
                 let text = exact_decimal(price, &p);
                 assert_eq!(parse_price(&text, &p), Ok(price), "{sym} {text}");
             }
+        }
+    }
+
+    #[test]
+    fn leg_lines_follow_the_pnl_display() {
+        use crate::pnl::PnlDisplay;
+        let p = mes();
+        let t = resolve(
+            &parsed("buy 10 MES at 7700 10pt bracket"),
+            &p,
+            c(&p),
+            Market::default(),
+        )
+        .unwrap();
+        let (tp, sl) = (t.target.unwrap(), t.stop.unwrap());
+        // Off: the leg's price alone, no money and no tick count.
+        assert_eq!(leg_line(&t, tp, t.target_ticks, PnlDisplay::Off), "7710.00");
+        assert_eq!(leg_line(&t, sl, t.stop_ticks, PnlDisplay::Off), "7690.00");
+        let ticks = leg_line(&t, tp, t.target_ticks, PnlDisplay::Ticks);
+        assert!(ticks.contains("40") && !ticks.contains('$'), "{ticks}");
+        let money = leg_line(&t, tp, t.target_ticks, PnlDisplay::Currency);
+        assert!(
+            money.contains("$500.00") && !money.contains(" t"),
+            "{money}"
+        );
+        let both = leg_line(&t, sl, t.stop_ticks, PnlDisplay::Both);
+        assert!(both.contains("40") && both.contains("$500.00"), "{both}");
+
+        // No exact money per unit: ticks only where ticks show, never as currency's stand-in.
+        let no_money = Ticket {
+            // A point value no exact money unit divides.
+            product: Product {
+                point_value: lines_core::Ratio { num: 1, den: 7 },
+                ..p.clone()
+            },
+            ..t.clone()
+        };
+        assert_eq!(no_money.leg_money(tp), None);
+        {
+            assert_eq!(
+                leg_line(&no_money, tp, t.target_ticks, PnlDisplay::Currency),
+                "7710.00"
+            );
+            assert_eq!(
+                leg_line(&no_money, tp, t.target_ticks, PnlDisplay::Off),
+                "7710.00"
+            );
+            assert_eq!(
+                leg_line(&no_money, tp, t.target_ticks, PnlDisplay::Ticks),
+                "7710.00   40 t"
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_and_negative_prices_are_refused_without_overflow() {
+        let p = mes();
+        let with = |entry: &str, stop: Option<&str>, target: Option<&str>| ParsedOrderIntent {
+            symbol: "MES".into(),
+            side: "buy".into(),
+            kind: "limit".into(),
+            qty: "1".into(),
+            entry_price: Some(entry.into()),
+            stop_leg: stop.map(Into::into),
+            target_leg: target.map(Into::into),
+        };
+        let quoted = q("7700", "7700.25");
+        for entry in [
+            "-90000000000000000",
+            "-7700",
+            "0",
+            &i64::MIN.to_string(),
+            "90000000000000000",
+            &i64::MAX.to_string(),
+            "99999999999999999999999",
+        ] {
+            for (stop, target) in [
+                (Some("10pt"), Some("10pt")),
+                (Some("4294967295t"), Some("4294967295t")),
+                (Some("-90000000000000000"), None),
+                (None, Some("90000000000000000")),
+                (None, None),
+            ] {
+                // Refused or resolved, never a panic.
+                let _ = resolve(&with(entry, stop, target), &p, c(&p), quoted);
+            }
+            if entry.starts_with('-') || entry == "0" {
+                assert!(
+                    resolve(&with(entry, None, None), &p, c(&p), quoted).is_err(),
+                    "{entry}"
+                );
+            }
+        }
+        // A huge distance: refused as read, never placed.
+        assert!(resolve(&with("7700", Some("4294967295t"), None), &p, c(&p), quoted).is_err());
+        // The largest distance from a sane entry: the stop would go below zero.
+        let e = resolve(&with("7700", Some("100000t"), None), &p, c(&p), quoted).unwrap_err();
+        assert!(e.contains("above zero"), "{e}");
+        // The top tick of the grid plus the largest distance: past `i64::MAX`, refused.
+        let top = exact_decimal(Price(i64::MAX - i64::MAX % p.price.tick), &p);
+        let e = resolve(&with(&top, None, Some("100000t")), &p, c(&p), quoted).unwrap_err();
+        assert!(e.contains("above zero") || e.contains("range"), "{e}");
+        // A negative leg price is refused as read.
+        let e = resolve(&with("7700", Some("-7690"), None), &p, c(&p), quoted).unwrap_err();
+        assert!(e.contains("above zero"), "{e}");
+        // Money at the edges: `None`, never an overflow.
+        let t = Ticket {
+            anchor: Some(Price(i64::MIN)),
+            qty: Qty(i64::MAX),
+            ..resolve(&with("7700", None, None), &p, c(&p), quoted).unwrap()
+        };
+        assert_eq!(t.leg_money(Price(i64::MAX)), None);
+        assert_eq!(t.leg_money(Price(1)), None);
+    }
+
+    #[test]
+    fn swing_stops_are_prices_and_unitless_distances_are_refused() {
+        // Within half the entry: a price, whatever the product.
+        if let Some(ng) = catalog::by_symbol("NG") {
+            let t = resolve(
+                &parsed("buy 1 NG at 2.50 stop 2.20 target 2.80"),
+                &ng,
+                c(&ng),
+                Market::default(),
+            );
+            assert!(t.is_ok(), "{t:?}");
+        }
+        let btc = catalog::by_symbol("BTC/USD").unwrap();
+        let t = resolve(
+            &parsed("buy 1 BTC/USD at 90000 stop 80000"),
+            &btc,
+            c(&btc),
+            Market::default(),
+        );
+        assert!(t.is_ok(), "{t:?}");
+        let p = mes();
+        let e = resolve(
+            &parsed("buy 10 MES at 7700 stop 10"),
+            &p,
+            c(&p),
+            Market::default(),
+        )
+        .unwrap_err();
+        assert!(e.contains("give its unit"), "{e}");
+    }
+
+    #[test]
+    fn negative_numbers_are_refused_and_symbols_keep_their_punctuation() {
+        for text in [
+            "buy -10 MES at 7700",
+            "buy 10 MES at -7700",
+            "buy -10 MES",
+            "sell 2 MES at 7710 stop -5pt",
+        ] {
+            assert!(
+                matches!(parse(text), Reflex::Refused(_)),
+                "{text}: {:?}",
+                parse(text)
+            );
+            assert!(refusal(text).is_some(), "{text}");
+        }
+        // A dash between words still separates them.
+        let p = parsed("buy 1 MES at 7700 stop-loss 7690");
+        assert_eq!(p.stop_leg.as_deref(), Some("7690"));
+        for (text, sym) in [
+            ("buy 1 BTC/USD at 90000", "BTC/USD"),
+            ("buy 1 BTC-PERP.KR at 90000.", "BTC-PERP.KR"),
+            ("sell 2 btc/usd.kr limit 91000", "BTC/USD.KR"),
+        ] {
+            if catalog::by_symbol(sym).is_none() {
+                continue;
+            }
+            let p = parsed(text);
+            assert_eq!(p.symbol, sym, "{text}");
+            assert_eq!(p.qty, if text.starts_with("sell") { "2" } else { "1" });
         }
     }
 

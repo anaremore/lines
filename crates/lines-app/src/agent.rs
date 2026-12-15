@@ -801,16 +801,148 @@ impl AppActionProvider {
         }
         Ok(acct)
     }
+}
 
-    fn current_ref_price(&self, symbol: &str) -> Option<(f64, lines_core::Product, ContractKey)> {
-        let store = self.find_store(symbol)?;
-        let data = store.read();
-        let prod = data.product.clone();
-        let contract = data.contract?;
-        let px = data.last_trade.or(data.bid).or(data.ask)?;
-        let px_f = prod.price.scale.to_f64(px);
-        Some((px_f, prod, contract))
+/// A feed's quote, the book's top first (a feed with depth alone still has a touch), the
+/// store's own bid and ask after it.
+fn quote_of(data: &lines_feed::store::ChartData) -> crate::order_intent::Market {
+    crate::order_intent::Market {
+        bid: data.book.best_bid().map(|b| b.0).or(data.bid),
+        ask: data.book.best_ask().map(|a| a.0).or(data.ask),
+        last: data.last_trade,
     }
+}
+
+/// The price an agent proposal is measured against for drift: the last trade, else the bid,
+/// else the ask (each from the book first).
+fn ref_price_of(data: &lines_feed::store::ChartData) -> Option<Price> {
+    let q = quote_of(data);
+    q.last.or(q.bid).or(q.ask)
+}
+
+/// The touch a market order of `side` takes now: the ask for a buy, the bid for a sell, else
+/// the last trade.
+fn touch_of(q: crate::order_intent::Market, side: Side) -> Option<Price> {
+    match side {
+        Side::Buy => q.ask.or(q.last),
+        Side::Sell => q.bid.or(q.last),
+    }
+}
+
+/// A market bracket's legs against the live touch: each present leg strictly on its
+/// protective side (a buy's stop below the ask and target above it, a sell's the reverse).
+/// A drift within the limit can still carry the touch past a tight leg; with no touch at all
+/// the legs can't be checked and the order is refused.
+fn check_market_legs(
+    side: Side,
+    stop: Option<Price>,
+    target: Option<Price>,
+    touch: Option<Price>,
+) -> Result<(), String> {
+    if stop.is_none() && target.is_none() {
+        return Ok(());
+    }
+    let touch = touch.ok_or("no live quote to check the bracket legs against; order aborted")?;
+    let buy = side == Side::Buy;
+    if stop.is_some_and(|s| if buy { s >= touch } else { s <= touch }) {
+        return Err(
+            "the market reached the stop loss since the proposal; order aborted".to_owned(),
+        );
+    }
+    if target.is_some_and(|t| if buy { t <= touch } else { t >= touch }) {
+        return Err(
+            "the market reached the take profit since the proposal; order aborted".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// The command an approved order proposal sends, checked against the feed's state now: the
+/// price drift since the proposal and, for a market bracket, the legs against the live touch.
+fn order_command(
+    p: &OrderProposal,
+    data: &lines_feed::store::ChartData,
+) -> Result<TradeCommand, String> {
+    let prod = data.product.clone();
+    let contract = data
+        .contract
+        .ok_or_else(|| format!("feed for '{}' has no resolved contract", p.symbol))?;
+    let now_px = ref_price_of(data)
+        .map(|px| prod.price.scale.to_f64(px))
+        .ok_or_else(|| format!("feed for '{}' has no price", p.symbol))?;
+    // Price-drift check (decision 0040 M2).
+    if let Some(ref_px) = p.reference_price {
+        let tick_f = prod.price.tick as f64 * prod.price.scale.num() as f64
+            / prod.price.scale.den().max(1) as f64;
+        if tick_f > 0.0 {
+            let drift_ticks = ((now_px - ref_px).abs() / tick_f).round() as u32;
+            if drift_ticks > p.max_drift_ticks {
+                return Err(format!(
+                    "price drifted {drift_ticks} ticks since proposal (max {}); order aborted",
+                    p.max_drift_ticks
+                ));
+            }
+        }
+    }
+    let side = if p.side == "buy" {
+        Side::Buy
+    } else {
+        Side::Sell
+    };
+    let qty = prod
+        .qty
+        .parse_decimal(&p.qty)
+        .map_err(|e| format!("invalid qty: {e}"))?;
+    let kind = match p.kind.as_str() {
+        "market" => OrderKind::Market,
+        "limit" => {
+            let units = prod
+                .price
+                .scale
+                .parse_decimal(p.price.as_deref().unwrap_or(""))
+                .map_err(|e| format!("invalid limit price: {e}"))?;
+            OrderKind::Limit {
+                price: Price(units),
+            }
+        }
+        "stop" => {
+            let units = prod
+                .price
+                .scale
+                .parse_decimal(p.stop_price.as_deref().unwrap_or(""))
+                .map_err(|e| format!("invalid stop price: {e}"))?;
+            OrderKind::Stop {
+                trigger: Price(units),
+            }
+        }
+        other => return Err(format!("unsupported order kind '{other}'")),
+    };
+    let leg = |v: &Option<String>| {
+        v.as_deref()
+            .map(|v| crate::order_intent::parse_price(v, &prod))
+            .transpose()
+    };
+    let (stop_loss, take_profit) = (leg(&p.stop_loss)?, leg(&p.take_profit)?);
+    let entry = OrderSpec {
+        account: AccountId::new(&p.account),
+        contract,
+        side,
+        qty,
+        kind,
+    };
+    if kind == OrderKind::Market {
+        check_market_legs(side, stop_loss, take_profit, touch_of(quote_of(data), side))?;
+    }
+    let command = if stop_loss.is_some() || take_profit.is_some() {
+        TradeCommand::PlaceBracket(lines_trading::BracketSpec {
+            entry,
+            take_profit,
+            stop_loss,
+        })
+    } else {
+        TradeCommand::PlaceOrder(entry)
+    };
+    Ok(command)
 }
 
 impl ActionProvider for AppActionProvider {
@@ -832,11 +964,7 @@ impl ActionProvider for AppActionProvider {
             let contract = data.contract.ok_or_else(|| {
                 format!("feed for '{}' has no resolved contract yet", args.symbol)
             })?;
-            let px = data
-                .last_trade
-                .or(data.bid)
-                .or(data.ask)
-                .map(|p| prod.price.scale.to_f64(p));
+            let px = ref_price_of(&data).map(|p| prod.price.scale.to_f64(p));
             (prod, contract, px)
         };
         {
@@ -895,14 +1023,7 @@ impl ActionProvider for AppActionProvider {
         // Bracket legs: exact prices on the product's tick grid, on the protective side of the
         // entry (a market entry's from the touch now), through the Commands menu's resolver.
         let (stop_loss, take_profit) = if args.stop_loss.is_some() || args.take_profit.is_some() {
-            let market = {
-                let data = store.read();
-                crate::order_intent::Market {
-                    bid: data.book.best_bid().map(|b| b.0).or(data.bid),
-                    ask: data.book.best_ask().map(|a| a.0).or(data.ask),
-                    last: data.last_trade,
-                }
-            };
+            let market = quote_of(&store.read());
             let intent = crate::order_intent::ParsedOrderIntent {
                 symbol: prod.symbol.to_owned(),
                 side: side.to_owned(),
@@ -1027,78 +1148,10 @@ impl ActionProvider for AppActionProvider {
         match proposal {
             ActionProposal::PlaceOrder(p) => {
                 let _ = self.verify_paper_account(&p.account)?;
-                let (now_px, prod, contract) = self
-                    .current_ref_price(&p.symbol)
+                let store = self
+                    .find_store(&p.symbol)
                     .ok_or_else(|| format!("feed for '{}' is no longer active", p.symbol))?;
-                // Price-drift check (decision 0040 M2).
-                if let Some(ref_px) = p.reference_price {
-                    let tick_f = prod.price.tick as f64 * prod.price.scale.num() as f64
-                        / prod.price.scale.den().max(1) as f64;
-                    if tick_f > 0.0 {
-                        let drift_ticks = ((now_px - ref_px).abs() / tick_f).round() as u32;
-                        if drift_ticks > p.max_drift_ticks {
-                            return Err(format!(
-                                "price drifted {drift_ticks} ticks since proposal (max {}); order aborted",
-                                p.max_drift_ticks
-                            ));
-                        }
-                    }
-                }
-                let side = if p.side == "buy" {
-                    Side::Buy
-                } else {
-                    Side::Sell
-                };
-                let qty = prod
-                    .qty
-                    .parse_decimal(&p.qty)
-                    .map_err(|e| format!("invalid qty: {e}"))?;
-                let kind = match p.kind.as_str() {
-                    "market" => OrderKind::Market,
-                    "limit" => {
-                        let units = prod
-                            .price
-                            .scale
-                            .parse_decimal(p.price.as_deref().unwrap_or(""))
-                            .map_err(|e| format!("invalid limit price: {e}"))?;
-                        OrderKind::Limit {
-                            price: Price(units),
-                        }
-                    }
-                    "stop" => {
-                        let units = prod
-                            .price
-                            .scale
-                            .parse_decimal(p.stop_price.as_deref().unwrap_or(""))
-                            .map_err(|e| format!("invalid stop price: {e}"))?;
-                        OrderKind::Stop {
-                            trigger: Price(units),
-                        }
-                    }
-                    other => return Err(format!("unsupported order kind '{other}'")),
-                };
-                let leg = |v: &Option<String>| {
-                    v.as_deref()
-                        .map(|v| crate::order_intent::parse_price(v, &prod))
-                        .transpose()
-                };
-                let (stop_loss, take_profit) = (leg(&p.stop_loss)?, leg(&p.take_profit)?);
-                let entry = OrderSpec {
-                    account: AccountId::new(&p.account),
-                    contract,
-                    side,
-                    qty,
-                    kind,
-                };
-                let command = if stop_loss.is_some() || take_profit.is_some() {
-                    TradeCommand::PlaceBracket(lines_trading::BracketSpec {
-                        entry,
-                        take_profit,
-                        stop_loss,
-                    })
-                } else {
-                    TradeCommand::PlaceOrder(entry)
-                };
+                let command = order_command(p, &store.read())?;
                 let cmd_id = self
                     .trading_handle
                     .submit(TradeSource::Agent(AgentId(1)), command);
@@ -1804,5 +1857,112 @@ mod tests {
             json!({ "symbol": "ESZ26", "max_consecutive_losses": 2 }),
         );
         assert_eq!(v["skipped"], 1);
+    }
+
+    fn es_data(
+        last: Option<i64>,
+        bid: Option<i64>,
+        ask: Option<i64>,
+    ) -> lines_feed::store::ChartData {
+        let es = catalog::get(catalog::ES).unwrap();
+        let z26 = ContractKey::monthly(es.id, 2026, lines_core::Month::new(12).unwrap());
+        let mut d = lines_feed::store::ChartData::new(
+            es,
+            Some(z26),
+            lines_core::Capabilities::default(),
+            "test",
+            60_000,
+            100,
+        );
+        d.last_trade = last.map(Price);
+        // Depth only: the book carries the touch, the store's own quote is empty.
+        if let Some(b) = bid {
+            d.book.set(BookSide::Bid, Price(b), lines_core::Qty(5), 1);
+        }
+        if let Some(a) = ask {
+            d.book.set(BookSide::Ask, Price(a), lines_core::Qty(5), 1);
+        }
+        d
+    }
+
+    fn market_proposal(side: &str, stop: Option<&str>, target: Option<&str>) -> OrderProposal {
+        OrderProposal {
+            account: "paper-1".into(),
+            account_badge: "PAPER".into(),
+            symbol: "ES".into(),
+            contract: "ESZ26".into(),
+            side: side.into(),
+            kind: "market".into(),
+            qty: "1".into(),
+            price: None,
+            stop_price: None,
+            stop_loss: stop.map(Into::into),
+            take_profit: target.map(Into::into),
+            reference_price: Some(6000.0),
+            // Wide: the legs are refused for the touch, not for the drift.
+            max_drift_ticks: 100,
+            ttl_secs: 60,
+        }
+    }
+
+    #[test]
+    fn a_market_bracket_is_refused_once_the_touch_reaches_a_leg() {
+        // Proposed at 6000.00 with a 4-tick stop and target; the market moves 5 ticks, within
+        // the drift limit, through the stop (a buy) or the target (a sell).
+        let moved = es_data(None, Some(599_875), Some(599_900));
+        let e = order_command(
+            &market_proposal("buy", Some("5999.00"), Some("6001.00")),
+            &moved,
+        )
+        .unwrap_err();
+        assert!(e.contains("stop loss"), "{e}");
+        let e = order_command(
+            &market_proposal("sell", Some("6001.00"), Some("5999.00")),
+            &moved,
+        )
+        .unwrap_err();
+        assert!(e.contains("take profit"), "{e}");
+        let up = es_data(None, Some(600_100), Some(600_125));
+        let e = order_command(&market_proposal("buy", None, Some("6001.00")), &up).unwrap_err();
+        assert!(e.contains("take profit"), "{e}");
+        let e = order_command(&market_proposal("sell", Some("6001.00"), None), &up).unwrap_err();
+        assert!(e.contains("stop loss"), "{e}");
+        // A touch exactly at the leg is reached.
+        let at = es_data(None, Some(599_875), Some(599_900));
+        assert!(order_command(&market_proposal("buy", Some("5999.00"), None), &at).is_err());
+
+        // Unmoved: one bracket.
+        let still = es_data(None, Some(600_000), Some(600_025));
+        match order_command(
+            &market_proposal("buy", Some("5999.00"), Some("6001.00")),
+            &still,
+        ) {
+            Ok(TradeCommand::PlaceBracket(b)) => {
+                assert_eq!(b.stop_loss, Some(Price(599_900)));
+                assert_eq!(b.take_profit, Some(Price(600_100)));
+            }
+            other => panic!("{other:?}"),
+        }
+        // No quote at all: the legs can't be checked.
+        let empty = es_data(None, None, None);
+        assert!(order_command(&market_proposal("buy", Some("5999.00"), None), &empty).is_err());
+    }
+
+    #[test]
+    fn the_reference_price_falls_back_to_the_book() {
+        // Depth alone (no last, no store quote): the drift is still checked.
+        let far = es_data(None, Some(601_000), Some(601_025));
+        assert_eq!(ref_price_of(&far), Some(Price(601_000)));
+        let mut p = market_proposal("buy", None, None);
+        p.max_drift_ticks = 8;
+        let e = order_command(&p, &far).unwrap_err();
+        assert!(e.contains("drifted"), "{e}");
+        // The last trade first when there is one.
+        let traded = es_data(Some(600_000), Some(601_000), Some(601_025));
+        assert_eq!(ref_price_of(&traded), Some(Price(600_000)));
+        assert!(matches!(
+            order_command(&p, &traded),
+            Ok(TradeCommand::PlaceOrder(_))
+        ));
     }
 }

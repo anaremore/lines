@@ -279,14 +279,7 @@ pub fn send(
     }
     let issued = Instant::now();
     let ticket = t.clone();
-    let build = move |ctx: &crate::dom_trade::EntryCtx| {
-        if ctx.contract != ticket.contract {
-            return Err(crate::dom_trade::Refusal(
-                "the pane shows another contract: type it again",
-            ));
-        }
-        Ok(ticket.command(ctx.account.clone()))
-    };
+    let build = move |ctx: &crate::dom_trade::EntryCtx| send_command(&ticket, ctx);
     let headline = t.headline();
     match target {
         Some(PaneHandle::Dom(d)) => d.update(cx, |v, cx| {
@@ -349,6 +342,24 @@ pub fn send(
     }
 }
 
+/// The command `t` sends from a pane whose entry context is `ctx`: on the pane's contract
+/// only, and a stop or target only on an order that opens or adds (as Enter refuses them on
+/// a reducing one: a bracket's legs on a reducing order would outlive the position).
+pub fn send_command(
+    t: &Ticket,
+    ctx: &crate::dom_trade::EntryCtx,
+) -> Result<lines_trading::Command, crate::dom_trade::Refusal> {
+    if ctx.contract != t.contract {
+        return Err(crate::dom_trade::Refusal(
+            "the pane shows another contract: type it again",
+        ));
+    }
+    if t.has_legs() && !crate::dom_trade::opens_or_adds(t.side, ctx.position) {
+        return Err(crate::dom_trade::Refusal(crate::chart_trade::TYPED_REDUCES));
+    }
+    Ok(t.command(ctx.account.clone()))
+}
+
 /// Held (the cross-source check asks for a second press: Ctrl+Enter again, soon, sends the
 /// same order) or refused before it was sent.
 fn not_sent(outcome: &crate::trading::SubmitOutcome) -> String {
@@ -361,9 +372,71 @@ fn not_sent(outcome: &crate::trading::SubmitOutcome) -> String {
     }
 }
 
+// ---- focus ---------------------------------------------------------------------------------
+
+/// Whether Enter acts on the ticket card: there is one, and it has the focus (or there are no
+/// command rows to have it). Otherwise Enter runs the selected command row.
+pub fn ticket_has_focus(has_ticket: bool, ticket_focused: bool, rows: usize) -> bool {
+    has_ticket && (ticket_focused || rows == 0)
+}
+
+/// â†‘ (`down` false) or â†“ in the palette. With a ticket the card is one more stop before the
+/// first row (â†“ from the card goes to row 0, â†‘ from row 0 back to the card, and the ends
+/// wrap through it); without one the rows wrap as before.
+pub fn palette_step(
+    has_ticket: bool,
+    ticket_focused: &mut bool,
+    selected: &mut usize,
+    rows: usize,
+    down: bool,
+) {
+    if !has_ticket {
+        *ticket_focused = false;
+        let n = rows.max(1);
+        *selected = if down {
+            (*selected + 1) % n
+        } else {
+            (*selected + n - 1) % n
+        };
+        return;
+    }
+    if rows == 0 {
+        *ticket_focused = true;
+        return;
+    }
+    match (*ticket_focused, down) {
+        (true, true) => {
+            *ticket_focused = false;
+            *selected = 0;
+        }
+        (true, false) => {
+            *ticket_focused = false;
+            *selected = rows - 1;
+        }
+        (false, true) if *selected + 1 >= rows => *ticket_focused = true,
+        (false, true) => *selected += 1,
+        (false, false) if *selected == 0 => *ticket_focused = true,
+        (false, false) => *selected -= 1,
+    }
+}
+
 // ---- the card ------------------------------------------------------------------------------
 
+/// The keys that stage the ticket, as caps: `Enter`.
+pub fn stage_keys(mac: bool) -> Vec<String> {
+    vec![crate::keymap::key_name("enter", mac)]
+}
+
+/// The keys that send it: `Ctrl` `Enter`, or `âŒ˜` `Enter` on macOS.
+pub fn send_keys(mac: bool) -> Vec<String> {
+    vec![
+        if mac { "\u{2318}" } else { "Ctrl" }.to_owned(),
+        crate::keymap::key_name("enter", mac),
+    ]
+}
+
 /// The card above the commands: the order on its product's grid, or why it isn't one.
+/// `focused`: Enter acts on the card (not on a command row): an accent edge marks it.
 #[allow(clippy::too_many_arguments)]
 pub fn card(
     typed: &TypedOrder,
@@ -371,6 +444,7 @@ pub fn card(
     target: &Target,
     ai: &AiAsk,
     ai_on: bool,
+    focused: bool,
     mode: crate::pnl::PnlDisplay,
     t: &Theme,
     on_stage: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
@@ -384,7 +458,19 @@ pub fn card(
             .whitespace_nowrap()
             .child(s)
     };
-    let mut body = div().flex().flex_col().gap_1().px_3().py_2();
+    // The focus edge: always 2 px wide (transparent when not focused) so nothing shifts.
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .border_l_2()
+        .border_color(if focused {
+            t.accent
+        } else {
+            gpui::transparent_black()
+        });
     let head = div()
         .flex()
         .flex_row()
@@ -514,9 +600,15 @@ pub fn card(
             ),
         );
     }
-    let button = |id: &'static str, label: &'static str, primary: bool| {
+    let mac = cfg!(target_os = "macos");
+    let button = |id: &'static str, label: &'static str, keys: Vec<String>, primary: bool| {
+        let hover = t.element_hover;
         div()
             .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
             .px_2()
             .py(crate::zoom::ui(2.0))
             .rounded_sm()
@@ -525,37 +617,137 @@ pub fn card(
             .text_color(t.text_main)
             .whitespace_nowrap()
             .cursor_pointer()
-            .hover(|s| s.bg(t.ghost_hover))
+            .hover(move |s| s.bg(hover))
             .child(label)
+            .children(crate::keycap::caps_of(&keys, t))
     };
     let stageable = tk.kind != OrderKind::Market;
-    body = body.child(
-        div()
-            .flex()
-            .flex_row()
-            .justify_end()
-            .gap_2()
-            .pt_1()
-            .when(stageable, |d| {
-                d.child(
-                    button("ticket-stage", "Stage on chart \u{23ce}", true).on_mouse_down(
+    body =
+        body.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap_2()
+                .pt_1()
+                .when(stageable, |d| {
+                    d.child(
+                        button("ticket-stage", "Stage on chart", stage_keys(mac), true)
+                            .on_mouse_down(MouseButton::Left, move |e, w, cx| {
+                                cx.stop_propagation();
+                                on_stage(e, w, cx);
+                            }),
+                    )
+                })
+                .child(
+                    button("ticket-send", "Send order", send_keys(mac), !stageable).on_mouse_down(
                         MouseButton::Left,
                         move |e, w, cx| {
                             cx.stop_propagation();
-                            on_stage(e, w, cx);
+                            on_send(e, w, cx);
                         },
                     ),
-                )
-            })
-            .child(
-                button("ticket-send", "Send order Ctrl+\u{23ce}", !stageable).on_mouse_down(
-                    MouseButton::Left,
-                    move |e, w, cx| {
-                        cx.stop_propagation();
-                        on_send(e, w, cx);
-                    },
                 ),
-            ),
-    );
+        );
     div().border_b_1().border_color(t.axis_line).child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::order_intent::{Reflex, parse};
+    use lines_core::Month;
+    use lines_trading::{AccountId, Command};
+
+    fn ticket(text: &str) -> Ticket {
+        let Reflex::Parsed(i) = parse(text) else {
+            panic!("{text}");
+        };
+        let p = lines_feed::catalog::by_symbol("MES").unwrap();
+        let k = ContractKey::monthly(p.id, 2026, Month::new(12).unwrap());
+        resolve(&i, &p, k, Market::default()).unwrap()
+    }
+
+    fn ctx(t: &Ticket, position: i64) -> crate::dom_trade::EntryCtx {
+        crate::dom_trade::EntryCtx {
+            account: AccountId::new("paper-1"),
+            contract: t.contract,
+            qty: t.qty,
+            position,
+            bracket: None,
+            tick: t.product.price.tick,
+            best_bid: None,
+            best_ask: None,
+            last: None,
+        }
+    }
+
+    #[test]
+    fn send_refuses_legs_on_a_reducing_order() {
+        // LONG 5: a sell with a bracket reduces, so Ctrl+Enter refuses it as Enter does.
+        let t = ticket("sell 2 MES at 7710 10pt bracket");
+        assert_eq!(
+            send_command(&t, &ctx(&t, 5)),
+            Err(crate::dom_trade::Refusal(crate::chart_trade::TYPED_REDUCES))
+        );
+        // Flat or short: it opens or adds, and goes as one bracket.
+        for pos in [0, -3] {
+            assert!(matches!(
+                send_command(&t, &ctx(&t, pos)),
+                Ok(Command::PlaceBracket(_))
+            ));
+        }
+        // No legs: a plain reducing order is fine.
+        let plain = ticket("sell 2 MES at 7710");
+        assert!(matches!(
+            send_command(&plain, &ctx(&plain, 5)),
+            Ok(Command::PlaceOrder(_))
+        ));
+    }
+
+    #[test]
+    fn send_refuses_another_contract() {
+        let t = ticket("buy 1 MES at 7700");
+        let mut c = ctx(&t, 0);
+        c.contract = ContractKey::monthly(t.product.id, 2027, Month::new(3).unwrap());
+        assert!(send_command(&t, &c).is_err());
+    }
+
+    #[test]
+    fn the_ticket_and_the_rows_take_the_focus_in_turn() {
+        let (mut focus, mut sel) = (true, 0);
+        // The card first: Enter acts on it.
+        assert!(ticket_has_focus(true, focus, 3));
+        palette_step(true, &mut focus, &mut sel, 3, true);
+        assert_eq!((focus, sel), (false, 0));
+        assert!(!ticket_has_focus(true, focus, 3), "row 0 runs its command");
+        palette_step(true, &mut focus, &mut sel, 3, true);
+        palette_step(true, &mut focus, &mut sel, 3, true);
+        assert_eq!((focus, sel), (false, 2));
+        // Past the last row: back to the card.
+        palette_step(true, &mut focus, &mut sel, 3, true);
+        assert!(focus);
+        // â†‘ from the card: the last row; â†‘ from row 0: the card.
+        palette_step(true, &mut focus, &mut sel, 3, false);
+        assert_eq!((focus, sel), (false, 2));
+        sel = 0;
+        palette_step(true, &mut focus, &mut sel, 3, false);
+        assert!(focus);
+        // No rows: the card keeps the focus, and Enter acts on it whatever the flag says.
+        palette_step(true, &mut focus, &mut sel, 0, true);
+        assert!(focus);
+        assert!(ticket_has_focus(true, false, 0));
+        // No ticket: rows wrap and the card never has the focus.
+        let (mut focus, mut sel) = (true, 0);
+        palette_step(false, &mut focus, &mut sel, 3, false);
+        assert_eq!((focus, sel), (false, 2));
+        assert!(!ticket_has_focus(false, true, 3));
+    }
+
+    #[test]
+    fn the_send_key_is_the_platforms_secondary() {
+        assert_eq!(send_keys(false), ["Ctrl", "Enter"]);
+        assert_eq!(send_keys(true), ["\u{2318}", "Enter"]);
+        assert_eq!(stage_keys(false), ["Enter"]);
+    }
 }

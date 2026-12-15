@@ -82,17 +82,22 @@ pub fn config(
     Some(check_loopback(&url).map(|()| LocalAiConfig { url, model }))
 }
 
-/// `http://` to `127.0.0.1`, `localhost` or `[::1]` (any port, any path), nothing else: no
-/// user info, no other host, no https (a loopback model has no certificate).
+/// `http://` to `127.0.0.1`, `localhost` or `[::1]` (a port 1â€“65535, any plain path),
+/// nothing else: no user info, no query or fragment, no backslash, no space or control byte
+/// (each can make a client read another host than this check did), no other host, no https
+/// (a loopback model has no certificate).
 pub fn check_loopback(url: &str) -> Result<(), String> {
     let refuse = || Err(format!("{url}: only http://127.0.0.1, localhost or [::1]"));
     let Some(rest) = url.strip_prefix("http://") else {
         return refuse();
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
+    if rest
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'@' | b'\\' | b'?' | b'#'))
+    {
         return refuse();
     }
+    let authority = rest.split('/').next().unwrap_or("");
     let host = if let Some(v6) = authority.strip_prefix('[') {
         match v6.split_once(']') {
             Some((h, port)) if port.is_empty() || port_ok(port) => format!("[{h}]"),
@@ -116,8 +121,9 @@ pub fn check_loopback(url: &str) -> Result<(), String> {
 }
 
 fn port_ok(p: &str) -> bool {
-    p.strip_prefix(':')
-        .is_some_and(|n| !n.is_empty() && n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit()))
+    p.strip_prefix(':').is_some_and(|n| {
+        n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u16>().is_ok_and(|p| p > 0)
+    })
 }
 
 const SYSTEM: &str = "You turn one futures order typed by a trader into JSON. Reply with one \
@@ -231,6 +237,8 @@ mod tests {
             "http://localhost:8080/v1/chat/completions",
             "http://LOCALHOST/v1",
             "http://[::1]:11434/v1/chat/completions",
+            "http://127.0.0.1:65535/v1",
+            "http://127.0.0.1:1",
         ] {
             assert_eq!(check_loopback(ok), Ok(()), "{ok}");
         }
@@ -244,6 +252,20 @@ mod tests {
             "http://[::2]/v1",
             "http://127.0.0.1:abc/v1",
             "ftp://127.0.0.1/",
+            "http://127.0.0.1:11434/v1?x=1",
+            "http://127.0.0.1:11434/v1#frag",
+            "http://127.0.0.1:11434/v1\\foo",
+            "http://127.0.0.1?@evil.com",
+            "http://127.0.0.1\\@evil.com/v1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:99999/v1",
+            "http://127.0.0.1:65536/v1",
+            "http://127.0.0.1:/v1",
+            "http://[::1]:0/v1",
+            "http://127.0.0.1:11434/v1 x",
+            "http://127.0.0.1:11434/v1\tx",
+            "http://127.0.0.1:11434/v1\nx",
+            "http://127.0.0.1:11434/v1\u{7f}",
         ] {
             assert!(check_loopback(bad).is_err(), "{bad}");
         }

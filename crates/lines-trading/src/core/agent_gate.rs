@@ -120,6 +120,33 @@ fn check_bracket_sides(b: &BracketSpec) -> Result<(), Reject> {
     Ok(())
 }
 
+/// A market bracket's legs against the live `mark`: a buy's stop below it and target above
+/// it, a sell's the reverse (whichever legs are present).
+fn check_legs_against(b: &BracketSpec, mark: Price) -> Result<(), Reject> {
+    let buy = b.entry.side == Side::Buy;
+    let stop_ok = b
+        .stop_loss
+        .is_none_or(|s| if buy { s < mark } else { s > mark });
+    let target_ok = b
+        .take_profit
+        .is_none_or(|t| if buy { t > mark } else { t < mark });
+    if !stop_ok {
+        return Err(deny(format!(
+            "bracket stop loss must be {} the live market for a market {}",
+            if buy { "below" } else { "above" },
+            if buy { "buy" } else { "sell" }
+        )));
+    }
+    if !target_ok {
+        return Err(deny(format!(
+            "bracket take profit must be {} the live market for a market {}",
+            if buy { "above" } else { "below" },
+            if buy { "buy" } else { "sell" }
+        )));
+    }
+    Ok(())
+}
+
 impl TradingCore {
     /// Current fail-closed agent limits.
     pub fn agent_limits(&self) -> &AgentLimits {
@@ -276,6 +303,13 @@ impl TradingCore {
             }
             Command::PlaceBracket(b) => {
                 check_bracket_sides(b)?;
+                // A market entry fills near the live mark: each leg must sit strictly on its
+                // protective side of it, or a leg the market already passed fills at once.
+                if b.entry.kind == OrderKind::Market
+                    && let Some(mark) = self.marks.get(&b.entry.contract).and_then(|m| m.price())
+                {
+                    check_legs_against(b, mark)?;
+                }
                 self.check_agent_rate(now, false)?;
                 self.check_agent_order(account, &b.entry)?;
             }

@@ -5302,6 +5302,17 @@ impl ChartView {
         p: crate::chart_trade::TypedStage,
         cx: &mut Context<Self>,
     ) -> Result<bool, String> {
+        // What switching the symbol can't fix is refused first: a chart that can't take the
+        // order keeps its symbol.
+        if crate::trading::Trading::try_global(cx).is_none() {
+            return Err("trading is not running".to_owned());
+        }
+        if self.trade.account.is_none() {
+            return Err("no account".to_owned());
+        }
+        if let Some(why) = crate::trade_bar::read_only(self, cx) {
+            return Err(why);
+        }
         if self.instrument.id != p.product {
             let target = lines_feed::catalog::Target::Product(p.product);
             self.switch_to(target, cx).map_err(|e| format!("{e:#}"))?;
