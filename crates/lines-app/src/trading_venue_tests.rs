@@ -14,7 +14,7 @@ use lines_feed::catalog;
 use lines_feed::registry::FeedRegistry;
 use lines_trading::broker::{BrokerAccount, BrokerPosition};
 use lines_trading::extension::{
-    AccountKind, AccountSource, BrokerExtension, ExtensionAccount, VenueStatus,
+    AccountKind, AccountSource, BrokerExtension, ExtensionAccount, VenueContract, VenueStatus,
 };
 use lines_trading::order::Role;
 use lines_trading::position::{Lot, Position};
@@ -36,6 +36,8 @@ struct Venue {
     snapshot: BrokerSnapshot,
     pending: VecDeque<BrokerEvent>,
     rev: u64,
+    /// The venue's own contract definitions (`AccountSource::contracts`).
+    contracts: Vec<VenueContract>,
 }
 
 struct Shared {
@@ -51,6 +53,9 @@ impl AccountSource for Accounts {
     }
     fn revision(&self) -> u64 {
         self.0.v.lock().unwrap().rev
+    }
+    fn contracts(&self) -> Vec<VenueContract> {
+        self.0.v.lock().unwrap().contracts.clone()
     }
     fn status(&self) -> Option<VenueStatus> {
         Some(VenueStatus {
@@ -1195,4 +1200,575 @@ fn a_member_not_listed_now_is_kept_and_refused_alone() {
     );
     assert!(results[1].result.is_ok(), "paper placed");
     assert!(s.result(id).unwrap().is_ok());
+}
+
+/// A tradable live venue account, long 2 ES with a working sell limit at 6010.00, and the venue's
+/// contract definitions `contracts`.
+fn tradable_venue(contracts: Vec<VenueContract>) -> (Arc<Shared>, Trading, AccountId) {
+    let live = AccountId::new("venue-live");
+    let mut order = venue_order();
+    order.account = live.clone();
+    let mut long2 = Position::default();
+    long2.lots.push_back(Lot {
+        price: 600000,
+        qty: 2,
+    });
+    let shared = Arc::new(Shared {
+        v: Mutex::new(Venue {
+            accounts: vec![ExtensionAccount {
+                id: live.clone(),
+                label: "Venue 01".into(),
+                kind: AccountKind::Live,
+                tradable: Ok(()),
+            }],
+            snapshot: BrokerSnapshot {
+                accounts: vec![BrokerAccount {
+                    id: live.clone(),
+                    balance: Money::whole(50_000),
+                    positions: vec![BrokerPosition {
+                        contract: es(),
+                        position: long2,
+                    }],
+                    orders: vec![order],
+                }],
+            },
+            rev: 1,
+            contracts,
+            ..Default::default()
+        }),
+        requests: AtomicUsize::new(0),
+    });
+    let t = start(&shared);
+    assert!(
+        until(&t, |t| t.account(&live).is_some()
+            && t.cache.read().open_orders(&live, es()).count() == 1),
+        "the venue's account and order arrive"
+    );
+    (shared, t, live)
+}
+
+fn limit(account: &AccountId, side: Side, price: i64) -> TradeCommand {
+    TradeCommand::PlaceOrder(OrderSpec {
+        account: account.clone(),
+        contract: es(),
+        side,
+        qty: Qty(1),
+        kind: OrderKind::Limit {
+            price: Price(price),
+        },
+    })
+}
+
+/// Decision 0042 §3 (0024 generalized): a venue whose own definition of the contract disagrees
+/// blocks every new order on it with the reason, here, before anything is sent; Flatten and
+/// Cancel all still go. Paper is never checked.
+#[test]
+fn a_misaligned_venue_contract_blocks_entries_but_never_the_exits() {
+    let es_p = catalog::get(catalog::ES).unwrap();
+    let h27 = ContractKey::monthly(catalog::ES, 2027, Month::new(3).unwrap());
+    let (shared, t, live) = tradable_venue(vec![VenueContract {
+        routes: es(),
+        symbol: "ES".into(),
+        delivery: h27.delivery,
+        price_scale: es_p.price.scale,
+    }]);
+    assert!(until(&t, |t| t.alignment(&live, es()).is_err()));
+    assert_eq!(
+        t.alignment(&live, es()),
+        Err(crate::cross_source::MONTH_DIFFERS)
+    );
+    // A contract the venue didn't define: nothing to disagree with.
+    assert_eq!(t.alignment(&live, h27), Ok(()));
+    // Paper: never.
+    let paper = t.accounts().into_iter().find(|a| a.paper).unwrap().id;
+    assert_eq!(t.alignment(&paper, es()), Ok(()));
+
+    let before = shared.requests.load(Ordering::SeqCst);
+    let id = t.submit(Source::Dom, Instant::now(), limit(&live, Side::Buy, 599000));
+    assert!(t.cache.read().result(id).expect("refused at once").is_err());
+    let reverse = t.submit(
+        Source::Dom,
+        Instant::now(),
+        TradeCommand::Reverse {
+            account: live.clone(),
+            contract: es(),
+            take_profit: None,
+            stop_loss: None,
+        },
+    );
+    assert!(
+        t.cache
+            .read()
+            .result(reverse)
+            .expect("refused at once")
+            .is_err()
+    );
+    // A size increase is more exposure: refused too; a decrease isn't held here.
+    let order = t.cache.read().open_orders(&live, es()).next().unwrap().id;
+    let resize = |q| TradeCommand::ModifyOrder {
+        account: live.clone(),
+        order,
+        qty: Some(Qty(q)),
+        price: None,
+        move_bracket: false,
+    };
+    let grow = t.submit(Source::Dom, Instant::now(), resize(2));
+    assert!(
+        t.cache
+            .read()
+            .result(grow)
+            .expect("refused at once")
+            .is_err()
+    );
+    let flatten = t.submit(
+        Source::Dom,
+        Instant::now(),
+        TradeCommand::Flatten {
+            account: live.clone(),
+            contract: Some(es()),
+        },
+    );
+    let cancel_all = t.submit(
+        Source::Dom,
+        Instant::now(),
+        TradeCommand::CancelAll {
+            account: live.clone(),
+            contract: Some(es()),
+        },
+    );
+    t.settle();
+    {
+        let s = t.cache.read();
+        let flashes: Vec<_> = s.flashes(&live, Some(es()), Instant::now()).collect();
+        let misaligned = flashes
+            .iter()
+            .filter(|f| f.message == crate::cross_source::MONTH_DIFFERS)
+            .count();
+        assert_eq!(misaligned, 3, "{flashes:?}");
+        for exit in [flatten, cancel_all] {
+            if let Some(Err(r)) = s.result(exit) {
+                assert!(!r.message.starts_with("misaligned"), "{r:?}");
+            }
+        }
+    }
+    assert!(
+        shared.requests.load(Ordering::SeqCst) > before,
+        "Flatten and Cancel all reached the broker"
+    );
+
+    // The venue's definition corrected: entries go again.
+    {
+        let mut v = shared.v.lock().unwrap();
+        v.contracts[0].delivery = es().delivery;
+        v.rev += 1;
+    }
+    assert!(until(&t, |t| t.alignment(&live, es()).is_ok()));
+}
+
+/// Decision 0042 §3's price sanity: from a pane on another source, a limit far from the
+/// broker's last price (its newest fill, else its newest working order) waits for a second
+/// press of the same order (CONFIRM, never sent before it); a near one, the same source, the
+/// setting off, a market order and Flatten never wait.
+#[test]
+fn a_far_cross_source_price_waits_for_its_second_press() {
+    let (shared, t, live) = tradable_venue(Vec::new());
+    let cross = Some(super::PaneCheck {
+        cross_source: true,
+        max_ticks: 40,
+    });
+    let confirms = |t: &Trading| {
+        t.cache
+            .read()
+            .flashes(&live, Some(es()), Instant::now())
+            .filter(|f| f.kind == FlashKind::Confirm)
+            .count()
+    };
+    // The broker's last price is its working sell at 6010.00; 40 ticks (10.00) is fine.
+    let (near, _) = t.submit_checked(
+        Source::Dom,
+        Instant::now(),
+        limit(&live, Side::Buy, 600000),
+        cross,
+    );
+    t.settle();
+    assert_eq!(confirms(&t), 0);
+    assert!(
+        !matches!(t.cache.read().result(near), Some(Err(r)) if r.message.contains("ticks")),
+        "a near price is sent"
+    );
+    // 120 ticks away: held, nothing sent.
+    let sent = shared.requests.load(Ordering::SeqCst);
+    let far = limit(&live, Side::Buy, 598000);
+    let (first, _) = t.submit_checked(Source::Dom, Instant::now(), far.clone(), cross);
+    assert!(t.cache.read().result(first).expect("held at once").is_err());
+    assert_eq!(confirms(&t), 1);
+    {
+        let s = t.cache.read();
+        let f = s
+            .flashes(&live, Some(es()), Instant::now())
+            .find(|f| f.kind == FlashKind::Confirm)
+            .unwrap();
+        assert_eq!(
+            f.message,
+            "price is 120 ticks from the broker's last price: press again to send"
+        );
+        assert_eq!(FlashKind::Confirm.label(), "CONFIRM");
+    }
+    t.settle();
+    assert_eq!(
+        shared.requests.load(Ordering::SeqCst),
+        sent,
+        "nothing was sent"
+    );
+    // The second press of the same order sends it.
+    let (second, _) = t.submit_checked(Source::Dom, Instant::now(), far.clone(), cross);
+    t.settle();
+    assert_eq!(confirms(&t), 1, "no second question");
+    assert!(!matches!(
+        t.cache.read().result(second),
+        Some(Err(r)) if r.message.contains("press again")
+    ));
+    // Another order at the same price (the other side) is asked about again, never sent on
+    // the first one's second press.
+    let sell = limit(&live, Side::Sell, 598000);
+    let (other, _) = t.submit_checked(Source::Dom, Instant::now(), sell, cross);
+    assert!(t.cache.read().result(other).expect("held at once").is_err());
+    assert_eq!(confirms(&t), 2);
+    // Same source, the setting off, or no pane check: never held.
+    for check in [
+        Some(super::PaneCheck {
+            cross_source: false,
+            max_ticks: 40,
+        }),
+        Some(super::PaneCheck {
+            cross_source: true,
+            max_ticks: 0,
+        }),
+        None,
+    ] {
+        let (id, _) = t.submit_checked(
+            Source::Dom,
+            Instant::now(),
+            limit(&live, Side::Buy, 590000),
+            check,
+        );
+        t.settle();
+        assert!(!matches!(
+            t.cache.read().result(id),
+            Some(Err(r)) if r.message.contains("press again")
+        ));
+    }
+    assert_eq!(confirms(&t), 2);
+    // A drag far away asks to be dragged again.
+    let order = t.cache.read().open_orders(&live, es()).next().unwrap().id;
+    let modify = TradeCommand::ModifyOrder {
+        account: live.clone(),
+        order,
+        qty: None,
+        price: Some(Price(640000)),
+        move_bracket: false,
+    };
+    let (held, _) = t.submit_checked(Source::Dom, Instant::now(), modify, cross);
+    let r = t.cache.read().result(held).cloned();
+    assert!(
+        matches!(&r, Some(Err(e)) if e.message.contains("drag again")),
+        "{r:?}"
+    );
+    // Flatten is never held.
+    let (flatten, _) = t.submit_checked(
+        Source::Dom,
+        Instant::now(),
+        TradeCommand::Flatten {
+            account: live.clone(),
+            contract: Some(es()),
+        },
+        cross,
+    );
+    t.settle();
+    assert!(!matches!(
+        t.cache.read().result(flatten),
+        Some(Err(r)) if r.message.contains("again")
+    ));
+}
+
+fn cross() -> Option<super::PaneCheck> {
+    Some(super::PaneCheck {
+        cross_source: true,
+        max_ticks: 40,
+    })
+}
+
+fn spec(account: &AccountId, side: Side, kind: OrderKind) -> OrderSpec {
+    OrderSpec {
+        account: account.clone(),
+        contract: es(),
+        side,
+        qty: Qty(1),
+        kind,
+    }
+}
+
+/// The chart's orders held by price sanity (CONFIRM) come back to the chart as such, and send
+/// on their second press: a strip limit's pick, a right-click (menu) order, a staged bracket
+/// (Place) and an exit dragged off the position, each its own command. The chart's model
+/// arms a strip pick again and puts a staged order back, so the second press can happen.
+#[test]
+fn chart_orders_held_for_price_sanity_send_on_the_second_press() {
+    use super::SubmitOutcome;
+    use crate::chart_trade::{ChartTradeState, StripOrder};
+    let (shared, t, live) = tradable_venue(Vec::new());
+    // The broker's last price: its working sell at 6010.00; these are 440 ticks away.
+    let far = Price(590000);
+    let orders = [
+        // A strip limit pick or a right-click order.
+        (
+            "limit",
+            TradeCommand::PlaceOrder(spec(&live, Side::Buy, OrderKind::Limit { price: far })),
+            Some(StripOrder::BuyLimit),
+            false,
+        ),
+        // A staged order with its bracket (Place).
+        (
+            "staged",
+            TradeCommand::PlaceBracket(lines_trading::BracketSpec {
+                entry: spec(&live, Side::Buy, OrderKind::Limit { price: far }),
+                take_profit: Some(Price(591000)),
+                stop_loss: Some(Price(589000)),
+            }),
+            None,
+            true,
+        ),
+        // An exit dragged off the long position: a sell stop far below.
+        (
+            "exit",
+            TradeCommand::PlaceExit(spec(&live, Side::Sell, OrderKind::Stop { trigger: far })),
+            None,
+            false,
+        ),
+    ];
+    for (what, cmd, pick, staged) in orders {
+        let before = shared.requests.load(Ordering::SeqCst);
+        let (_, first) = t.submit_checked(Source::Chart, Instant::now(), cmd.clone(), cross());
+        let SubmitOutcome::Confirm(why) = &first else {
+            panic!("{what}: {first:?}");
+        };
+        assert!(why.contains("440 ticks"), "{what}: {why}");
+        assert_eq!(
+            first.flash_text().as_deref(),
+            Some(format!("CONFIRM: {why}").as_str()),
+            "{what}: the chart's flash leads with the word"
+        );
+        // The chart's model: the pick armed again (a staged order back on the chart:
+        // `chart_trade`'s `a_held_place_puts_the_staged_order_back`).
+        let mut ct = ChartTradeState::default();
+        ct.order_held(true, staged, pick);
+        assert_eq!(ct.strip_pick, pick, "{what}");
+        t.settle();
+        assert_eq!(
+            shared.requests.load(Ordering::SeqCst),
+            before,
+            "{what}: nothing sent"
+        );
+        let (_, second) = t.submit_checked(Source::Chart, Instant::now(), cmd, cross());
+        assert_eq!(
+            second,
+            SubmitOutcome::Sent,
+            "{what}: the second press sends"
+        );
+        t.settle();
+    }
+    // A DENIED never arms a pick again (a refusal isn't a question).
+    let mut ct = ChartTradeState::default();
+    ct.order_held(false, false, Some(StripOrder::SellLimit));
+    assert_eq!(ct.strip_pick, None);
+}
+
+/// An exit dragged off the position on a contract its venue defines otherwise is refused
+/// before sending (DENIED, with the reason), and the chart is told so.
+#[test]
+fn a_misaligned_chart_exit_is_denied_with_its_reason() {
+    use super::SubmitOutcome;
+    let es_p = catalog::get(catalog::ES).unwrap();
+    let h27 = ContractKey::monthly(catalog::ES, 2027, Month::new(3).unwrap());
+    let (_shared, t, live) = tradable_venue(vec![VenueContract {
+        routes: es(),
+        symbol: "ES".into(),
+        delivery: h27.delivery,
+        price_scale: es_p.price.scale,
+    }]);
+    assert!(until(&t, |t| t.alignment(&live, es()).is_err()));
+    let exit = TradeCommand::PlaceExit(spec(
+        &live,
+        Side::Sell,
+        OrderKind::Stop {
+            trigger: Price(599000),
+        },
+    ));
+    let (_, out) = t.submit_checked(Source::Chart, Instant::now(), exit, cross());
+    assert_eq!(
+        out,
+        SubmitOutcome::Denied(crate::cross_source::MONTH_DIFFERS.to_owned())
+    );
+    assert_eq!(
+        out.flash_text().as_deref(),
+        Some("DENIED: misaligned: broker's contract month differs")
+    );
+    // The DOM's narrow order cell: its short reason.
+    assert_eq!(
+        crate::dom_trade::short_reason(crate::cross_source::MONTH_DIFFERS),
+        "misalign"
+    );
+}
+
+/// A stop-limit is measured by its farthest price: a near trigger with a fat-fingered limit is
+/// held too.
+#[test]
+fn a_stop_limits_far_limit_is_held() {
+    use super::SubmitOutcome;
+    let (_shared, t, live) = tradable_venue(Vec::new());
+    let stop_limit = |limit| {
+        TradeCommand::PlaceOrder(spec(
+            &live,
+            Side::Buy,
+            OrderKind::StopLimit {
+                trigger: Price(601500),
+                limit: Price(limit),
+            },
+        ))
+    };
+    let (_, out) = t.submit_checked(Source::Dom, Instant::now(), stop_limit(620000), cross());
+    assert!(
+        matches!(&out, SubmitOutcome::Confirm(why) if why.contains("760 ticks")),
+        "{out:?}"
+    );
+    // Both near: sent (and the far one's question dropped with it).
+    let (_, out) = t.submit_checked(Source::Dom, Instant::now(), stop_limit(601750), cross());
+    assert_eq!(out, SubmitOutcome::Sent);
+}
+
+/// A price-sanity question ends when anything else is sent, or on Esc (`clear_sanity`): the
+/// far order's next press asks again, never sends.
+#[test]
+fn another_command_or_esc_drops_the_waiting_question() {
+    use super::SubmitOutcome;
+    let (_shared, t, live) = tradable_venue(Vec::new());
+    let waiting = |t: &Trading| t.sanity_arm.lock().unwrap().waiting();
+    let far = limit(&live, Side::Buy, 590000);
+    let ask = |t: &Trading| {
+        t.submit_checked(Source::Dom, Instant::now(), far.clone(), cross())
+            .1
+    };
+    assert!(matches!(ask(&t), SubmitOutcome::Confirm(_)));
+    assert!(waiting(&t));
+    // A near order sent: the question is gone.
+    let (_, near) = t.submit_checked(
+        Source::Dom,
+        Instant::now(),
+        limit(&live, Side::Buy, 600000),
+        cross(),
+    );
+    assert_eq!(near, SubmitOutcome::Sent);
+    assert!(!waiting(&t));
+    assert!(
+        matches!(ask(&t), SubmitOutcome::Confirm(_)),
+        "asked again, not sent"
+    );
+    // Esc.
+    t.clear_sanity();
+    assert!(!waiting(&t));
+    assert!(matches!(ask(&t), SubmitOutcome::Confirm(_)));
+    assert_eq!(ask(&t), SubmitOutcome::Sent, "its second press");
+}
+
+/// A drag held for its second drag (CONFIRM) leaves no ghost: a ghost on the held command
+/// would resolve as refused and say NOT SENT over the CONFIRM. Sent, the order and its legs
+/// get their ghosts.
+#[test]
+fn a_held_drag_leaves_no_ghost_over_its_confirm() {
+    use super::SubmitOutcome;
+    use crate::dom_trade::{GhostOutcome, drag_ghosts, ghost_outcome};
+    let (_shared, t, live) = tradable_venue(Vec::new());
+    let o = t
+        .cache
+        .read()
+        .open_orders(&live, es())
+        .next()
+        .unwrap()
+        .clone();
+    let from = Price(601000);
+    let to = Price(640000);
+    let (id, out) = t.submit_checked(
+        Source::Dom,
+        Instant::now(),
+        TradeCommand::ModifyOrder {
+            account: live.clone(),
+            order: o.id,
+            qty: None,
+            price: Some(to),
+            move_bracket: false,
+        },
+        cross(),
+    );
+    assert!(
+        matches!(&out, SubmitOutcome::Confirm(w) if w.contains("drag again")),
+        "{out:?}"
+    );
+    let legs = [Some((OrderId(9), Price(602000))), None];
+    assert!(drag_ghosts(&out, legs, o.id, from, to, id).is_empty());
+    // What a ghost would have said (the bug): refused, over the CONFIRM.
+    let sent = drag_ghosts(&SubmitOutcome::Sent, legs, o.id, from, to, id);
+    assert_eq!(sent.len(), 2, "the order and its leg");
+    let s = t.cache.read();
+    assert!(matches!(
+        ghost_outcome(&sent[0], s.order(o.id), s.result(id)),
+        GhostOutcome::Rejected(_)
+    ));
+    let refused = drag_ghosts(&SubmitOutcome::Denied("x".into()), legs, o.id, from, to, id);
+    assert!(refused.is_empty());
+}
+
+/// Contract alignment's "today" is the pane's: the wall clock live (a contract whose last
+/// print came before its roll still rolls on the roll date), the market time on a replay.
+#[test]
+fn alignment_today_is_the_wall_clock_live_and_market_time_on_replay() {
+    let (_shared, t, live) = tradable_venue(Vec::new());
+    let product = catalog::get(catalog::ES).unwrap();
+    let h20 = ContractKey::monthly(catalog::ES, 2020, Month::new(3).unwrap());
+    let store = lines_feed::store::ChartStore::new(
+        product.clone(),
+        Some(h20),
+        lines_core::Capabilities::default(),
+        "test",
+        60_000,
+        10,
+    );
+    // Its last print: early January 2020, when March 2020 was the front month.
+    store.read().market_time = UtcMillis::parse_iso("2020-01-02T15:00:00Z");
+    let on = |frozen| crate::trade_bar::misaligned_on(&t, &live, true, &product, frozen, &store);
+    assert_eq!(on(true), None, "replay: its own day");
+    assert_eq!(
+        on(false),
+        Some(crate::cross_source::NOT_FRONT),
+        "live: today, long past that roll"
+    );
+    // Pinned: never.
+    assert_eq!(
+        crate::trade_bar::misaligned_on(&t, &live, false, &product, false, &store),
+        None
+    );
+}
+
+/// A working order's size increase is refused as a new order would be (stale, misaligned);
+/// a decrease never is, and never asks.
+#[test]
+fn a_size_increase_needs_alignment_a_decrease_never() {
+    use crate::trade_bar::{FEED_STALE, grow_refusal};
+    let why = crate::cross_source::NOT_FRONT;
+    assert_eq!(grow_refusal(true, false, || Some(why)), Some(why));
+    assert_eq!(grow_refusal(true, true, || Some(why)), Some(FEED_STALE));
+    assert_eq!(grow_refusal(true, false, || None), None);
+    assert_eq!(
+        grow_refusal(false, true, || panic!("a decrease never asks")),
+        None
+    );
 }

@@ -675,6 +675,32 @@ pub fn leg_ghosts(
         })
 }
 
+/// The ghosts a dragged order (and its legs, `legs`) shows until the broker answers command
+/// `command`. None when `Trading::submit_checked` held it (CONFIRM: drag again) or refused it
+/// before sending (DENIED): its flash says so, and a ghost would resolve as refused and say
+/// NOT SENT over it.
+pub fn drag_ghosts(
+    outcome: &crate::trading::SubmitOutcome,
+    legs: [Option<(OrderId, Price)>; 2],
+    order: OrderId,
+    from: Price,
+    to: Price,
+    command: CommandId,
+) -> Vec<Ghost> {
+    if *outcome != crate::trading::SubmitOutcome::Sent {
+        return Vec::new();
+    }
+    std::iter::once(Ghost {
+        order,
+        price: to,
+        command,
+        qty: None,
+        leg: None,
+    })
+    .chain(leg_ghosts(legs, order, from, to, command))
+    .collect()
+}
+
 /// Why moving stop `o` to `to` is refused: a stop must stay on the far side of the market
 /// (a buy stop above the ask, a sell stop below the bid; the last trade without a book), or it
 /// triggers at once, as for a shift-click. `None` for other orders and allowed moves.
@@ -856,6 +882,15 @@ pub fn short_reason(message: &str) -> &str {
         ("order entry off", "entry off"),
         ("filled", "filled"),
     ];
+    // Cross-source holds (`crate::cross_source`), whose own words lead with a colon: never
+    // mistaken for a source's name ("CONFIRM: far", "DENIED: misalign").
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("ticks from the broker") {
+        return "far";
+    }
+    if lower.starts_with("misaligned") {
+        return "misalign";
+    }
     // A source's name leading the reason ("Broker: account report unreadable"): tag the
     // reason, not the name.
     if let Some((head, rest)) = message.split_once(": ")
@@ -866,7 +901,6 @@ pub fn short_reason(message: &str) -> &str {
     {
         return short_reason(rest);
     }
-    let lower = message.to_ascii_lowercase();
     for (needle, short) in KNOWN {
         if lower.contains(needle) {
             return short;
@@ -2037,6 +2071,23 @@ mod tests {
     #[test]
     fn a_source_prefix_isnt_the_tag() {
         assert_eq!(short_reason("Broker: market is closed"), "closed");
+        // Cross-source holds: their own words, never a source's name.
+        assert_eq!(
+            short_reason(&crate::cross_source::sanity_message(120, false)),
+            "far"
+        );
+        assert_eq!(
+            short_reason(&crate::cross_source::sanity_message(120, true)),
+            "far"
+        );
+        for why in [
+            crate::cross_source::PRODUCT_DIFFERS,
+            crate::cross_source::MONTH_DIFFERS,
+            crate::cross_source::SCALE_DIFFERS,
+            crate::cross_source::NOT_FRONT,
+        ] {
+            assert_eq!(short_reason(why), "misalign", "{why}");
+        }
         // Not a lone name: unchanged.
         assert_eq!(
             short_reason("still working: no answer to 3 cancels"),

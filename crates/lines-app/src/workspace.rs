@@ -1109,7 +1109,20 @@ impl WindowView {
         );
         match crate::trading::Trading::try_global(cx) {
             Some(t) if ok => {
-                let id = t.submit(lines_trading::Source::Chart, ev.issued, ev.command.clone());
+                // A broker account on another source's prices: price sanity (`cross_source`).
+                let check = crate::trade_bar::pane_check(chart.read(cx), cx);
+                let (id, outcome) = t.submit_checked(
+                    lines_trading::Source::Chart,
+                    ev.issued,
+                    ev.command.clone(),
+                    Some(check),
+                );
+                // Held for its second press (CONFIRM) or refused before it was sent (DENIED):
+                // the chart says so, and what was pressed can be pressed again.
+                if outcome != crate::trading::SubmitOutcome::Sent {
+                    chart.update(cx, |c, cx| c.order_held(&outcome, ev, cx));
+                    return;
+                }
                 // A group order: the chart says how it went for each member.
                 if let Some(act) = crate::trade_bar::group_act(&ev.command) {
                     chart.update(cx, |c, cx| {

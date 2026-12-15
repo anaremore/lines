@@ -56,6 +56,21 @@ pub struct VenueStatus {
     pub warning: Option<String>,
 }
 
+/// A contract as the venue itself defines it (decisions 0024 and 0042 §3): what an order for
+/// the Lines contract `routes` is sent as. Lines compares it with the pane's contract before
+/// any new order, so the venue's own product, delivery and price scale must agree exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VenueContract {
+    /// The Lines contract an order is routed as through this definition.
+    pub routes: lines_core::ContractKey,
+    /// The venue's product, as a Lines product symbol ("ES").
+    pub symbol: String,
+    /// The venue's delivery (year and month for a future).
+    pub delivery: lines_core::Delivery,
+    /// The venue's price scale for the contract.
+    pub price_scale: lines_core::PriceScale,
+}
+
 /// The accounts an extension offers right now (they can change while connected).
 pub trait AccountSource: Send + Sync {
     fn accounts(&self) -> Vec<ExtensionAccount>;
@@ -65,6 +80,13 @@ pub trait AccountSource: Send + Sync {
     /// The connection's state, if the venue has one to report.
     fn status(&self) -> Option<VenueStatus> {
         None
+    }
+    /// The venue's own definitions of the contracts it routes now ([`VenueContract`]), from
+    /// what it already sent: cheap, no I/O (the app reads it every 250 ms, never while
+    /// drawing). Empty (the default): not reported yet, and orders aren't held for alignment;
+    /// a reported definition that disagrees with the pane's contract blocks new orders on it.
+    fn contracts(&self) -> Vec<VenueContract> {
+        Vec::new()
     }
 }
 
@@ -114,6 +136,13 @@ pub trait BrokerExtension: Send + Sync {
     /// Logos and notices Lines must show for this broker ([`Attribution`]): read once at
     /// startup; shown while its venue reports it connected.
     fn attribution(&self) -> Option<Attribution> {
+        None
+    }
+    /// The data source this broker's own market data comes through: the name a pane's source
+    /// has in Lines ("mock", an extension source's name). `None` (the default): the broker
+    /// has no market data of its own, so every pane trading its accounts shows prices from
+    /// another source (decision 0018's persistent badge, with 0042 §3's price check).
+    fn data_source(&self) -> Option<&str> {
         None
     }
 }

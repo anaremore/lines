@@ -1747,6 +1747,46 @@ fn table() -> Vec<Setting> {
         ),
         with_default(
             s(
+                "trading.cross_source_ticks",
+                Sec::OrderEntry,
+                "Confirm broker orders far from its price",
+                "Prices from another source: ask again past these ticks.",
+                Scope::App,
+                Trading,
+                Number {
+                    min: 1,
+                    max: crate::cross_source::MAX_TICKS_LIMIT as i64,
+                    optional: true,
+                    unit: "ticks",
+                },
+                |p, _, _| {
+                    let n = p.app.cross_source_max_ticks();
+                    Value::Number((n > 0).then_some(i64::from(n)))
+                },
+                Some(|p, _, v| {
+                    let n = match v {
+                        Value::Number(n) => n,
+                        _ => return Err("expected a number"),
+                    };
+                    let n = check_number(
+                        Number {
+                            min: 1,
+                            max: crate::cross_source::MAX_TICKS_LIMIT as i64,
+                            optional: true,
+                            unit: "ticks",
+                        },
+                        n,
+                    )?
+                    .map_or(0, |n| n as u32);
+                    p.app.cross_source_max_ticks =
+                        (n != crate::cross_source::DEFAULT_MAX_TICKS).then_some(n);
+                    Ok(())
+                }),
+            ),
+            Value::Number(Some(i64::from(crate::cross_source::DEFAULT_MAX_TICKS))),
+        ),
+        with_default(
+            s(
                 "trading.disable_on_focus_loss",
                 Sec::OrderEntry,
                 "Disable trading when a DOM loses focus",
@@ -2740,7 +2780,8 @@ impl Setting {
 /// Whether changing setting `st` from `old` to `new` loosens trading risk (decision 0021:
 /// it needs an explicit yes): a guardrail made looser or removed (`g0` to `g1`, the
 /// account's guardrails before and after), an opt-in "disable trading" turned off, a larger
-/// default quantity, a paper account's largest order raised or removed.
+/// default quantity, a paper account's largest order raised or removed, cross-source price
+/// sanity raised or turned off.
 pub fn loosening(
     st: &Setting,
     old: &Value,
@@ -2758,6 +2799,12 @@ pub fn loosening(
         k if k.starts_with("trading.disable_") => {
             matches!((old, new), (Value::Bool(true), Value::Bool(false)))
         }
+        // Cross-source price sanity raised or turned off.
+        "trading.cross_source_ticks" => match (old, new) {
+            (Value::Number(Some(a)), Value::Number(Some(b))) => b > a,
+            (Value::Number(Some(_)), Value::Number(None)) => true,
+            _ => false,
+        },
         "trading.default_qty" => matches!(
             (old, new),
             (Value::Number(Some(a)), Value::Number(Some(b))) if b > a
@@ -3331,6 +3378,7 @@ const ORDER_ENTRY: &[Group] = &[
             line!("trading.pnl"),
             line!("trading.order_tags"),
             line!("trading.move_bracket"),
+            line!("trading.cross_source_ticks"),
         ],
     ),
     Group {
@@ -3849,6 +3897,7 @@ mod tests {
                 "charts.drawing_tools",
                 "charts.drawing_tools_dock",
                 "trading.move_bracket",
+                "trading.cross_source_ticks",
                 PROP_OVERRIDES_KEY,
                 // Settings › Accounts › Remove paper account (a command, nothing saved).
                 REMOVE_ACCOUNT_KEY,
@@ -4152,6 +4201,62 @@ mod tests {
             ..old.clone()
         };
         assert!(loosens(&old, &removed), "removing a limit loosens");
+    }
+
+    /// Cross-source price sanity's ticks: 40 by default and never saved at it; empty saves 0
+    /// (off); 1 to 500 taken, anything else refused; raising it or turning it off loosens
+    /// risk (asks for a yes), lowering it or turning it on doesn't.
+    #[test]
+    fn cross_source_ticks_save_bound_and_loosen() {
+        use crate::cross_source::{DEFAULT_MAX_TICKS, MAX_TICKS_LIMIT};
+        let st = by_key("trading.cross_source_ticks").unwrap();
+        let t = Target::default();
+        let f = Facts::default();
+        let mut p = Prefs::default();
+        let forty = Value::Number(Some(i64::from(DEFAULT_MAX_TICKS)));
+        assert_eq!(DEFAULT_MAX_TICKS, 40);
+        assert_eq!(st.scope, Scope::App);
+        assert_eq!(st.default.as_ref(), Some(&forty));
+        assert_eq!((st.get)(&p, &t, &f), forty);
+        let saved = |p: &Prefs| serde_json::to_value(&p.app).unwrap();
+        assert!(
+            saved(&p).get("cross_source_max_ticks").is_none(),
+            "the default isn't saved"
+        );
+        // Off: saved as 0, read back as empty.
+        st.apply(&mut p, &t, Value::Number(None)).unwrap();
+        assert_eq!(p.app.cross_source_max_ticks, Some(0));
+        assert_eq!(p.app.cross_source_max_ticks(), 0);
+        assert_eq!(saved(&p)["cross_source_max_ticks"], serde_json::json!(0));
+        assert_eq!((st.get)(&p, &t, &f), Value::Number(None));
+        // Back at the default: nothing saved again.
+        st.apply(&mut p, &t, forty.clone()).unwrap();
+        assert_eq!(p.app.cross_source_max_ticks, None);
+        // The bounds.
+        for n in [1, 80, i64::from(MAX_TICKS_LIMIT)] {
+            st.apply(&mut p, &t, Value::Number(Some(n))).unwrap();
+            assert_eq!(i64::from(p.app.cross_source_max_ticks()), n);
+            assert_eq!((st.get)(&p, &t, &f), Value::Number(Some(n)));
+        }
+        for n in [0, -1, i64::from(MAX_TICKS_LIMIT) + 1] {
+            assert!(st.apply(&mut p, &t, Value::Number(Some(n))).is_err(), "{n}");
+        }
+        assert_eq!(i64::from(p.app.cross_source_max_ticks()), 500, "kept");
+        // Loosening: raised or off asks; lowered or turned on doesn't.
+        let g = lines_trading::Guardrails::default();
+        let (eighty, twenty, off) = (
+            Value::Number(Some(80)),
+            Value::Number(Some(20)),
+            Value::Number(None),
+        );
+        assert!(loosening(st, &forty, &eighty, &g, &g));
+        assert!(loosening(st, &forty, &off, &g, &g));
+        assert!(!loosening(st, &forty, &twenty, &g, &g));
+        assert!(!loosening(st, &off, &forty, &g, &g));
+        assert!(!loosening(st, &forty, &forty, &g, &g));
+        // Its line in docs/settings.md.
+        let doc = include_str!("../../../docs/settings.md");
+        assert!(doc.contains(&format!("**{}**", st.name)), "documented");
     }
 
     /// The anti-tilt guardrails: on, longer or smaller is tighter; off, shorter or larger asks.

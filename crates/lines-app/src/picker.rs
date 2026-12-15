@@ -181,6 +181,12 @@ pub struct Settings {
     /// target with it (owner, 2026-11-12). Optional: absent is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_bracket: Option<bool>,
+    /// Settings › Order entry: a broker account's limit or stop from a pane on another source
+    /// than the broker's own, this many ticks from the broker's last price, waits for a second
+    /// press (decision 0042 §3, `crate::cross_source`). Optional: absent is
+    /// `cross_source::DEFAULT_MAX_TICKS`; 0 is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_source_max_ticks: Option<u32>,
     /// The app-wide UI zoom in percent (`crate::zoom::STEPS`). Optional: absent is 100 %.
     #[serde(
         default,
@@ -347,6 +353,12 @@ impl Settings {
     /// Whether dragging an unfilled entry moves its stop and target too (on unless set off).
     pub fn move_bracket(&self) -> bool {
         self.move_bracket.unwrap_or(true)
+    }
+
+    /// Price sanity's ticks for cross-source broker orders (0: off).
+    pub fn cross_source_max_ticks(&self) -> u32 {
+        self.cross_source_max_ticks
+            .unwrap_or(crate::cross_source::DEFAULT_MAX_TICKS)
     }
 
     /// Missing file: defaults, no report. A file that can't be used is backed up and reported

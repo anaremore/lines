@@ -884,12 +884,19 @@ impl crate::trade_bar::TradePane for ChartView {
         let (plan, Some(t)) = (plan, crate::trading::Trading::try_global(cx)) else {
             return;
         };
+        // More quantity is more exposure: refused as a new order would be (a stale feed, a
+        // misaligned contract); less never is.
+        let grow_refused = crate::trade_bar::grow_refusal(
+            plan.as_ref().is_ok_and(|p| p.grows),
+            self.store.stale_for().is_some(),
+            || crate::trade_bar::misaligned(self, cx),
+        );
         match plan {
             Err(why) => self.trade.flash(why),
             // More quantity is more exposure: only through a linked DOM's switch, like an order
             // from the strip. Each order's account and contract are the chart's.
-            Ok(p) if p.grows && self.store.stale_for().is_some() => {
-                self.trade.flash(crate::trade_bar::FEED_STALE);
+            Ok(_) if let Some(why) = grow_refused => {
+                self.trade.flash(why);
             }
             Ok(p) if p.grows => {
                 let (Some(account), Some(contract)) = (
@@ -903,6 +910,7 @@ impl crate::trade_bar::TradePane for ChartView {
                         command: leg.command,
                         refused: crate::chart_trade::ENABLE_TO_GROW,
                         staged: false,
+                        pick: None,
                         account: account.clone(),
                         contract,
                         link: self.common.link,
@@ -922,6 +930,12 @@ impl crate::trade_bar::TradePane for ChartView {
     }
     fn trade_unavailable(&self) -> bool {
         self.feed.unavailable.is_some()
+    }
+    fn trade_feed(&self) -> Option<&crate::feeds::PaneFeed> {
+        Some(&self.feed)
+    }
+    fn trade_frozen(&self) -> bool {
+        self.frozen
     }
 }
 
@@ -2444,6 +2458,12 @@ impl ChartView {
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        // Escape drops a price-sanity question (`cross_source`): the next press asks again.
+        if k.key == "escape"
+            && let Some(t) = crate::trading::Trading::try_global(cx)
+        {
+            t.clear_sanity();
+        }
         if !self.picker.is_open() && pane::unavailable_key(self, ev, cx) {
             return;
         }
@@ -5075,18 +5095,17 @@ impl ChartView {
             return;
         }
         {
-            let id = t.submit(lines_trading::Source::Chart, issued, cmd);
-            self.ct.ghosts.push(crate::dom_trade::Ghost {
-                order: o.id,
-                price: d.to,
-                command: id,
-                qty: None,
-                leg: None,
-            });
+            // A broker account on another source's prices: price sanity (`cross_source`).
+            let check = crate::trade_bar::pane_check(self, cx);
+            let (id, outcome) =
+                t.submit_checked(lines_trading::Source::Chart, issued, cmd, Some(check));
+            // Held for a second drag (CONFIRM) or refused before sending (DENIED): no ghost,
+            // whose refusal would say NOT SENT over it; the chart says which.
+            self.trade.held(&outcome);
             // Its legs move with it (the setting on): their ghosts too.
-            self.ct
-                .ghosts
-                .extend(crate::dom_trade::leg_ghosts(legs, o.id, from, d.to, id));
+            self.ct.ghosts.extend(crate::dom_trade::drag_ghosts(
+                &outcome, legs, o.id, from, d.to, id,
+            ));
         }
     }
 
@@ -5126,6 +5145,7 @@ impl ChartView {
                 refused: crate::chart_trade::ENABLE_TO_ADD,
                 staged: false,
                 resize: None,
+                pick: None,
                 account,
                 contract,
                 link: self.common.link,
@@ -5181,8 +5201,15 @@ impl ChartView {
         at: Option<Price>,
         cx: &mut Context<Self>,
     ) {
+        // A limit's pick: armed again if the order waits for its second press.
+        let pick = matches!(
+            o,
+            crate::chart_trade::StripOrder::BuyLimit | crate::chart_trade::StripOrder::SellLimit
+        )
+        .then_some(o);
         self.send_entry(
             false,
+            pick,
             |ctx| crate::chart_trade::strip_command(o, at, ctx),
             cx,
         );
@@ -5193,6 +5220,7 @@ impl ChartView {
     fn send_entry(
         &mut self,
         staged: bool,
+        pick: Option<crate::chart_trade::StripOrder>,
         build: impl FnOnce(
             &crate::dom_trade::EntryCtx,
         ) -> Result<lines_trading::Command, crate::dom_trade::Refusal>,
@@ -5226,6 +5254,7 @@ impl ChartView {
                             refused: ENABLE_TO_ORDER,
                             staged,
                             resize: None,
+                            pick,
                             // Who the linked DOM's switch must be for (a group: the group).
                             account: self.trade.switch_id().unwrap_or(ctx.account),
                             contract: ctx.contract,
@@ -5252,7 +5281,12 @@ impl ChartView {
         let Some(s) = self.ct.staged else {
             return;
         };
-        if self.send_entry(true, |ctx| crate::chart_trade::staged_command(&s, ctx), cx) {
+        if self.send_entry(
+            true,
+            None,
+            |ctx| crate::chart_trade::staged_command(&s, ctx),
+            cx,
+        ) {
             self.ct.placed();
         }
     }
@@ -9213,6 +9247,7 @@ impl ChartView {
                 } else {
                     self.send_entry(
                         false,
+                        None,
                         |ctx| crate::chart_trade::menu_command(o, offer, ctx),
                         cx,
                     );
@@ -10361,7 +10396,7 @@ impl ChartView {
                 &left,
                 word,
                 &chip_text,
-                acct.as_ref().map(|(n, p)| (n.as_str(), *p)),
+                acct.as_ref().map(crate::trade_bar::ChartAccount::header),
                 self.tf_menu,
                 &measure,
             )
@@ -10715,6 +10750,9 @@ pub struct ChartOrder {
     pub resize: Option<(lines_trading::OrderId, Price, lines_core::Qty)>,
     /// The chart's link group: the DOMs whose switch may send it.
     pub link: crate::layout::LinkGroup,
+    /// A strip limit's price pick that built it: held for a second press, the pick is armed
+    /// again so the second click on the plot can send it.
+    pub pick: Option<crate::chart_trade::StripOrder>,
     pub account: lines_trading::AccountId,
     pub contract: lines_core::ContractKey,
     pub issued: std::time::Instant,
@@ -10736,6 +10774,22 @@ impl ChartView {
             self.ct.place_refused();
         }
         self.trade.flash(why);
+        cx.notify();
+    }
+
+    /// `Trading::submit_checked` held the chart's order for its second press (CONFIRM: price
+    /// sanity) or refused it before sending (DENIED: contract alignment): the chart says so,
+    /// and what was pressed can be pressed again (a staged order back on the chart, a strip
+    /// limit's pick armed again; a drag or a menu order is simply done again).
+    pub fn order_held(
+        &mut self,
+        outcome: &crate::trading::SubmitOutcome,
+        ev: &ChartOrder,
+        cx: &mut Context<Self>,
+    ) {
+        let confirm = matches!(outcome, crate::trading::SubmitOutcome::Confirm(_));
+        self.ct.order_held(confirm, ev.staged, ev.pick);
+        self.trade.held(outcome);
         cx.notify();
     }
 

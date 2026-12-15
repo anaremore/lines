@@ -20,6 +20,7 @@ mod commands;
 mod connections;
 mod connections_view;
 mod console;
+mod cross_source;
 mod data_dir;
 #[cfg(feature = "screenshot")]
 mod demo_broker;

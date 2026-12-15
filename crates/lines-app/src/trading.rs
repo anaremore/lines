@@ -50,7 +50,9 @@ use lines_feed::FeedConfig;
 use lines_feed::registry::FeedRegistry;
 use lines_feed::store::ChartStore;
 use lines_trading::core::EXTERNAL_ORDER;
-use lines_trading::extension::{AccountKind, AccountSource, BrokerExtension, VenueStatus};
+use lines_trading::extension::{
+    AccountKind, AccountSource, BrokerExtension, VenueContract, VenueStatus,
+};
 use lines_trading::order::Order;
 use lines_trading::persist;
 use lines_trading::rules;
@@ -125,6 +127,8 @@ pub enum FlashKind {
     Rejected,
     /// Something the broker did that shouldn't happen (an overfill).
     Warning,
+    /// Held for a second press, never sent yet (cross-source price sanity).
+    Confirm,
 }
 
 impl FlashKind {
@@ -133,6 +137,7 @@ impl FlashKind {
             FlashKind::Denied => "DENIED",
             FlashKind::Rejected => "REJECTED",
             FlashKind::Warning => "WARNING",
+            FlashKind::Confirm => "CONFIRM",
         }
     }
 }
@@ -457,9 +462,14 @@ impl TradeState {
     /// A command refused before it was sent (a read-only account): its result and a DENIED
     /// flash, as if the core had refused it.
     fn deny(&mut self, id: CommandId, n: Note, message: String, now: Instant) {
+        self.deny_as(FlashKind::Denied, id, n, message, now);
+    }
+
+    /// [`TradeState::deny`], flashed as `kind` (a CONFIRM is refused the same way: unsent).
+    fn deny_as(&mut self, kind: FlashKind, id: CommandId, n: Note, message: String, now: Instant) {
         if !n.silent {
             self.flashes.push_back(Flash {
-                kind: FlashKind::Denied,
+                kind,
                 account: n.account,
                 contract: n.contract,
                 price: n.price,
@@ -1137,6 +1147,8 @@ pub struct Trading {
     pub source: String,
     /// A paper reset's first press, waiting for the second (`crate::paper_reset`).
     pub reset_arm: Mutex<Option<crate::paper_reset::Arm>>,
+    /// A cross-source order held by price sanity, waiting for its second press.
+    sanity_arm: Mutex<crate::cross_source::SanityArm>,
     /// The folder of the journal's trade snapshots (`None`: the journal has no file).
     pub shots_dir: Option<PathBuf>,
     /// The feeds panes trade from, for the journal's trade snapshots.
@@ -1160,6 +1172,10 @@ struct Venue {
     source: Arc<dyn AccountSource>,
     /// The source's status as the watcher last read it (the UI never calls the extension).
     status: Arc<RwLock<Option<VenueStatus>>>,
+    /// `BrokerExtension::data_source`: the source its own prices come through (`None`: none).
+    data_source: Option<String>,
+    /// `AccountSource::contracts` as the watcher last read it (contract alignment).
+    contracts: Arc<RwLock<Vec<VenueContract>>>,
     /// Its ids in the shared cache (see [`VenueIds`]).
     ids: Arc<Mutex<VenueIds>>,
     /// The panes' feeds into its core: it marks the venue's positions (open P&L).
@@ -1381,6 +1397,9 @@ fn venue_accounts(index: usize, source: &dyn AccountSource) -> Vec<AccountInfo> 
         .collect()
 }
 
+/// A venue's status as its watcher last read it.
+type VenueShown = Arc<RwLock<Option<VenueStatus>>>;
+
 /// Watch a venue: new accounts join its core, changes rebuild it from the broker, and the
 /// shared account list follows. Runs until `stop`. A request on `looks` makes it look at once
 /// and rebuild without waiting for `VENUE_REBUILD`; it's answered once the rebuild is sent.
@@ -1393,7 +1412,7 @@ fn venue_accounts(index: usize, source: &dyn AccountSource) -> Vec<AccountInfo> 
 fn spawn_watcher(
     index: usize,
     source: Arc<dyn AccountSource>,
-    status: Arc<RwLock<Option<VenueStatus>>>,
+    (status, contracts): (VenueShown, Arc<RwLock<Vec<VenueContract>>>),
     (handle, home): (TradingHandle, TradingHandle),
     accounts: Arc<RwLock<Vec<AccountInfo>>>,
     cache: Arc<TradeCache>,
@@ -1417,6 +1436,19 @@ fn spawn_watcher(
                 *status.write().unwrap_or_else(|e| e.into_inner()) = st;
                 if key != shown {
                     shown = key;
+                    cache.bump(None);
+                }
+                // The venue's contract definitions (alignment): read with its status.
+                let defs = source.contracts();
+                let defs_changed = {
+                    let mut held = contracts.write().unwrap_or_else(|e| e.into_inner());
+                    let changed = *held != defs;
+                    if changed {
+                        *held = defs;
+                    }
+                    changed
+                };
+                if defs_changed {
                     cache.bump(None);
                 }
                 let rev = source.revision();
@@ -1831,12 +1863,13 @@ impl Trading {
             );
             let source = ext.accounts();
             let status = Arc::new(RwLock::new(None));
+            let contracts = Arc::new(RwLock::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
             let (look, looks) = mpsc::channel();
             spawn_watcher(
                 venues.len(),
                 source.clone(),
-                status.clone(),
+                (status.clone(), contracts.clone()),
                 (vh.clone(), handle.clone()),
                 accounts.clone(),
                 cache.clone(),
@@ -1852,6 +1885,8 @@ impl Trading {
                 _service: Arc::new(service),
                 source,
                 status,
+                data_source: ext.data_source().map(str::to_owned),
+                contracts,
                 ids,
                 bridge: FeedBridge::new(registry.clone(), base.clone()),
                 notes: vnotes,
@@ -1891,6 +1926,7 @@ impl Trading {
             journal,
             source,
             reset_arm: Mutex::new(None),
+            sanity_arm: Mutex::default(),
             shots_dir,
             shot_stores,
             clock: setup.clock,
@@ -2029,6 +2065,136 @@ impl Trading {
         let v = self.venues.get(venue)?;
         let status = v.status.read().unwrap_or_else(|e| e.into_inner()).clone();
         Some((v.label.clone(), status))
+    }
+
+    /// A venue's own data source (`BrokerExtension::data_source`; `None`: it has none).
+    pub fn venue_source(&self, venue: usize) -> Option<&str> {
+        self.venues.get(venue)?.data_source.as_deref()
+    }
+
+    /// Whether a new order on `contract` agrees with the account's venue's own definition of
+    /// it (decision 0024, generalized by 0042 §3). Paper accounts, and a contract the venue
+    /// hasn't defined yet, always do.
+    pub fn alignment(
+        &self,
+        account: &AccountId,
+        contract: ContractKey,
+    ) -> Result<(), &'static str> {
+        let Some(v) = self
+            .account(account)
+            .and_then(|a| a.venue)
+            .and_then(|v| self.venues.get(v))
+        else {
+            return Ok(());
+        };
+        let defs = v.contracts.read().unwrap_or_else(|e| e.into_inner());
+        if defs.is_empty() {
+            return Ok(());
+        }
+        let Some(p) = lines_feed::catalog::get(contract.product) else {
+            return Ok(());
+        };
+        crate::cross_source::check_contract(&defs, contract, p.symbol, p.price.scale)
+    }
+
+    /// Why a venue account's command waits or is refused before it is sent: a new order on a
+    /// contract the venue defines otherwise (DENIED), or, from a pane on another source
+    /// (`check`), a price far from the broker's last one asking for its second press
+    /// (CONFIRM). Flatten, Cancel all and cancels are never held here.
+    fn held(
+        &self,
+        cmd: &TradeCommand,
+        info: &AccountInfo,
+        check: Option<PaneCheck>,
+    ) -> Option<(FlashKind, String)> {
+        info.venue?;
+        let opens = match cmd {
+            TradeCommand::PlaceOrder(o) | TradeCommand::PlaceExit(o) => Some(o.contract),
+            TradeCommand::PlaceBracket(b) => Some(b.entry.contract),
+            TradeCommand::Reverse { contract, .. } => Some(*contract),
+            TradeCommand::ArmTrigger(t) => Some(t.contract),
+            // A larger size is more exposure, like a new order.
+            TradeCommand::ModifyOrder {
+                order,
+                qty: Some(q),
+                ..
+            } => self
+                .cache
+                .read()
+                .order(*order)
+                .filter(|o| q.0 > o.qty.0)
+                .map(|o| o.contract),
+            _ => None,
+        };
+        if let Some(c) = opens
+            && let Err(why) = self.alignment(&info.id, c)
+        {
+            return Some((FlashKind::Denied, why.to_owned()));
+        }
+        let check = check.filter(|c| c.cross_source && c.max_ticks > 0)?;
+        // Every price the order carries (a stop-limit's trigger and its limit both).
+        let (contract, prices, order) = match cmd {
+            TradeCommand::PlaceOrder(o) | TradeCommand::PlaceExit(o) => {
+                (o.contract, both_prices(&o.kind), None)
+            }
+            TradeCommand::PlaceBracket(b) => (b.entry.contract, both_prices(&b.entry.kind), None),
+            TradeCommand::ModifyOrder {
+                order,
+                price: Some(p),
+                ..
+            } => (
+                self.cache.read().order(*order)?.contract,
+                [Some(*p), None],
+                Some(*order),
+            ),
+            _ => return None,
+        };
+        if matches!(contract.delivery, lines_core::Delivery::Option(_)) {
+            return None;
+        }
+        let tick = lines_feed::catalog::get(contract.product)?.price.tick;
+        let reference = {
+            let c = self.cache.read();
+            let fill = c
+                .fills()
+                .filter(|f| f.account == info.id && f.contract == contract)
+                .last()
+                .map(|f| f.price);
+            crate::cross_source::reference_price(
+                fill,
+                // Only what the broker has acknowledged: never an order Lines sent from the
+                // other source's prices that the broker hasn't spoken of yet.
+                c.all_open_orders()
+                    .filter(|o| o.account == info.id && o.contract == contract)
+                    .filter(|o| {
+                        matches!(
+                            o.state,
+                            lines_trading::OrderState::Working
+                                | lines_trading::OrderState::PartiallyFilled
+                        )
+                    })
+                    .map(|o| (o.id, first_price(&o.kind))),
+            )
+        }?;
+        let ticks = prices
+            .into_iter()
+            .flatten()
+            .map(|p| crate::cross_source::ticks_away(p, reference, tick))
+            .max()?;
+        if ticks <= u64::from(check.max_ticks) {
+            return None;
+        }
+        let sent = self
+            .sanity_arm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .press(cmd.clone(), Instant::now());
+        (!sent).then(|| {
+            (
+                FlashKind::Confirm,
+                crate::cross_source::sanity_message(ticks, order.is_some()),
+            )
+        })
     }
 
     /// How the paper core reads time (a replay's market clock, the wall clock live).
@@ -2203,15 +2369,31 @@ impl Trading {
     /// Send a command; returns at once. `issued`: the input event's time (the click).
     ///
     /// A command on a read-only account is refused here and never sent (DENIED, with the
-    /// account's reason): orders, modifies, cancels, and Flatten and Cancel All too.
+    /// account's reason): orders, modifies, cancels, and Flatten and Cancel All too. A venue
+    /// account's new order on a contract the venue defines otherwise is refused too.
     pub fn submit(&self, source: Source, issued: Instant, cmd: TradeCommand) -> CommandId {
+        self.submit_checked(source, issued, cmd, None).0
+    }
+
+    /// [`Trading::submit`] from a pane: `check` says whether its account trades on prices from
+    /// another source, for price sanity (`Trading::held`).
+    pub fn submit_checked(
+        &self,
+        source: Source,
+        issued: Instant,
+        cmd: TradeCommand,
+        check: Option<PaneCheck>,
+    ) -> (CommandId, SubmitOutcome) {
         // A group with members beyond the paper core: split by venue.
-        if let Some(id) = self.submit_group(source, issued, &cmd) {
-            return id;
+        if let Some(res) = self.submit_group(source, issued, &cmd, check) {
+            return res;
         }
         // Strategy controls name an instance, not an account: the paper core's (decision 0025).
         let Some(note) = note_for(&cmd) else {
-            return self.handle.submit_at(source, issued, cmd);
+            return (
+                self.handle.submit_at(source, issued, cmd),
+                SubmitOutcome::Sent,
+            );
         };
         let info = self.account(&note.account);
         let reason = match &info {
@@ -2219,14 +2401,29 @@ impl Trading {
             None => (!self.venues.is_empty()).then(|| NOT_LISTED.to_owned()),
         };
         if let Some(reason) = reason {
-            // Ids from the top of the range: never one the core hands out.
-            let n = self.local_ids.fetch_add(1, Ordering::Relaxed);
-            let id = CommandId(u64::MAX - n);
+            let id = self.local_id();
             let account = note.account.clone();
-            self.cache.read().deny(id, note, reason, Instant::now());
+            self.cache
+                .read()
+                .deny(id, note, reason.clone(), Instant::now());
             self.cache.bump(Some(&account));
-            return id;
+            return (id, SubmitOutcome::Denied(reason));
         }
+        if let Some((kind, why)) = info.as_ref().and_then(|a| self.held(&cmd, a, check)) {
+            let id = self.local_id();
+            let account = note.account.clone();
+            self.cache
+                .read()
+                .deny_as(kind, id, note, why.clone(), Instant::now());
+            self.cache.bump(Some(&account));
+            let outcome = match kind {
+                FlashKind::Confirm => SubmitOutcome::Confirm(why),
+                _ => SubmitOutcome::Denied(why),
+            };
+            return (id, outcome);
+        }
+        // Anything else sent: a price-sanity question still waiting no longer applies.
+        self.clear_sanity();
         // The pump pairs the note with the answer whichever arrives first.
         if let Some(v) = info.and_then(|a| a.venue).and_then(|v| self.venues.get(v)) {
             let (cmd, tag) = {
@@ -2235,11 +2432,11 @@ impl Trading {
             };
             let id = v.handle.submit_at(source, issued, cmd);
             let _ = v.notes.send((id, note));
-            return venue_command(tag, id);
+            return (venue_command(tag, id), SubmitOutcome::Sent);
         }
         let id = self.handle.submit_at(source, issued, cmd);
         let _ = self.notes.send((id, note));
-        id
+        (id, SubmitOutcome::Sent)
     }
 
     /// An id for a command refused (or split) here, never one a core hands out: from the top
@@ -2250,16 +2447,17 @@ impl Trading {
 
     /// A group Place, Cancel All or Flatten whose group has a member that isn't a paper
     /// account (a venue's, listed or not): split by venue (docs/briefs/copier.md B1). Each
-    /// core gets its own members' part; a member refused here (read-only, not listed, a size
-    /// that isn't whole) never reaches one. The parts' answers merge into one under the id
-    /// returned (`group_fanout`). `None`: not such a command, sent as before (a paper-only
+    /// core gets its own members' part; a member refused here (read-only, not listed, misaligned,
+    /// or a size that isn't whole) never reaches one. The parts' answers merge into one under the
+    /// id returned (`group_fanout`). `None`: not such a command, sent as before (a paper-only
     /// group, or one the cache doesn't know: the paper core answers).
     fn submit_group(
         &self,
         source: Source,
         issued: Instant,
         cmd: &TradeCommand,
-    ) -> Option<CommandId> {
+        check: Option<PaneCheck>,
+    ) -> Option<(CommandId, SubmitOutcome)> {
         enum Act<'a> {
             Place(&'a lines_trading::GroupOrder),
             CancelAll(Option<ContractKey>),
@@ -2309,9 +2507,8 @@ impl Trading {
             );
             drop(s);
             self.cache.bump(None);
-            return Some(id);
+            return Some((id, SubmitOutcome::Sent));
         }
-        let origin = self.local_id();
         // Each member: refused here, or its core's (`None`: paper) with its size.
         /// A member's core (`None`: paper) and size, or why it is refused here.
         type Decided = Result<(Option<usize>, Qty), Reject>;
@@ -2329,15 +2526,84 @@ impl Trading {
             let d = match (why, a) {
                 (Some(why), _) => Err(Reject::new(RejectCode::Invalid, why)),
                 (None, Some(a)) => match &act {
-                    Act::Place(o) => {
-                        lines_trading::group::sized(o.qty(), g.size_of(m)).map(|q| (a.venue, q))
-                    }
+                    Act::Place(o) => self
+                        .alignment(m, o.contract())
+                        .map_err(|w| Reject::new(RejectCode::Invalid, w.to_owned()))
+                        .and_then(|()| {
+                            lines_trading::group::sized(o.qty(), g.size_of(m)).map(|q| (a.venue, q))
+                        }),
                     _ => Ok((a.venue, Qty(0))),
                 },
                 (None, None) => unreachable!("an unlisted member has a reason"),
             };
             decided.push((m.clone(), d));
         }
+        if let Act::Place(o) = &act
+            && let Some(chk) = check.filter(|c| c.cross_source && c.max_ticks > 0)
+        {
+            let contract = o.contract();
+            if !matches!(contract.delivery, lines_core::Delivery::Option(_))
+                && let Some(prod) = lines_feed::catalog::get(contract.product)
+            {
+                let prices = match o {
+                    lines_trading::GroupOrder::Order(s) => both_prices(&s.kind),
+                    lines_trading::GroupOrder::Bracket(b) => both_prices(&b.entry.kind),
+                };
+                let far = decided
+                    .iter()
+                    .filter(|(_, d)| matches!(d, Ok((Some(_), _))))
+                    .find_map(|(m, _)| {
+                        let fill = s
+                            .fills()
+                            .filter(|f| &f.account == m && f.contract == contract)
+                            .last()
+                            .map(|f| f.price);
+                        let reference = crate::cross_source::reference_price(
+                            fill,
+                            s.all_open_orders()
+                                .filter(|ord| &ord.account == m && ord.contract == contract)
+                                .filter(|ord| {
+                                    matches!(
+                                        ord.state,
+                                        lines_trading::OrderState::Working
+                                            | lines_trading::OrderState::PartiallyFilled
+                                    )
+                                })
+                                .map(|ord| (ord.id, first_price(&ord.kind))),
+                        )?;
+                        let ticks = prices
+                            .into_iter()
+                            .flatten()
+                            .map(|p| crate::cross_source::ticks_away(p, reference, prod.price.tick))
+                            .max()?;
+                        (ticks > u64::from(chk.max_ticks)).then(|| (m.clone(), ticks))
+                    });
+                if let Some((member, ticks)) = far {
+                    let sent = self
+                        .sanity_arm
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .press(cmd.clone(), Instant::now());
+                    if !sent {
+                        let id = self.local_id();
+                        let why = crate::cross_source::sanity_message(ticks, false);
+                        let note = Note {
+                            account: member.clone(),
+                            contract: Some(contract),
+                            price: prices.into_iter().flatten().next(),
+                            silent: false,
+                            move_bracket: false,
+                        };
+                        s.deny_as(FlashKind::Confirm, id, note, why.clone(), Instant::now());
+                        drop(s);
+                        self.cache.bump(Some(&member));
+                        return Some((id, SubmitOutcome::Confirm(why)));
+                    }
+                }
+            }
+        }
+        self.clear_sanity();
+        let origin = self.local_id();
         // One part per core, its members in the group's order.
         let mut cores: Vec<Option<usize>> = Vec::new();
         for (_, d) in &decided {
@@ -2421,8 +2687,51 @@ impl Trading {
         }
         drop(s);
         self.cache.bump(None);
-        Some(origin)
+        Some((origin, SubmitOutcome::Sent))
     }
+
+    /// A price-sanity question waiting for its second press is dropped (Esc, or another
+    /// command sent): the next press of that order asks again.
+    pub fn clear_sanity(&self) {
+        self.sanity_arm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// What became of a command [`Trading::submit_checked`] took: sent (to a core; its answer
+/// comes later), held for a second press (CONFIRM, price sanity) or refused before it was sent
+/// (DENIED: a read-only account, a misaligned contract). Each with its words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    Sent,
+    Confirm(String),
+    Denied(String),
+}
+
+impl SubmitOutcome {
+    /// Held or refused: its flash word (`FlashKind::label`) and reason. `None`: sent.
+    pub fn held(&self) -> Option<(&'static str, &str)> {
+        match self {
+            SubmitOutcome::Sent => None,
+            SubmitOutcome::Confirm(why) => Some((FlashKind::Confirm.label(), why)),
+            SubmitOutcome::Denied(why) => Some((FlashKind::Denied.label(), why)),
+        }
+    }
+
+    /// The words a pane showing only its own flash (the chart) shows: "CONFIRM: why".
+    pub fn flash_text(&self) -> Option<String> {
+        self.held().map(|(word, why)| format!("{word}: {why}"))
+    }
+}
+
+/// What a pane's order brings to [`Trading::submit_checked`]: whether its account trades on
+/// prices from another source than its broker's own, and price sanity's ticks (0: off).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneCheck {
+    pub cross_source: bool,
+    pub max_ticks: u32,
 }
 
 /// The note for a command: its account, contract and price (`None`: strategy controls, which
@@ -2509,6 +2818,12 @@ fn note_for(cmd: &TradeCommand) -> Option<Note> {
 
 fn first_price(k: &OrderKind) -> Option<Price> {
     k.prices().next()
+}
+
+/// Every price of an order: a stop-limit's trigger and limit, a limit's or stop's one.
+fn both_prices(k: &OrderKind) -> [Option<Price>; 2] {
+    let mut p = k.prices();
+    [p.next(), p.next()]
 }
 
 /// The journal from its file (if any): its trades and edits, and a writer appending to it.

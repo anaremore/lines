@@ -47,6 +47,7 @@ Every Settings row shows a brief description, always (at most 60 characters; own
 - **Bracket presets**: Stop and target pairs per account and product. The DOM panel's Edit… edits the same list in place.
 - **Bracket units**: Show bracket distances in ticks or points (stored in ticks, exact).
 - **Move stop and target with the entry**: Dragging an unfilled entry moves its stop and target too.
+- **Confirm broker orders far from its price**: 40 ticks by default; empty is off. A broker account trading on a pane whose prices come from another source than the broker's own: a limit or stop (or a drag) more than this many ticks from the broker's last price (its newest fill on the contract, else its newest working order the broker acknowledged) waits for the same order again within 4 s (CONFIRM; Esc or any other order drops the wait). Paper accounts, market orders, Flatten and Cancel all are never held. Raising it or turning it off asks for a yes.
 - **Disable trading when a DOM loses focus**: Off by default (↺ shows the default): the trading switch stays as you set it.
 - **Disable trading on an account change**: Off by default.
 - **Disable trading on a contract change**: Off by default (a roll, a picker switch, a linked pane).
