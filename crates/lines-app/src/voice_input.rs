@@ -145,6 +145,22 @@ pub fn pack_dir() -> Option<PathBuf> {
     dir
 }
 
+/// Take generations: one counter for the app's life, so an answer for a take in an earlier
+/// Commands never matches a take in a later one.
+fn next_generation() -> u64 {
+    static G: AtomicU64 = AtomicU64::new(0);
+    G.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The engine chosen in settings, as last set (`note_mode`): a finished install loads the
+/// model only while Offline is still chosen.
+static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Settings › General › Voice › Voice input changed (or was read).
+pub fn note_mode(mode: VoiceMode) {
+    MODE.store(mode.index() as u8, Ordering::Release);
+}
+
 /// Set when an install finishes: the next [`pack_dir`] looks again.
 static PACK_SEEN: AtomicBool = AtomicBool::new(false);
 
@@ -167,6 +183,7 @@ pub enum Readiness {
 }
 
 pub fn readiness(s: &crate::picker::Settings) -> Readiness {
+    note_mode(s.voice_mode);
     match s.voice_mode {
         VoiceMode::Off => Readiness::Off,
         VoiceMode::Parakeet => match pack_dir() {
@@ -189,8 +206,7 @@ pub fn readiness(s: &crate::picker::Settings) -> Readiness {
 /// The worker for `key`, built on first use (its engine loads on the worker's own thread) and
 /// rebuilt when the engine settings change or a pack is installed.
 pub fn worker(key: &EngineKey) -> Result<Arc<VoiceWorker>, String> {
-    static W: Mutex<Option<(EngineKey, Arc<VoiceWorker>)>> = Mutex::new(None);
-    let mut slot = W
+    let mut slot = WORKER
         .lock()
         .map_err(|_| "voice worker lock poisoned".to_owned())?;
     if let Some((k, w)) = slot.as_ref()
@@ -202,6 +218,17 @@ pub fn worker(key: &EngineKey) -> Result<Arc<VoiceWorker>, String> {
     *slot = Some((key.clone(), w.clone()));
     Ok(w)
 }
+
+/// The worker failed (its engine didn't load, or stopped): the next take builds a new one.
+pub fn forget_worker(failed: &Arc<VoiceWorker>) {
+    if let Ok(mut slot) = WORKER.lock()
+        && slot.as_ref().is_some_and(|(_, w)| Arc::ptr_eq(w, failed))
+    {
+        *slot = None;
+    }
+}
+
+static WORKER: Mutex<Option<(EngineKey, Arc<VoiceWorker>)>> = Mutex::new(None);
 
 fn spawn_worker(key: EngineKey) -> lines_voice::VoiceResult<VoiceWorker> {
     VoiceWorker::spawn(Box::new(move || {
@@ -356,8 +383,11 @@ pub fn start_install() -> Result<(), String> {
                 i.failed = failed;
             }
             PACK_SEEN.store(true, Ordering::Release);
-            // Ready without a restart: the worker loads the new pack on its own thread.
-            if let Ok(layout) = result {
+            // Ready without a restart: the worker loads the new pack on its own thread (only
+            // while Offline is still the engine chosen).
+            if let Ok(layout) = result
+                && MODE.load(Ordering::Acquire) == VoiceMode::Parakeet.index() as u8
+            {
                 let _ = worker(&EngineKey::Parakeet(layout.root().to_path_buf()));
             }
         });
@@ -501,7 +531,7 @@ impl PaletteVoice {
     /// Begin a take on `worker`: the phase is Starting until the microphone opens. Returns the
     /// generation and what to start the recorder with.
     pub fn begin(&mut self, take: Take, worker: Arc<VoiceWorker>) -> (u64, CaptureOptions) {
-        self.generation += 1;
+        self.generation = next_generation();
         self.worker = Some(worker);
         self.level.store(0, Ordering::Release);
         if let Ok(mut e) = self.endpoint.lock() {
@@ -556,10 +586,7 @@ impl PaletteVoice {
                 }
             }
             Err(e) => {
-                self.phase = Phase::Notice {
-                    text: e,
-                    settings: false,
-                };
+                self.phase = problem(e);
                 Opened::Failed
             }
         }
@@ -597,7 +624,7 @@ impl PaletteVoice {
     /// A take that ended with nobody speaking: the microphone is closed (by the caller) and
     /// the query stays as it was.
     pub fn no_speech(&mut self) {
-        self.generation += 1;
+        self.generation = next_generation();
         self.phase = notice_no_speech();
         self.drop_audio();
     }
@@ -606,10 +633,18 @@ impl PaletteVoice {
     /// dropped, the line is cleared.
     pub fn cancel(&mut self) {
         let busy = self.busy();
-        self.generation += 1;
+        self.generation = next_generation();
         self.phase = Phase::Idle;
         if busy {
             self.drop_audio();
+        }
+    }
+
+    /// The query was edited by hand: a take still listening or transcribing is cancelled (its
+    /// words would overwrite the typing), and a notice no longer applies.
+    pub fn edited(&mut self) {
+        if self.busy() || matches!(self.phase, Phase::Notice { .. }) {
+            self.cancel();
         }
     }
 
@@ -640,7 +675,7 @@ impl PaletteVoice {
         if generation != self.generation || !matches!(self.phase, Phase::Transcribing { .. }) {
             return None;
         }
-        self.generation += 1;
+        self.generation = next_generation();
         match result {
             Ok(text) => match outcome(&text, raw) {
                 Done::Query(q) => {
@@ -653,10 +688,7 @@ impl PaletteVoice {
                 }
             },
             Err(e) => {
-                self.phase = Phase::Notice {
-                    text: e,
-                    settings: false,
-                };
+                self.phase = problem(e);
                 Some(Done::NoSpeech)
             }
         }
@@ -726,6 +758,31 @@ impl Drop for PaletteVoice {
         }
     }
 }
+
+/// A spoken ticket just filled the query: stamp it, so Enter and Ctrl+Enter wait
+/// [`crate::palette_order::AI_SETTLE`] before acting on it (`palette_order::settling`).
+pub fn stamp_arrival(order: &mut Option<Box<crate::palette_order::TypedOrder>>, now: Instant) {
+    if let Some(o) = order.as_mut()
+        && o.intent.is_ok()
+    {
+        o.arrived = Some(now);
+    }
+}
+
+/// What says a take failed: nothing for a cancel (the trader asked for it), else the problem.
+fn problem(e: String) -> Phase {
+    if e == CANCELLED {
+        Phase::Idle
+    } else {
+        Phase::Notice {
+            text: e,
+            settings: false,
+        }
+    }
+}
+
+/// How a cancelled take's failure reads (`VoiceError::Cancelled`).
+pub const CANCELLED: &str = "cancelled";
 
 fn notice_no_speech() -> Phase {
     Phase::Notice {
@@ -817,6 +874,8 @@ pub fn voice_key(
         "space" if recording == Some(Take::Ptt) => VoiceKey::Swallow,
         "space" if busy => VoiceKey::Swallow,
         "space" if on && empty && plain && !held => VoiceKey::StartPtt,
+        // Space held after a press that couldn't start (no voice model): no spaces typed.
+        "space" if on && empty && plain && held => VoiceKey::Swallow,
         // Alt+V starts a tap, or ends one; never while push-to-talk holds or a take
         // transcribes.
         _ if alt_v && held => VoiceKey::Swallow,
@@ -1053,6 +1112,7 @@ mod tests {
         assert_eq!(v.phase, Phase::Idle);
         // A newer take's answer is taken; an older one's is not.
         let (g2, options) = v.begin(Take::Tap, idle_worker());
+        assert!(g2 > stopping, "generations only grow");
         let id2 = fake_start(&rec, options);
         v.opened(g2, Ok(id2));
         let s2 = v.request_stop(false).unwrap();
@@ -1123,5 +1183,104 @@ mod tests {
         assert_eq!(v.bars(), lines_voice::BAR_WEIGHTS);
         let quiet = PaletteVoice::fixture(Take::Tap, 0.0, None);
         assert_eq!(quiet.bars(), [0.0; 5]);
+    }
+
+    #[test]
+    fn a_take_in_an_earlier_commands_never_answers_a_later_one() {
+        let rec = Arc::new(PttRecorder::new());
+        let mut a = PaletteVoice::with_recorder(rec.clone());
+        let (ga, options) = a.begin(Take::Ptt, idle_worker());
+        let id = fake_start(&rec, options);
+        a.opened(ga, Ok(id));
+        let stopping_a = a.request_stop(false).unwrap();
+        drop(a);
+        wait_closed(&rec);
+        // A new Commands, a new take, also transcribing.
+        let mut b = PaletteVoice::with_recorder(rec.clone());
+        let (gb, options) = b.begin(Take::Ptt, idle_worker());
+        let id = fake_start(&rec, options);
+        b.opened(gb, Ok(id));
+        let stopping_b = b.request_stop(false).unwrap();
+        assert_ne!(stopping_a, stopping_b);
+        // A's late answer (words or its cancel) never lands in B.
+        assert_eq!(b.finished(stopping_a, Ok("buy 50 mes".into()), false), None);
+        assert_eq!(b.finished(stopping_a, Err(CANCELLED.into()), false), None);
+        assert_eq!(b.phase, Phase::Transcribing { take: Take::Ptt });
+        // A cancel's failure shows nothing.
+        assert_eq!(
+            b.finished(stopping_b, Err(CANCELLED.into()), false),
+            Some(Done::NoSpeech)
+        );
+        assert_eq!(b.phase, Phase::Idle);
+        rec.cancel();
+    }
+
+    #[test]
+    fn a_held_space_that_could_not_start_types_nothing() {
+        assert_eq!(
+            voice_key(&k("space"), true, true, true, None, false),
+            VoiceKey::Swallow
+        );
+        // Off: Space is the menu's, held or not.
+        assert_eq!(
+            voice_key(&k("space"), true, false, true, None, false),
+            VoiceKey::Pass
+        );
+    }
+
+    #[test]
+    fn typing_during_a_take_cancels_it_and_its_words_never_land() {
+        let rec = Arc::new(PttRecorder::new());
+        let mut v = PaletteVoice::with_recorder(rec.clone());
+        let (g, options) = v.begin(Take::Ptt, idle_worker());
+        let id = fake_start(&rec, options);
+        v.opened(g, Ok(id));
+        let stopping = v.request_stop(false).unwrap();
+        // A key typed while it transcribes: the take is gone, the typing stays.
+        v.edited();
+        assert_eq!(v.phase, Phase::Idle);
+        assert_eq!(v.finished(stopping, Ok("sell 3 es".into()), false), None);
+        wait_closed(&rec);
+        // A notice clears on typing; idle stays idle.
+        v.phase = notice_no_speech();
+        v.edited();
+        assert_eq!(v.phase, Phase::Idle);
+        v.edited();
+        assert_eq!(v.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn a_spoken_ticket_waits_before_enter_acts_on_it() {
+        use crate::palette_order::{AI_SETTLE, TypedOrder, VOICE_JUST_ARRIVED, settling};
+        let Done::Query(q) = outcome("Buy two MES at market.", false) else {
+            panic!("a ticket");
+        };
+        let crate::order_intent::Reflex::Parsed(p) = crate::order_intent::parse(&q) else {
+            panic!("{q} parses");
+        };
+        let mut order = Some(Box::new(TypedOrder {
+            intent: Ok(p),
+            from_ai: false,
+            unclear: false,
+            arrived: None,
+        }));
+        let now = Instant::now();
+        stamp_arrival(&mut order, now);
+        let typed = order.as_deref().unwrap();
+        assert_eq!(settling(typed, now), Some(VOICE_JUST_ARRIVED));
+        assert_eq!(
+            settling(typed, now + AI_SETTLE / 2),
+            Some(VOICE_JUST_ARRIVED)
+        );
+        assert_eq!(settling(typed, now + AI_SETTLE), None);
+        // A refusal card has nothing to wait for; it is never stamped.
+        let mut refused = Some(Box::new(TypedOrder {
+            intent: Err("not an order".into()),
+            from_ai: false,
+            unclear: false,
+            arrived: None,
+        }));
+        stamp_arrival(&mut refused, now);
+        assert_eq!(refused.unwrap().arrived, None);
     }
 }

@@ -35,8 +35,9 @@ pub struct TypedOrder {
     pub from_ai: bool,
     /// The grammar didn't know a word: the local model may try (never for a refusal).
     pub unclear: bool,
-    /// When a local model's ticket arrived: Enter and Ctrl+Enter wait [`AI_SETTLE`] after it,
-    /// so a ticket that lands as a key is pressed is never acted on unseen.
+    /// When a ticket arrived without a key typed (a local model's answer, or spoken words):
+    /// Enter and Ctrl+Enter wait [`AI_SETTLE`] after it, so a ticket that lands as a key is
+    /// pressed is never acted on unseen.
     pub arrived: Option<Instant>,
 }
 
@@ -44,6 +45,21 @@ pub struct TypedOrder {
 pub const AI_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
 /// Enter or Ctrl+Enter on a local model's ticket that just arrived.
 pub const AI_JUST_ARRIVED: &str = "the local AI's ticket just changed: check it, then press again";
+/// Enter or Ctrl+Enter on a spoken ticket that just arrived.
+pub const VOICE_JUST_ARRIVED: &str = "the spoken ticket just changed: check it, then press again";
+
+/// Why Enter or Ctrl+Enter must wait at `now`: the ticket arrived without a key typed less
+/// than [`AI_SETTLE`] ago.
+pub fn settling(typed: &TypedOrder, now: Instant) -> Option<&'static str> {
+    let at = typed.arrived?;
+    (typed.intent.is_ok() && now.saturating_duration_since(at) < AI_SETTLE).then_some(
+        if typed.from_ai {
+            AI_JUST_ARRIVED
+        } else {
+            VOICE_JUST_ARRIVED
+        },
+    )
+}
 
 /// The palette's generation for the local model: one counter for the app's life, so an answer
 /// from an earlier palette never matches a later one.

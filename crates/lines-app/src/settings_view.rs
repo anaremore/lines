@@ -3243,7 +3243,6 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// A quiet outlined button (Edit…, Change…, Override…).
     /// Settings › General › Voice › Voice model: Download voice model (the trader's opt-in;
     /// never at startup), Cancel while it downloads, Retry after a failure; none once ready.
     fn voice_pack_buttons(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -3295,6 +3294,7 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// A quiet outlined button (Edit…, Change…, Override…).
     fn button(&self, id: (&'static str, usize), label: String) -> gpui::Stateful<gpui::Div> {
         let t = self.theme;
         div()

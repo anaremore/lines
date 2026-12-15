@@ -1421,6 +1421,7 @@ fn table() -> Vec<Setting> {
                 Some(|p, _, v| {
                     let i = want_choice(v, crate::voice_input::VoiceMode::ALL.len())?;
                     p.app.voice_mode = crate::voice_input::VoiceMode::ALL[i];
+                    crate::voice_input::note_mode(p.app.voice_mode);
                     Ok(())
                 }),
             ),

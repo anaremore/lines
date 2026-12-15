@@ -3657,11 +3657,21 @@ impl WindowView {
         };
         let (generation, options) = voice.begin(take, worker);
         let rec = voice.recorder().clone();
+        // A cancel from here on (Esc, Commands closing) closes the take even if it lands while
+        // the microphone opens, before this take has an id to cancel by.
+        let since = rec.cancel_generation();
         cx.spawn_in(window, async move |this, cx| {
             let opening = rec.clone();
             let started = cx
                 .background_executor()
-                .spawn(async move { opening.start(options).map_err(|e| e.to_string()) })
+                .spawn(async move {
+                    let id = opening.start(options).map_err(|e| e.to_string())?;
+                    if opening.cancelled_since(since) {
+                        opening.cancel_through(id);
+                        return Err(crate::voice_input::CANCELLED.to_owned());
+                    }
+                    Ok(id)
+                })
                 .await;
             let id = started.as_ref().ok().copied();
             let stale = this
@@ -3808,6 +3818,7 @@ impl WindowView {
         };
         let rec = voice.recorder().clone();
         let worker = voice.worker().cloned();
+        let failed = worker.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -3816,7 +3827,7 @@ impl WindowView {
                         return Ok(String::new());
                     };
                     if rec.cancelled_since(capture.cancel_generation) {
-                        return Err("cancelled".to_owned());
+                        return Err(crate::voice_input::CANCELLED.to_owned());
                     }
                     let pcm = lines_voice::ptt::pcm16_le_to_f32(&capture.pcm);
                     drop(capture);
@@ -3824,11 +3835,27 @@ impl WindowView {
                     // Previews still queued or running give way to the take itself.
                     worker.cancel();
                     let ticket = worker.transcribe_async(pcm);
-                    let done = ticket
-                        .answer
-                        .recv()
-                        .map_err(|_| "the speech engine stopped".to_owned())?;
-                    done.result.map_err(|e| e.to_string())
+                    let gone = |w: &Option<std::sync::Arc<lines_voice::VoiceWorker>>| {
+                        if let Some(w) = w {
+                            crate::voice_input::forget_worker(w);
+                        }
+                    };
+                    let Ok(done) = ticket.answer.recv() else {
+                        // The worker stopped: the next take starts a new one.
+                        gone(&failed);
+                        return Err("the speech engine stopped".to_owned());
+                    };
+                    done.result.map_err(|e| {
+                        // A model that didn't load stays broken: the next take loads it again.
+                        if matches!(
+                            e,
+                            lines_voice::VoiceError::Missing(_)
+                                | lines_voice::VoiceError::Runtime(_)
+                        ) {
+                            gone(&failed);
+                        }
+                        e.to_string()
+                    })
                 })
                 .await;
             let _ = this.update(cx, |w, cx| w.voice_finished(generation, result, raw, cx));
@@ -3851,6 +3878,10 @@ impl WindowView {
         };
         if let Some(crate::voice_input::Done::Query(q)) = voice.finished(generation, result, raw) {
             self.palette_set_query(q, cx);
+            // A spoken ticket arrived without a key typed: Enter waits until it has been seen.
+            if let Some(Prompt::Palette { order, .. }) = self.prompt.as_mut() {
+                crate::voice_input::stamp_arrival(order, Instant::now());
+            }
         }
         cx.notify();
     }
@@ -3888,10 +3919,9 @@ impl WindowView {
         else {
             return;
         };
-        // New words: a voice notice ("No speech detected") no longer applies.
-        if matches!(voice.phase, crate::voice_input::Phase::Notice { .. }) {
-            voice.phase = crate::voice_input::Phase::Idle;
-        }
+        // New words: a take still listening or transcribing is cancelled (its words would
+        // overwrite them), and a voice notice ("No speech detected") no longer applies.
+        voice.edited();
         use crate::order_intent::Reflex;
         use crate::palette_order::TypedOrder;
         *ai_gen = crate::palette_order::next_generation();
@@ -4084,12 +4114,10 @@ impl WindowView {
         };
         let (focused, panes) = self.tab_panes();
         let target = crate::palette_order::target_pane(focused.as_ref(), &panes);
-        let settling = typed
-            .arrived
-            .is_some_and(|at| at.elapsed() < crate::palette_order::AI_SETTLE);
+        let settling = crate::palette_order::settling(typed, Instant::now());
         let done = match &typed.intent {
             Err(e) => Err(e.clone()),
-            Ok(_) if settling => Err(crate::palette_order::AI_JUST_ARRIVED.to_owned()),
+            Ok(_) if settling.is_some() => Err(settling.unwrap_or_default().to_owned()),
             Ok(intent) => crate::palette_order::resolve_in(intent, target.as_ref(), &panes, cx)
                 .and_then(|t| {
                     if send {
