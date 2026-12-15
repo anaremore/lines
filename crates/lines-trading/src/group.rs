@@ -15,7 +15,7 @@
 //! [`copy_qty`] and [`map_position`] size a follower exactly from the leader's quantity,
 //! across a contract map (NQ → MNQ), never rounding (decision 0002).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lines_core::{ContractKey, Product, ProductKind, Qty};
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ pub struct AccountGroup {
     #[serde(default)]
     pub members: Vec<AccountId>,
     /// A member's size in a group order, when not 1:1 (members only; optional, none: every
-    /// member 1:1). For the copier (roadmap 14); no command or UI sets it yet.
+    /// member 1:1). Set with the copy settings (`Command::SetCopy`, Settings › Groups).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sizing: BTreeMap<AccountId, MemberSize>,
     /// The copy group's leader (a member): the others copy it (roadmap 14). `None`: not a
@@ -50,6 +50,109 @@ pub struct AccountGroup {
     /// A follower's throttles: consistency ceiling and drawdown-buffer tiers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub throttle: BTreeMap<AccountId, FollowerPolicy>,
+    /// "Pause copying" on the whole group (a person's, kept until "Resume copying"): no
+    /// follower gets new entries; exits still follow the leader, so nothing is stranded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// Followers a person paused one by one (the same as `paused`, for them alone).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub paused_followers: BTreeSet<AccountId>,
+}
+
+/// A copy group's settings as `Command::SetCopy` gives them whole (Settings › Groups): every
+/// field replaces the group's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopySettings {
+    /// `None`: not a copy group (group orders only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<AccountId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<CopyMode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sizing: BTreeMap<AccountId, MemberSize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub maps: BTreeMap<AccountId, ContractMap>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub throttle: BTreeMap<AccountId, FollowerPolicy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub paused_followers: BTreeSet<AccountId>,
+}
+
+impl CopySettings {
+    /// A group's settings as they are now (the start of an edit).
+    pub fn of(g: &AccountGroup) -> CopySettings {
+        CopySettings {
+            leader: g.leader.clone(),
+            copy: g.copy,
+            sizing: g.sizing.clone(),
+            maps: g.maps.clone(),
+            throttle: g.throttle.clone(),
+            paused: g.paused,
+            paused_followers: g.paused_followers.clone(),
+        }
+    }
+
+    /// Checked against the group's `members`: the leader and every account named are members,
+    /// no size has a zero part, every map is one `copy_qty` allows, every throttle has a usable
+    /// shape. `preset` gives an account's prop rules where they are known (a ceiling needs a
+    /// profit target, tiers a trailing drawdown); `None` for an account whose rules this core
+    /// can't see (a venue's), whose shape alone is checked.
+    pub fn check(
+        &self,
+        members: &[AccountId],
+        preset: impl Fn(&AccountId) -> Option<Option<crate::rules::RulePreset>>,
+    ) -> Result<(), Reject> {
+        let member = |a: &AccountId| -> Result<(), Reject> {
+            if members.contains(a) {
+                Ok(())
+            } else {
+                Err(Reject::new(
+                    RejectCode::Invalid,
+                    format!("{a} isn't a member of the group"),
+                ))
+            }
+        };
+        if let Some(l) = &self.leader {
+            member(l)?;
+        }
+        for (a, s) in &self.sizing {
+            member(a)?;
+            if s.num == 0 || s.den == 0 {
+                return Err(Reject::new(
+                    RejectCode::Invalid,
+                    format!("a copy ratio can't have a zero part ({s})"),
+                ));
+            }
+        }
+        for (a, m) in &self.maps {
+            member(a)?;
+            m.check()?;
+        }
+        for (a, p) in &self.throttle {
+            member(a)?;
+            match preset(a) {
+                Some(rules) => p.check(rules.as_ref())?,
+                None => p.check_shape()?,
+            }
+        }
+        for a in &self.paused_followers {
+            member(a)?;
+        }
+        Ok(())
+    }
+
+    /// Applied to `g` (after [`CopySettings::check`]).
+    pub fn apply(self, g: &mut AccountGroup) {
+        g.leader = self.leader;
+        g.copy = self.copy;
+        g.sizing = self.sizing;
+        g.maps = self.maps;
+        g.throttle = self.throttle;
+        g.paused = self.paused;
+        g.paused_followers = self.paused_followers;
+    }
 }
 
 /// What a copy group's followers copy.
@@ -315,21 +418,32 @@ impl FollowerPolicy {
     /// need a trailing drawdown, percentages up to 100 and usable factors.
     pub fn check(&self, preset: Option<&crate::rules::RulePreset>) -> Result<(), Reject> {
         let invalid = |m: &str| Err(Reject::new(RejectCode::Invalid, m.to_owned()));
-        if let Some(c) = self.consistency_ceiling {
-            if !(1..=100).contains(&c.pct) {
-                return invalid("the consistency ceiling is 1 to 100 %");
-            }
-            if !preset.and_then(|p| p.profit_target).is_some_and(|t| t > 0) {
-                return invalid("the consistency ceiling needs the account's profit target");
-            }
+        self.check_shape()?;
+        if self.consistency_ceiling.is_some()
+            && !preset.and_then(|p| p.profit_target).is_some_and(|t| t > 0)
+        {
+            return invalid("the consistency ceiling needs the account's profit target");
         }
-        if !self.buffer_tiers.is_empty() {
-            if !preset
+        if !self.buffer_tiers.is_empty()
+            && !preset
                 .and_then(|p| p.trailing_drawdown.as_ref())
                 .is_some_and(|d| d.amount > 0)
-            {
-                return invalid("drawdown tiers need the account's trailing drawdown");
-            }
+        {
+            return invalid("drawdown tiers need the account's trailing drawdown");
+        }
+        Ok(())
+    }
+
+    /// The policy's own shape, whatever the account's rules: a ceiling of 1 to 100 %, tiers
+    /// with cushions up to 100 %, sizes with no zero part, no two tiers at one cushion.
+    pub fn check_shape(&self) -> Result<(), Reject> {
+        let invalid = |m: &str| Err(Reject::new(RejectCode::Invalid, m.to_owned()));
+        if let Some(c) = self.consistency_ceiling
+            && !(1..=100).contains(&c.pct)
+        {
+            return invalid("the consistency ceiling is 1 to 100 %");
+        }
+        if !self.buffer_tiers.is_empty() {
             for (i, t) in self.buffer_tiers.iter().enumerate() {
                 if t.min_cushion_pct > 100 {
                     return invalid("a tier's cushion is at most 100 %");
@@ -550,6 +664,11 @@ pub fn restored(saved: Vec<AccountGroup>) -> Vec<AccountGroup> {
             .into_iter()
             .filter(|(a, _)| members.contains(a))
             .collect();
+        let paused_followers = g
+            .paused_followers
+            .into_iter()
+            .filter(|a| members.contains(a))
+            .collect();
         out.push(AccountGroup {
             name,
             members,
@@ -558,6 +677,8 @@ pub fn restored(saved: Vec<AccountGroup>) -> Vec<AccountGroup> {
             copy: g.copy,
             maps,
             throttle,
+            paused: g.paused,
+            paused_followers,
         });
     }
     out

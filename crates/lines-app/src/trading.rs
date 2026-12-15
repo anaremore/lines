@@ -1091,8 +1091,9 @@ pub struct Trading {
     /// Paper accounts first, then each venue's (they change while venues connect).
     accounts: Arc<RwLock<Vec<AccountInfo>>>,
     venues: Vec<Venue>,
-    /// Ids for commands refused before they were sent (never the core's).
-    local_ids: AtomicU64,
+    /// Ids for commands refused before they were sent (never the core's); shared with the
+    /// copier's thread ([`Router`]), so no such id is given twice.
+    local_ids: Arc<AtomicU64>,
     /// Whether panes' feeds reach the venues' cores (see `TradingSetup::venue_marks_always`).
     venue_marks: bool,
     pub cache: Arc<TradeCache>,
@@ -1156,7 +1157,10 @@ pub struct Trading {
     /// The core's clock kind, so the UI reads time the way the core does (`now`).
     clock: Clock,
     /// Manual clock: the newest time a script advanced the core to (ms; `i64::MIN`: none).
-    advanced: std::sync::atomic::AtomicI64,
+    advanced: Arc<std::sync::atomic::AtomicI64>,
+    /// The trade copier's thread (roadmap 14; `copier_host`): every core's events in, follower
+    /// commands out through a [`Router`].
+    copier: crate::copier_host::CopierHost,
 }
 
 impl Global for Trading {}
@@ -1194,6 +1198,138 @@ impl Drop for Trading {
     fn drop(&mut self) {
         for v in &self.venues {
             v.stop.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// How the copier's thread sends a follower's command (`copier_host`): the way
+/// [`Trading::submit`] does with no pane, so every check that holds a person's order holds the
+/// copier's too (read-only and not-listed accounts refused before sending, a venue account's
+/// order on a contract its venue defines otherwise refused, venue ids translated). Never
+/// blocks on the UI: it reads the account list and the venues' cached contracts only.
+#[derive(Clone)]
+pub(crate) struct Router {
+    handle: TradingHandle,
+    notes: Sender<(CommandId, Note)>,
+    venues: Vec<RouteVenue>,
+    accounts: Arc<RwLock<Vec<AccountInfo>>>,
+    cache: Arc<TradeCache>,
+    local_ids: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+struct RouteVenue {
+    handle: TradingHandle,
+    ids: Arc<Mutex<VenueIds>>,
+    notes: Sender<(CommandId, Note)>,
+    contracts: Arc<RwLock<Vec<VenueContract>>>,
+    status: Arc<RwLock<Option<VenueStatus>>>,
+}
+
+impl Router {
+    fn account(&self, id: &AccountId) -> Option<AccountInfo> {
+        self.accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|a| &a.id == id)
+            .cloned()
+    }
+
+    /// Whether the account's prices and position can be trusted now: paper always; a venue's
+    /// while it lists the account and its source says it is connected.
+    pub(crate) fn connected(&self, id: &AccountId) -> bool {
+        let Some(a) = self.account(id) else {
+            return false;
+        };
+        if a.read_only.as_deref() == Some(NOT_LISTED) {
+            return false;
+        }
+        match a.venue.and_then(|v| self.venues.get(v)) {
+            None => a.venue.is_none(),
+            Some(v) => v
+                .status
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|s| s.connected),
+        }
+    }
+
+    /// The command sent (its id in the shared cache's space), or refused here with the reason
+    /// (`Err`, under an id no core gives; the copier answers itself with it).
+    pub(crate) fn submit(
+        &self,
+        source: Source,
+        cmd: TradeCommand,
+    ) -> (CommandId, Result<(), String>) {
+        let issued = Instant::now();
+        let Some(note) = note_for(&cmd) else {
+            return (self.handle.submit_at(source, issued, cmd), Ok(()));
+        };
+        let info = self.account(&note.account);
+        let reason = match &info {
+            Some(a) => a.read_only.clone(),
+            None => (!self.venues.is_empty()).then(|| NOT_LISTED.to_owned()),
+        };
+        let reason = reason.or_else(|| {
+            let a = info.as_ref()?;
+            let v = self.venues.get(a.venue?)?;
+            let opens = match &cmd {
+                TradeCommand::PlaceOrder(o) => Some(o.contract),
+                TradeCommand::ModifyOrder {
+                    order,
+                    qty: Some(q),
+                    ..
+                } => self
+                    .cache
+                    .read()
+                    .order(*order)
+                    .filter(|o| q.0 > o.qty.0)
+                    .map(|o| o.contract),
+                _ => None,
+            }?;
+            let defs = v.contracts.read().unwrap_or_else(|e| e.into_inner());
+            let p = lines_feed::catalog::get(opens.product)?;
+            if defs.is_empty() {
+                return None;
+            }
+            crate::cross_source::check_contract(&defs, opens, p.symbol, p.price.scale)
+                .err()
+                .map(str::to_owned)
+        });
+        if let Some(reason) = reason {
+            let id = CommandId(u64::MAX - self.local_ids.fetch_add(1, Ordering::Relaxed));
+            let account = note.account.clone();
+            self.cache
+                .read()
+                .deny(id, note, reason.clone(), Instant::now());
+            self.cache.bump(Some(&account));
+            return (id, Err(reason));
+        }
+        if let Some(v) = info.and_then(|a| a.venue).and_then(|v| self.venues.get(v)) {
+            let (cmd, tag) = {
+                let ids = v.ids.lock().unwrap_or_else(|e| e.into_inner());
+                (ids.to_local(cmd), ids.tag)
+            };
+            let id = v.handle.submit_at(source, issued, cmd);
+            let _ = v.notes.send((id, note));
+            return (venue_command(tag, id), Ok(()));
+        }
+        let id = self.handle.submit_at(source, issued, cmd);
+        let _ = self.notes.send((id, note));
+        (id, Ok(()))
+    }
+
+    /// Repaint panes and Settings (a follower's state changed).
+    pub(crate) fn repaint(&self) {
+        self.cache.bump(None);
+    }
+
+    /// The owner's copier permissions to every venue's core (paper followers need none).
+    pub(crate) fn set_copier_permissions(&self, p: &lines_trading::CopierPermissions) {
+        for v in &self.venues {
+            v.handle.set_copier_permissions(p.clone());
         }
     }
 }
@@ -1742,6 +1878,11 @@ impl Trading {
         // The saved groups, in the cache before any pane is restored (a pane saved on a group
         // finds it; Settings › Groups lists them), not only once the first events arrive.
         let groups_at_start = core.groups().to_vec();
+        // The copier's origin journal beside the trading file (a persisted run only).
+        let origins_path = setup
+            .file
+            .as_deref()
+            .map(lines_trading::copier::origins::path_beside);
         let service = TradingService::start_observed(
             core,
             setup.file.map(|p| (p, paper)),
@@ -1757,7 +1898,9 @@ impl Trading {
         // A refreshed calendar reaches this core too.
         crate::econ_ui::follow(handle.clone());
         let cache = Arc::new(TradeCache::new(&accounts));
-        cache.read().groups = groups_at_start;
+        cache.read().groups = groups_at_start.clone();
+        // The copier's inbox exists before any pump, so it sees every core's first events.
+        let (copier_tx, copier_rx) = mpsc::channel();
         let (notes, notes_rx) = mpsc::channel();
         let (barrier, barrier_rx) = mpsc::channel();
         let bridge = FeedBridge::new(registry.clone(), base.clone());
@@ -1771,6 +1914,7 @@ impl Trading {
             None,
             Some((bridge.clone(), handle.clone())),
             Some((accounts.clone(), retired.clone())),
+            copier_tx.clone(),
         );
         // The full state as the first events.
         handle.rebuild();
@@ -1860,6 +2004,7 @@ impl Trading {
                 // Triggers are paper only.
                 None,
                 None,
+                copier_tx.clone(),
             );
             let source = ext.accounts();
             let status = Arc::new(RwLock::new(None));
@@ -1895,6 +2040,42 @@ impl Trading {
                 stop,
             });
         }
+        let local_ids = Arc::new(AtomicU64::new(0));
+        let advanced = Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN));
+        let router = Router {
+            handle: handle.clone(),
+            notes: notes.clone(),
+            venues: venues
+                .iter()
+                .map(|v| RouteVenue {
+                    handle: v.handle.clone(),
+                    ids: v.ids.clone(),
+                    notes: v.notes.clone(),
+                    contracts: v.contracts.clone(),
+                    status: v.status.clone(),
+                })
+                .collect(),
+            accounts: accounts.clone(),
+            cache: cache.clone(),
+            local_ids: local_ids.clone(),
+        };
+        let copier = crate::copier_host::CopierHost::start(
+            crate::copier_host::HostSetup {
+                router,
+                groups: groups_at_start,
+                origins: origins_path,
+                clock,
+                advanced: advanced.clone(),
+            },
+            copier_tx,
+            copier_rx,
+        );
+        if let Some(problem) = copier.problem() {
+            report = Some(match report {
+                Some(r) => format!("{r}  ·  {problem}"),
+                None => problem,
+            });
+        }
         Trading {
             retired,
             bridge,
@@ -1902,7 +2083,7 @@ impl Trading {
             _service: Arc::new(service),
             accounts,
             venues,
-            local_ids: AtomicU64::new(0),
+            local_ids,
             venue_marks,
             cache,
             notes,
@@ -1930,7 +2111,8 @@ impl Trading {
             shots_dir,
             shot_stores,
             clock: setup.clock,
-            advanced: std::sync::atomic::AtomicI64::new(i64::MIN),
+            advanced,
+            copier,
         }
     }
 
@@ -2247,18 +2429,28 @@ impl Trading {
                 tracing::warn!("{}: its account watcher didn't answer within 10 s", v.label);
             }
         }
-        self.handle.sync();
-        let (tx, rx) = mpsc::channel();
-        if self.barrier.send(tx).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(10));
-        }
-        for v in &self.venues {
-            v.handle.sync();
+        let pumps = || {
+            self.handle.sync();
             let (tx, rx) = mpsc::channel();
-            if v.barrier.send(tx).is_ok() {
+            if self.barrier.send(tx).is_ok() {
                 let _ = rx.recv_timeout(Duration::from_secs(10));
             }
+            for v in &self.venues {
+                v.handle.sync();
+                let (tx, rx) = mpsc::channel();
+                if v.barrier.send(tx).is_ok() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        };
+        pumps();
+        // The copier saw those events; what it sent reaches the cores and the cache, a few
+        // rounds (a copy's answer can make another).
+        for _ in 0..3 {
+            self.copier.sync();
+            pumps();
         }
+        self.copier.sync();
         // The journal applied every event the core sent before the sync above.
         self.journal.sync();
         self.settled
@@ -2443,6 +2635,31 @@ impl Trading {
     /// of the range, the same counter for every such id so none is given twice.
     fn local_id(&self) -> CommandId {
         CommandId(u64::MAX - self.local_ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Whether any group has a copy leader (scripts settle the copier before an ack).
+    #[cfg(any(test, feature = "screenshot"))]
+    fn copying(&self) -> bool {
+        self.cache
+            .read()
+            .groups()
+            .iter()
+            .any(|g| g.copy_leader().is_some())
+    }
+
+    /// The trade copier's thread (follower states, drift, Pause, Resume and Match leader).
+    pub fn copier(&self) -> &crate::copier_host::CopierHost {
+        &self.copier
+    }
+
+    /// Whether `account` follows a copy group's leader (the COPY badge): from the copier's
+    /// snapshot, so a paint never waits on the cache.
+    pub fn is_follower(&self, account: &AccountId) -> bool {
+        self.copier()
+            .snapshot()
+            .followers
+            .keys()
+            .any(|(_, f)| f == account)
     }
 
     /// A group Place, Cancel All or Flatten whose group has a member that isn't a paper
@@ -2792,6 +3009,7 @@ fn note_for(cmd: &TradeCommand) -> Option<Note> {
         | TradeCommand::RenameGroup { .. }
         | TradeCommand::DeleteGroup { .. }
         | TradeCommand::SetGroupMembers { .. }
+        | TradeCommand::SetCopy { .. }
         | TradeCommand::GroupCancelAll { .. }
         | TradeCommand::GroupFlatten { .. }
         | TradeCommand::GroupPlaceMembers { .. }
@@ -2957,6 +3175,7 @@ fn paper_info(c: &AccountConfig) -> AccountInfo {
 }
 
 /// The pump: core events → cache, then the touched accounts' revisions.
+#[allow(clippy::too_many_arguments)]
 fn spawn_pump(
     events: Receiver<Event>,
     notes: Receiver<(CommandId, Note)>,
@@ -2965,7 +3184,9 @@ fn spawn_pump(
     ids: Option<Arc<Mutex<VenueIds>>>,
     trigger_feeds: Option<(FeedBridge, TradingHandle)>,
     paper_accounts: Option<(Arc<RwLock<Vec<AccountInfo>>>, Retired)>,
+    copier: Sender<crate::copier_host::Msg>,
 ) {
+    let paper = ids.is_none();
     // A venue's ids, translated into the shared cache's.
     let tag = ids
         .as_ref()
@@ -2980,10 +3201,15 @@ fn spawn_pump(
         if let Some((list, retired)) = &paper_accounts {
             paper_account_listed(list, retired, &e);
         }
-        match &ids {
+        let e = match &ids {
             Some(m) => m.lock().unwrap_or_else(|e| e.into_inner()).event(e),
             None => e,
+        };
+        // The copier sees every core's events in the shared ids, as the cache does.
+        if crate::copier_host::wants(&e) {
+            let _ = copier.send(crate::copier_host::Msg::Event(Box::new(e.clone()), paper));
         }
+        e
     };
     let spawned = std::thread::Builder::new()
         .name("lines-trading-ui".into())
@@ -3087,6 +3313,83 @@ fn spawn_pump(
 }
 
 // ---- scripted sessions (screenshots, tests) -----------------------------------------------
+
+/// A script's `copy` line's settings (see `parse_script`).
+#[cfg(any(test, feature = "screenshot"))]
+fn copy_settings(
+    leader: &str,
+    opts: &[&str],
+) -> anyhow::Result<lines_trading::group::CopySettings> {
+    use anyhow::{anyhow, bail};
+    use lines_trading::group::{
+        Ceiling, CeilingBase, CopyMode, CopySettings, MemberSize, OnReach, Tier,
+    };
+    let mut s = CopySettings {
+        leader: (leader != "none").then(|| AccountId::new(leader)),
+        ..Default::default()
+    };
+    for o in opts {
+        let parts: Vec<&str> = o.split(':').collect();
+        match parts.as_slice() {
+            ["orders"] => s.copy = Some(CopyMode::WorkingOrders),
+            ["paused"] => s.paused = true,
+            ["pause", a] => {
+                s.paused_followers.insert(AccountId::new(a));
+            }
+            ["ratio", a, r] => {
+                let (n, d) = r
+                    .split_once('/')
+                    .ok_or_else(|| anyhow!("ratio {r:?}: N/D"))?;
+                s.sizing.insert(
+                    AccountId::new(a),
+                    MemberSize {
+                        num: n.parse().map_err(|_| anyhow!("ratio {r:?}: N/D"))?,
+                        den: d.parse().map_err(|_| anyhow!("ratio {r:?}: N/D"))?,
+                    },
+                );
+            }
+            ["map", a, m] => {
+                let (from, to) = m
+                    .split_once('>')
+                    .ok_or_else(|| anyhow!("map {m:?}: FROM>TO"))?;
+                s.maps
+                    .entry(AccountId::new(a))
+                    .or_default()
+                    .0
+                    .insert(from.to_owned(), to.to_owned());
+            }
+            ["ceiling", a, pct, of, on] => {
+                let c = Ceiling {
+                    pct: pct
+                        .parse()
+                        .map_err(|_| anyhow!("ceiling {pct:?}: percent"))?,
+                    of: match *of {
+                        "target" => CeilingBase::ProfitTarget,
+                        "total" => CeilingBase::TotalProfit,
+                        _ => bail!("ceiling of {of:?}: target or total"),
+                    },
+                    on_reach: match *on {
+                        "pause" => OnReach::Pause,
+                        "flatten" => OnReach::PauseAndFlatten,
+                        _ => bail!("ceiling on {on:?}: pause or flatten"),
+                    },
+                };
+                s.throttle
+                    .entry(AccountId::new(a))
+                    .or_default()
+                    .consistency_ceiling = Some(c);
+            }
+            ["tiers", a] => {
+                s.throttle
+                    .entry(AccountId::new(a))
+                    .or_default()
+                    .buffer_tiers = Tier::defaults();
+            }
+            _ => bail!("copy option {o:?}"),
+        }
+    }
+    Ok(s)
+}
 
 #[cfg(any(test, feature = "screenshot"))]
 /// One step of a scripted paper session (`--paper` in screenshot mode).
@@ -3320,6 +3623,14 @@ pub fn parse_script(
                     rules: None,
                 }));
             }
+            // A group's copy settings (`_` for spaces in its name): its leader's id (`none`: a
+            // plain group), then any of `orders` (working-orders mode), `ratio:ID:N/D`,
+            // `map:ID:NQ>MNQ`, `ceiling:ID:PCT:target|total:pause|flatten`, `tiers:ID` (the
+            // default drawdown tiers), `paused` (the whole group) and `pause:ID`.
+            ["copy", name, leader, opts @ ..] => out.push(Step::Command(TradeCommand::SetCopy {
+                group: name.replace('_', " "),
+                settings: copy_settings(leader, opts)?,
+            })),
             // An account group (`_` for spaces) of these account ids (`,` between).
             ["group", name, members] => out.push(Step::Command(TradeCommand::CreateGroup {
                 name: name.replace('_', " "),
@@ -3518,6 +3829,11 @@ impl Trading {
         let mut t = start;
         let mut source = Source::Test;
         let mut presses = 0u64;
+        // A copy group now or one the script makes (the cache may not show it yet).
+        let copying = self.copying()
+            || steps
+                .iter()
+                .any(|s| matches!(s, Step::Command(TradeCommand::SetCopy { .. })));
         self.advance_to(t);
         for s in steps {
             match s {
@@ -3526,6 +3842,11 @@ impl Trading {
                 }
                 Step::Source(s) => source = *s,
                 Step::Ack => {
+                    // With a copy group, the copier's orders reach the core before its clock
+                    // moves, so a script acks them as it acks its own.
+                    if copying {
+                        self.settle();
+                    }
                     t = lines_core::UtcMillis(t.0 + latency_ms + 1);
                     self.advance_to(t);
                 }
@@ -5336,6 +5657,10 @@ mod tests {
 #[cfg(test)]
 #[path = "trading_venue_tests.rs"]
 pub(crate) mod venue_tests;
+
+#[cfg(test)]
+#[path = "copier_host_tests.rs"]
+mod copier_host_tests;
 
 #[path = "group_fanout.rs"]
 mod group_fanout;

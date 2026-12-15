@@ -272,6 +272,15 @@ pub enum Command {
         /// sent, does).
         members: Vec<AccountId>,
     },
+    /// A group's copy settings, whole (`crate::group::CopySettings`, Settings › Groups): its
+    /// leader (a member, or none: group orders only), what followers copy, and per follower
+    /// the copy ratio, product map and throttles, and whether a person paused copying for the
+    /// group or a follower. Checked against the members (and an account's own prop rules
+    /// where the core holds it); refused whole otherwise. Never from a strategy or the copier.
+    SetCopy {
+        group: String,
+        settings: crate::group::CopySettings,
+    },
     /// [`Command::CancelAll`] on every member of a group, as one member command each (its own
     /// id from the internal range, its own result): never gated by risk, prop rules or
     /// guardrails, as on one account. A person's (or the API's), never a strategy's.
@@ -466,6 +475,7 @@ impl Command {
             | Command::RenameGroup { .. }
             | Command::DeleteGroup { .. }
             | Command::SetGroupMembers { .. }
+            | Command::SetCopy { .. }
             | Command::GroupCancelAll { .. }
             | Command::GroupPlace { .. }
             | Command::GroupFlatten { .. }
@@ -482,6 +492,7 @@ impl Command {
             Command::RenameGroup { group, .. }
             | Command::DeleteGroup { group }
             | Command::SetGroupMembers { group, .. }
+            | Command::SetCopy { group, .. }
             | Command::GroupCancelAll { group, .. }
             | Command::GroupPlace { group, .. }
             | Command::GroupFlatten { group, .. }

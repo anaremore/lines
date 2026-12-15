@@ -86,6 +86,8 @@ enum Msg {
     Econ(Arc<lines_core::econ::EconSchedule>),
     /// Other cores' accounts (`TradingCore::set_foreign_accounts`).
     ForeignAccounts(Vec<crate::types::AccountId>),
+    /// The owner's copier permissions (`TradingCore::set_copier_permissions`).
+    CopierPermissions(crate::core::CopierPermissions),
     Shutdown,
 }
 
@@ -146,6 +148,13 @@ impl TradingHandle {
     /// (`TradingCore::set_foreign_accounts`). A message, not a command (no result event).
     pub fn set_foreign_accounts(&self, accounts: Vec<crate::types::AccountId>) {
         let _ = self.tx.send(Msg::ForeignAccounts(accounts));
+    }
+
+    /// What the owner lets the copier trade beyond paper accounts
+    /// (`TradingCore::set_copier_permissions`): from the app's settings only, never a command.
+    /// A message, not a command (no result event).
+    pub fn set_copier_permissions(&self, p: crate::core::CopierPermissions) {
+        let _ = self.tx.send(Msg::CopierPermissions(p));
     }
 
     /// Every event from now on.
@@ -540,6 +549,7 @@ fn run(
                 Ok(Msg::StrategyHeartbeat) => last_beat = Some(Instant::now()),
                 Ok(Msg::Econ(s)) => core.set_econ_schedule(Some(s)),
                 Ok(Msg::ForeignAccounts(a)) => core.set_foreign_accounts(a),
+                Ok(Msg::CopierPermissions(p)) => core.set_copier_permissions(p),
                 Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                     stop = true;
                     break;

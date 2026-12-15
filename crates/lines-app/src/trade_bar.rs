@@ -2195,10 +2195,16 @@ fn bar_data(
         (Some(info), _) => empty_data(info, t),
         // A group's first member not listed (its venue not connected this run): the first
         // listed member's venue state, else the group's own baseline (`group_data` fills it).
-        (None, Some((_, members))) => members
-            .iter()
-            .find_map(|m| t.account(m))
-            .map_or_else(group_baseline, |i| empty_data(&i, t)),
+        // Named from the pane as `chip_data` does, so a first frame with the cache busy still
+        // says which group it is.
+        (None, Some((name, members))) => members.iter().find_map(|m| t.account(m)).map_or_else(
+            || {
+                let mut d = group_baseline();
+                d.account_name = format!("Group: {name} ({})", members.len());
+                d
+            },
+            |i| empty_data(&i, t),
+        ),
         // One account not listed yet: waiting for its broker.
         (None, None) => return None,
     };
@@ -3444,6 +3450,9 @@ fn switch_px(width: f32) -> f32 {
 
 /// The PAPER / SIM / LIVE badge's room on the account row (by estimate).
 const BADGE_W: f32 = 52.0;
+/// The COPY badge's room after its gap on a follower's account row (by estimate: six bold
+/// characters at 7.5 px, its padding and edges, gap_1).
+const COPY_W: f32 = 64.0;
 
 /// The room the switch may take on the account row at `width`: past the badge, the account's
 /// least room (a hit target), the Keys chip where it sits in the header, and their gaps.
@@ -4231,10 +4240,11 @@ pub fn dom_bar<V: TradePane>(
     }
     if rows.account {
         // Keys on with the status line gone: here, unless it would cut the switch or the account.
+        let copy_w = if copies(v, cx) { COPY_W } else { 0.0 };
         let keys_here = !keys_in_header(width)
             && pt.hotkeys
             && !rows.status
-            && account_row_room(width, &switch_words, true) >= 0.0;
+            && account_row_room(width, &switch_words, true) - copy_w >= 0.0;
         pt.keys_shown
             .set(keys_chip_on_account_row(width, rows.status, keys_here));
         let rules_hidden = !rows.meters && data.as_ref().is_some_and(|d| !d.rules.is_empty());
@@ -4261,7 +4271,7 @@ pub fn dom_bar<V: TradePane>(
                                 width,
                                 &switch_words,
                                 keys_in_header(width) || keys_here,
-                            );
+                            ) - copy_w;
                             let fit = fit_items(
                                 room,
                                 &[
@@ -5959,6 +5969,8 @@ fn account_chip<V: TradePane>(
         .gap_1()
         .min_w_0()
         .child(account_badge(badge_word, t))
+        // Copies a leader: beside the kind badge, never giving way.
+        .when(copies(v, cx), |d| d.child(copy_badge(t)))
         // Prices from another source: beside the badge, never giving way before the name.
         .when_some(prices, |d, src| d.child(prices_badge(&src, narrow, t)))
         .child(
@@ -6082,6 +6094,8 @@ pub struct ChartAccount {
     pub name: String,
     pub badge: &'static str,
     pub prices: Option<String>,
+    /// A follower of a copy group's leader (the COPY badge).
+    pub copy: bool,
 }
 
 impl ChartAccount {
@@ -6090,6 +6104,7 @@ impl ChartAccount {
             name: &self.name,
             badge: self.badge,
             prices: self.prices.as_deref(),
+            copy: self.copy,
         }
     }
 }
@@ -6112,7 +6127,36 @@ pub fn chart_account<V: TradePane>(v: &V, cx: &gpui::App) -> Option<ChartAccount
         name,
         badge,
         prices: prices_from(v, cx),
+        copy: copies(v, cx),
     })
+}
+
+/// Whether the pane's single account follows a copy group's leader (a group pane: never).
+fn copies<V: TradePane>(v: &V, cx: &gpui::App) -> bool {
+    let pt = v.trade_ref();
+    pt.group.is_none()
+        && pt
+            .account
+            .as_ref()
+            .zip(Trading::try_global(cx))
+            .is_some_and(|(a, t)| t.is_follower(a))
+}
+
+/// COPY: the account copies a leader (outlined in the accent on the selected fill, with the
+/// word and ⇉: never colour alone). Beside the kind badge, never dropped.
+pub fn copy_badge(t: &Theme) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(t.accent)
+        .bg(t.element_selected)
+        .text_color(t.text_main)
+        .font_weight(FontWeight::BOLD)
+        .relative()
+        .children(crate::layout_rec::text_marker(crate::pane::COPY_BADGE))
+        .child(crate::pane::COPY_BADGE)
 }
 
 /// The account's badge as a recorded header word on a chip (never colour alone): PAPER and
@@ -6565,6 +6609,7 @@ pub fn chart_chip<V: TradePane>(
                 .items_center()
                 .gap_1()
                 .child(account_badge(data.badge, t))
+                .when(copies(v, cx), |d| d.child(copy_badge(t)))
                 .when_some(prices, |d, src| d.child(prices_badge(&src, true, t)))
                 .into_any_element(),
         );
@@ -7306,6 +7351,21 @@ mod tests {
         pt
     }
 
+    /// A copier command from a group pane names the group, not its first member.
+    #[test]
+    fn a_group_panes_copy_target_is_the_group() {
+        use crate::copy_view::CopyTarget;
+        let group = pane_on(Some("Copy"), &["f", "l"]);
+        assert_eq!(CopyTarget::of(&group), CopyTarget::Group("Copy".into()));
+        let one = pane_on(None, &["f"]);
+        assert_eq!(
+            CopyTarget::of(&one),
+            CopyTarget::Account(AccountId::new("f"))
+        );
+        let none = PaneTrade::with(None, None);
+        assert_eq!(CopyTarget::of(&none), CopyTarget::All);
+    }
+
     /// A group whose first member is read-only (observe mode) or not listed by its broker
     /// now is never read-only as a whole: Flatten and Cancel all still go as the group's, the
     /// tradable members act and the read-only one is refused alone. One account stays locked.
@@ -7393,6 +7453,27 @@ mod tests {
         );
     }
 
+    /// `bar_data` read from the cache, not a busy frame's fallback: a venue's threads can hold
+    /// the cache for a moment (its `try_read` fails), so this asks again after settling until
+    /// the frame was fresh (it keeps a fresh frame in `last_bar`).
+    fn fresh_bar(
+        t: &Trading,
+        pt: &PaneTrade,
+        store: &ChartStore,
+        product: &Product,
+        mode: crate::pnl::PnlDisplay,
+    ) -> Option<BarData> {
+        for _ in 0..1000 {
+            *pt.last_bar.borrow_mut() = None;
+            let data = bar_data(t, pt, store, product, mode);
+            if data.is_none() || pt.last_bar.borrow().is_some() {
+                return data;
+            }
+            t.settle();
+        }
+        panic!("the trading cache stayed busy");
+    }
+
     /// A group restored with its first member on a venue not connected this run keeps its
     /// whole card and its chart chip: name, LIVE badge (never dropped or PAPER), the members'
     /// orders, and the member not connected said by name. An empty group keeps its name; one
@@ -7420,7 +7501,7 @@ mod tests {
         let product = lines_feed::catalog::get(lines_feed::catalog::ES).unwrap();
         let mode = crate::pnl::PnlDisplay::default();
         let pt = pane_on(Some("Copy"), &["offline-venue", "paper"]);
-        let data = bar_data(&t, &pt, &store, &product, mode).expect("the group's card");
+        let data = fresh_bar(&t, &pt, &store, &product, mode).expect("the group's card");
         assert_eq!(data.account_name, "Group: Copy (2)");
         assert_eq!(data.badge, "LIVE");
         assert_eq!(data.read_only, None);
@@ -7442,19 +7523,19 @@ mod tests {
         assert_eq!(chip.badge, "LIVE");
         // A group with no member: its name, no account needed.
         let empty = pane_on(Some("Empty"), &[]);
-        let data = bar_data(&t, &empty, &store, &product, mode).expect("the empty group's card");
+        let data = fresh_bar(&t, &empty, &store, &product, mode).expect("the empty group's card");
         assert_eq!(data.account_name, "Group: Empty (0)");
         assert_eq!(data.badge, "PAPER");
         assert_eq!(chip_data(&t, &empty).unwrap().badge, "PAPER");
         // One account not listed: waits for its broker, as before.
         let one = pane_on(None, &["offline-venue"]);
-        assert!(bar_data(&t, &one, &store, &product, mode).is_none());
+        assert!(fresh_bar(&t, &one, &store, &product, mode).is_none());
         assert!(chip_data(&t, &one).is_none());
         // A listed one: its own card and badge.
         let live = pane_on(None, &["venue-live"]);
         assert_eq!(chip_data(&t, &live).unwrap().badge, "LIVE");
         assert_eq!(
-            bar_data(&t, &live, &store, &product, mode).unwrap().badge,
+            fresh_bar(&t, &live, &store, &product, mode).unwrap().badge,
             "LIVE"
         );
     }

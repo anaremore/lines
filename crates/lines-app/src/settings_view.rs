@@ -788,6 +788,17 @@ pub fn open_groups(start: crate::groups_view::Start, cx: &mut App) {
     }
 }
 
+/// Settings › Groups with `group` chosen (the copier's commands).
+pub fn open_group(group: String, cx: &mut App) {
+    open_section(schema::Section::Groups, cx);
+    if let Some(h) = cx.try_global::<SettingsWindowGlobal>().and_then(|g| g.0) {
+        let _ = h.update(cx, |v, _, cx| {
+            v.groups.selected = Some(group);
+            cx.notify();
+        });
+    }
+}
+
 /// [`open`] at a given size (screenshots; the app opens at [`SIZE`]).
 fn open_sized(at: Option<usize>, size: (f32, f32), cx: &mut App) {
     if let Some(h) = cx.try_global::<SettingsWindowGlobal>().and_then(|g| g.0) {
@@ -986,6 +997,13 @@ fn commit(
         let mut app = after.app.clone();
         app.appearance = saved_look;
         update_settings(cx, move |s| *s = app);
+    }
+    // Copying to Sim accounts (the copier thread tells every venue core).
+    if after.app.copier_sim != before.app.copier_sim
+        && let Some(t) = crate::trading::Trading::try_global(cx)
+    {
+        t.copier()
+            .set_sim_permission(after.app.copier_sim == Some(true));
     }
     // The size an open pane shows and sends: every pane redraws its buttons now, so none says
     // an old size while a click would send the new one.
@@ -1255,7 +1273,7 @@ impl SettingsWindow {
             t.accounts()
                 .iter()
                 .map(|a| t.cache.revision(&a.id))
-                .fold(0u64, u64::wrapping_add)
+                .fold(t.copier().revision(), u64::wrapping_add)
         })
     }
 
@@ -2032,7 +2050,7 @@ impl SettingsWindow {
         // Settings › Groups: its fields, list and controls take the keys (a field being typed
         // or a list open takes them on a search's results too).
         if ((self.section == Section::Groups && self.query.trim().is_empty()) || self.groups.busy())
-            && self.groups.key(ev, cx)
+            && self.groups_armed(cx, |g, cx| g.key(ev, cx))
         {
             cx.notify();
             return;
@@ -3910,12 +3928,22 @@ impl SettingsWindow {
 
     /// A press on the Groups page.
     pub(crate) fn groups_action(&mut self, a: crate::groups_view::Action, cx: &mut Context<Self>) {
-        let armed = self.groups.delete_armed_at();
-        self.groups.press(a, cx);
-        if let Some(at) = self.groups.delete_armed_at()
-            && Some(at) != armed
-        {
-            // Delete group's second-press window: redraw when it ends.
+        self.groups_armed(cx, |g, cx| g.press(a, cx));
+        cx.notify();
+    }
+
+    /// Runs `f` on the Groups page (a press or a key): when it armed a second-press window
+    /// (Delete group, Resume…), redraws when that window ends, so its "Press again" never
+    /// outlasts it, whether a click or a key armed it.
+    fn groups_armed<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut crate::groups_view::GroupPage, &mut Context<Self>) -> R,
+    ) -> R {
+        let armed = (self.groups.delete_armed_at(), self.groups.resume_armed_at());
+        let r = f(&mut self.groups, cx);
+        let now = (self.groups.delete_armed_at(), self.groups.resume_armed_at());
+        if newly_armed(armed, now) {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(crate::groups_view::DELETE_CONFIRM)
@@ -3924,6 +3952,12 @@ impl SettingsWindow {
             })
             .detach();
         }
+        r
+    }
+
+    /// A row of the Groups page's open copy list clicked.
+    pub(crate) fn groups_copy_row(&mut self, k: usize, cx: &mut Context<Self>) {
+        self.groups.copy_row(Some(k), None, cx);
         cx.notify();
     }
 
@@ -4527,7 +4561,9 @@ impl Render for SettingsWindow {
                         }
                         // Settings › Groups: the groups and new paper accounts.
                         k if k == schema::GROUPS_LIST => {
-                            out.push(crate::groups_view::list(&v.groups, &v.theme, cx))
+                            let narrow =
+                                content_line_w(v.win_w, crate::zoom::get()) < GROUPS_NARROW;
+                            out.push(crate::groups_view::list(&v.groups, &v.theme, narrow, cx))
                         }
                         _ => {}
                     }
@@ -4914,6 +4950,9 @@ fn inline_text(s: &str) -> bool {
 /// padding (pr_2), ● and ↺. All of it scales with the UI zoom.
 const LINE_CHROME_W: f32 = NAV_W + 1.0 + 2.0 * 12.0 + 2.0 + 3.0 * 8.0 + 8.0 + DOT_W + RESET_W;
 
+/// Below this line width (100 % px) the Groups page's copy states drop their cause.
+const GROUPS_NARROW: f32 = 520.0;
+
 /// The width a line's controls get on a line of their own (100 % px), in a window `win_w`
 /// logical px wide at UI zoom `z` (0: not laid out yet, the default size).
 fn content_line_w(win_w: f32, z: f32) -> f32 {
@@ -5006,8 +5045,30 @@ fn summary_beside(key: &str) -> bool {
     key == "trading.brackets" || key == schema::PROP_OVERRIDES_KEY
 }
 
+/// Whether a second-press window (Delete group's, Resume's) opened between `before` and
+/// `after` (when each was armed): its end needs a redraw.
+fn newly_armed(
+    before: (Option<std::time::Instant>, Option<std::time::Instant>),
+    after: (Option<std::time::Instant>, Option<std::time::Instant>),
+) -> bool {
+    (after.0.is_some() && after.0 != before.0) || (after.1.is_some() && after.1 != before.1)
+}
+
 #[cfg(test)]
 mod tests {
+    /// A second-press window armed (by a click or a key) needs its end redrawn; one that was
+    /// already armed, or disarmed, doesn't.
+    #[test]
+    fn a_newly_armed_window_is_redrawn_when_it_ends() {
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(5);
+        assert!(super::newly_armed((None, None), (Some(t0), None)));
+        assert!(super::newly_armed((None, None), (None, Some(t0))));
+        assert!(super::newly_armed((None, Some(t0)), (None, Some(t1))));
+        assert!(!super::newly_armed((Some(t0), None), (Some(t0), None)));
+        assert!(!super::newly_armed((Some(t0), Some(t0)), (None, None)));
+    }
+
     /// A palette row not in use outlines its choice in accent: 3:1 against the row it sits on
     /// (plain, or the selected row's panel) in every theme (WCAG 1.4.11).
     #[test]

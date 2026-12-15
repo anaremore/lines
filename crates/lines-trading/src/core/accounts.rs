@@ -231,6 +231,7 @@ impl TradingCore {
             g.sizing.remove(account);
             g.maps.remove(account);
             g.throttle.remove(account);
+            g.paused_followers.remove(account);
             if g.leader.as_ref() == Some(account) {
                 g.leader = None;
             }

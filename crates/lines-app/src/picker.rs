@@ -187,6 +187,11 @@ pub struct Settings {
     /// `cross_source::DEFAULT_MAX_TICKS`; 0 is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_source_max_ticks: Option<u32>,
+    /// Settings › Order entry › Trade copier: copy groups may send orders to Sim accounts
+    /// (`CopierPermissions::sim`, roadmap 14). Optional: absent is off; turning it on asks
+    /// first and no command sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copier_sim: Option<bool>,
     /// The app-wide UI zoom in percent (`crate::zoom::STEPS`). Optional: absent is 100 %.
     #[serde(
         default,

@@ -1787,6 +1787,23 @@ fn table() -> Vec<Setting> {
         ),
         with_default(
             s(
+                COPIER_SIM_KEY,
+                Sec::OrderEntry,
+                "Copy to Sim accounts",
+                "Copy groups may send orders to Sim accounts.",
+                Scope::App,
+                Trading,
+                Toggle,
+                |p, _, _| Value::Bool(p.app.copier_sim == Some(true)),
+                Some(|p, _, v| {
+                    p.app.copier_sim = want_bool(v)?.then_some(true);
+                    Ok(())
+                }),
+            ),
+            Value::Bool(false),
+        ),
+        with_default(
+            s(
                 "trading.disable_on_focus_loss",
                 Sec::OrderEntry,
                 "Disable trading when a DOM loses focus",
@@ -2805,6 +2822,8 @@ pub fn loosening(
             (Value::Number(Some(_)), Value::Number(None)) => true,
             _ => false,
         },
+        // Copying to Sim accounts turned on.
+        COPIER_SIM_KEY => matches!((old, new), (Value::Bool(false), Value::Bool(true))),
         "trading.default_qty" => matches!(
             (old, new),
             (Value::Number(Some(a)), Value::Number(Some(b))) if b > a
@@ -3381,6 +3400,7 @@ const ORDER_ENTRY: &[Group] = &[
             line!("trading.cross_source_ticks"),
         ],
     ),
+    group("TRADE COPIER", &[line!("trading.copier_sim")]),
     Group {
         title: "BRACKETS",
         product: true,
@@ -3669,6 +3689,13 @@ pub struct SettingCmd {
 
 pub const OPEN: u8 = u8::MAX;
 
+/// Settings › Order entry's Sim copier switch (`Settings::copier_sim`).
+pub const COPIER_SIM_KEY: &str = "trading.copier_sim";
+
+/// Settings the palette only opens the window at, never sets: copying to Sim accounts is
+/// turned on only by a person in the window (roadmap 14).
+const OPEN_ONLY: [&str; 1] = [COPIER_SIM_KEY];
+
 /// Settings the palette already sets through commands of their own.
 const HAS_COMMAND: [&str; 2] = ["trading.pnl", "diagnostics.latency_hud"];
 
@@ -3708,6 +3735,7 @@ pub fn palette() -> Vec<SettingCmd> {
             // Settings with palette commands of their own (P&L display: …, Toggle key
             // hints, Toggle latency HUD): those are their palette commands.
             _ if HAS_COMMAND.contains(&st.key) => {}
+            _ if OPEN_ONLY.contains(&st.key) => v.push(SettingCmd { index, value: OPEN }),
             Kind::Choice(c) if !st.read_only() && st.scope != Scope::Account => {
                 v.extend((0..c.len()).map(|k| SettingCmd {
                     index,
@@ -3898,6 +3926,7 @@ mod tests {
                 "charts.drawing_tools_dock",
                 "trading.move_bracket",
                 "trading.cross_source_ticks",
+                COPIER_SIM_KEY,
                 PROP_OVERRIDES_KEY,
                 // Settings › Accounts › Remove paper account (a command, nothing saved).
                 REMOVE_ACCOUNT_KEY,

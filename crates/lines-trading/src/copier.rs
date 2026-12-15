@@ -46,6 +46,11 @@ use drift::{Drift, DriftView, split};
 use origins::{CopyResult, LeaderCause, OriginRecord};
 use policy::CeilingLevel;
 
+/// Why entries wait while a person paused the whole group ("Pause copying").
+pub const PAUSED_GROUP: &str = "Paused: copying paused for the group";
+/// Why entries wait while a person paused this follower ("Pause copying").
+pub const PAUSED_FOLLOWER: &str = "Paused: copying paused for this account";
+
 /// A follower action's copy-origin id (one per action; [`origins::next_origin`] continues
 /// them after a restart).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -118,6 +123,9 @@ pub struct FollowerStatus {
     pub size: Option<MemberSize>,
     /// The newest failed copy's reason, since the start.
     pub last_failure: Option<String>,
+    /// The consistency ceiling paused entries today, whether or not a person's pause also
+    /// holds them (`paused` names the person's pause first). "Resume…" lifts it.
+    pub ceiling_paused: bool,
 }
 
 /// A follower copy order the core holds (working or not answered yet).
@@ -429,6 +437,11 @@ impl CopierEngine {
                 .flatten(),
             size: self.size_now(g, follower, f).ok(),
             last_failure: f.last_failure.clone(),
+            ceiling_paused: g
+                .throttle
+                .get(follower)
+                .is_some_and(|p| p.consistency_ceiling.is_some())
+                && f.paused_on == Some(date),
         })
     }
 
@@ -448,6 +461,18 @@ impl CopierEngine {
             .locks
             .get(&fc)
             .copied()
+    }
+
+    /// Whether the follower's copies on the leader's `contract` work or wait for an answer
+    /// (Match leader waits until they end: its answer would count twice).
+    pub fn copies_working(&self, group: &str, follower: &AccountId, contract: ContractKey) -> bool {
+        let Ok(id) = self.group_id(group) else {
+            return false;
+        };
+        let Some(g) = self.groups.get(&id) else {
+            return false;
+        };
+        Self::contracts(g, follower, contract).is_ok_and(|(fc, ..)| self.busy(id, follower, fc))
     }
 
     /// A follower's drift on the leader's `contract` (unknown while either account isn't
@@ -645,6 +670,13 @@ impl CopierEngine {
         f: &Follower,
         date: CivilDate,
     ) -> Option<String> {
+        // A person's pause first: it holds whatever the throttles say.
+        if g.paused {
+            return Some(PAUSED_GROUP.into());
+        }
+        if g.paused_followers.contains(follower) {
+            return Some(PAUSED_FOLLOWER.into());
+        }
         let p = g.throttle.get(follower);
         let ceiling = p.is_some_and(|p| p.consistency_ceiling.is_some());
         let any = ceiling || p.is_some_and(|p| !p.buffer_tiers.is_empty());
