@@ -487,24 +487,12 @@ pub(crate) fn accounts(
                             .find(|g| lines_trading::group::same_name(&g.name, name))
                             .map(|g| g.members.clone())
                     });
-                    return match members {
-                        Some(m) => {
-                            // One read of the list for every member (no copy per member).
-                            let list = trading.map(|t| t.account_list());
-                            let list = list
-                                .as_ref()
-                                .map(|l| l.read().unwrap_or_else(|e| e.into_inner()));
-                            Some(group_word(m.iter().map(|m| {
-                                list.as_ref()
-                                    .and_then(|l| l.iter().find(|a| &a.id == m))
-                                    .map(|a| a.badge)
-                            })))
-                        }
-                        // Not known this instant (the cache busy): paper only while no broker
-                        // venue runs, else never shown as less real than it may be.
-                        None if trading.is_some_and(|t| !t.has_venues()) => Some("PAPER"),
-                        None => None,
-                    };
+                    // One read of the list for every member (no copy per member).
+                    let list = trading.map(|t| t.account_list());
+                    let list = list
+                        .as_ref()
+                        .map(|l| l.read().unwrap_or_else(|e| e.into_inner()));
+                    return group_switch_word(members.as_deref(), list.as_deref().map(|l| &l[..]));
                 }
                 trading.and_then(|t| t.account(id)).map(|a| a.badge)
             });
@@ -514,6 +502,21 @@ pub(crate) fn accounts(
     let doms = switches.iter().filter(|d| d.1).count();
     switches.extend(elsewhere.iter().map(|w| (Some(Some(*w)), true)));
     (doms, armed_and_word(&switches).1)
+}
+
+/// A group switch's word from its members as the cache holds them (`None`: not known this
+/// instant, the cache busy) and the account list: `None` then, read as LIVE
+/// (`armed_and_word`), never shown as less real than it may be (a saved group may hold a
+/// venue's member no venue runs for this run), so a busy frame never flips LIVE to PAPER.
+fn group_switch_word(
+    members: Option<&[lines_trading::AccountId]>,
+    list: Option<&[crate::trading::AccountInfo]>,
+) -> Option<&'static str> {
+    let m = members?;
+    Some(group_word(m.iter().map(|m| {
+        list.and_then(|l| l.iter().find(|a| &a.id == m))
+            .map(|a| a.badge)
+    })))
 }
 
 /// A group's word: its most real member's badge (a member not listed now reads LIVE, never
@@ -984,6 +987,29 @@ mod tests {
         );
         assert_eq!(feed_word(false, &S::Connecting), Some("connecting"));
         assert_eq!(feed_word(false, &S::Stopped), Some("stopped"));
+    }
+
+    /// A group switch read while the cache is busy (its members unknown) is never PAPER: it
+    /// reads LIVE until its members are read again, so a group holding a venue's member no
+    /// venue runs for never flips LIVE, PAPER, LIVE on a busy frame.
+    #[test]
+    fn a_busy_groups_word_is_never_paper() {
+        use lines_trading::AccountId;
+        let paper =
+            crate::trading::AccountInfo::paper(AccountId::new("paper"), "Paper".into(), None);
+        let list = [paper];
+        let members = [AccountId::new("paper"), AccountId::new("offline-venue")];
+        assert_eq!(group_switch_word(Some(&members), Some(&list)), Some("LIVE"));
+        assert_eq!(
+            group_switch_word(Some(&members[..1]), Some(&list)),
+            Some("PAPER")
+        );
+        // Busy: unknown, whether or not a venue runs.
+        assert_eq!(group_switch_word(None, Some(&list)), None);
+        assert_eq!(
+            armed_and_word(&[(Some(group_switch_word(None, Some(&list))), true)]),
+            (1, Some("LIVE"))
+        );
     }
 
     /// The account word: from the armed DOMs when any is armed (an idle LIVE DOM never makes an

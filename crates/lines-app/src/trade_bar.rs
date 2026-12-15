@@ -257,7 +257,11 @@ pub(crate) fn moved_to(
 
 impl PaneTrade {
     pub fn new(saved: Option<&TradeDoc>, cx: &App) -> PaneTrade {
-        let trading = Trading::try_global(cx);
+        Self::with(saved, Trading::try_global(cx))
+    }
+
+    /// [`PaneTrade::new`] given the app's trading layer (`None`: not trading).
+    fn with(saved: Option<&TradeDoc>, trading: Option<&Trading>) -> PaneTrade {
         // Read before the account is checked: a remove landing in between moves the epoch
         // past this, so the pane looks again.
         let seen_accounts = crate::trading::accounts_epoch();
@@ -880,15 +884,27 @@ pub fn cant_trade<V: TradePane>(v: &V, cx: &App) -> Option<&'static str> {
 
 /// Whether the pane's account is read-only (no copy: for render paths).
 pub fn is_read_only<V: TradePane>(v: &V, cx: &App) -> bool {
-    Trading::try_global(cx)
-        .zip(v.trade_ref().account.as_ref())
-        .is_some_and(|(t, a)| t.is_read_only(a))
+    Trading::try_global(cx).is_some_and(|t| pane_is_read_only(t, v.trade_ref()))
 }
 
 /// Why the pane's account can't be traded through Lines (a broker in observe mode), if so.
 pub fn read_only<V: TradePane>(v: &V, cx: &App) -> Option<String> {
-    let t = Trading::try_global(cx)?;
-    t.read_only_reason(v.trade_ref().account.as_ref()?)
+    pane_read_only(Trading::try_global(cx)?, v.trade_ref())
+}
+
+/// [`is_read_only`] for a pane's trading state. A pane on a group is never read-only as a
+/// whole, whatever its first member (`account`) is: a read-only or unlisted member is refused
+/// alone when the group's command is split (`Trading::submit_group`), the others act.
+pub(crate) fn pane_is_read_only(t: &Trading, pt: &PaneTrade) -> bool {
+    pt.group.is_none() && pt.account.as_ref().is_some_and(|a| t.is_read_only(a))
+}
+
+/// [`read_only`] for a pane's trading state (a group: never, as [`pane_is_read_only`]).
+pub(crate) fn pane_read_only(t: &Trading, pt: &PaneTrade) -> Option<String> {
+    if pt.group.is_some() {
+        return None;
+    }
+    t.read_only_reason(pt.account.as_ref()?)
 }
 
 /// What an order from this pane needs: account, contract, quantity, position, bracket, the
@@ -1990,27 +2006,132 @@ fn empty_data(info: &crate::trading::AccountInfo, t: &Trading) -> BarData {
 }
 
 fn gather<V: TradePane>(v: &V, product: &Product, cx: &App) -> Option<BarData> {
-    let t = Trading::try_global(cx)?;
-    let pt = v.trade_ref();
-    let account = pt.account.as_ref()?;
-    let info = t.account(account)?;
-    let contract = contract_of(v.trade_store());
-    // `None`: the feed holds the store this frame (its last trade unknown, not missing).
-    let market = v.trade_store().try_read().map(|d| d.last_trade);
-    let last = market.flatten();
-    let mut data = empty_data(&info, t);
-    data.mode = cx
+    let mode = cx
         .try_global::<crate::picker_view::AppSettings>()
         .map(|a| a.settings.pnl_display)
         .unwrap_or_default();
+    bar_data(
+        Trading::try_global(cx)?,
+        v.trade_ref(),
+        v.trade_store(),
+        product,
+        mode,
+    )
+}
+
+/// The panel's data for a pane's trading state (`gather` without the app). One account: it
+/// must be listed (`None`: waiting for its broker). A group always has its card (name, badge,
+/// members' position, orders and P&L, a member not connected said by name), whatever its
+/// first member is: listed or not, or no member at all.
+fn bar_data(
+    t: &Trading,
+    pt: &PaneTrade,
+    store: &ChartStore,
+    product: &Product,
+    mode: crate::pnl::PnlDisplay,
+) -> Option<BarData> {
+    // The panel kept while busy is the switch's: the account's, or the group's.
+    let key = pt.switch_id()?;
+    let account = pt.account.as_ref();
+    let info = account.and_then(|a| t.account(a));
+    let mut data = match (&info, &pt.group) {
+        (Some(info), _) => empty_data(info, t),
+        // A group's first member not listed (its venue not connected this run): the first
+        // listed member's venue state, else the group's own baseline (`group_data` fills it).
+        (None, Some((_, members))) => members
+            .iter()
+            .find_map(|m| t.account(m))
+            .map_or_else(group_baseline, |i| empty_data(&i, t)),
+        // One account not listed yet: waiting for its broker.
+        (None, None) => return None,
+    };
+    let contract = contract_of(store);
+    // `None`: the feed holds the store this frame (its last trade unknown, not missing).
+    let market = store.try_read().map(|d| d.last_trade);
+    let last = market.flatten();
+    data.mode = mode;
     // A busy store counts as a busy cache: the last frame's panel, never one without its
     // open ticks or nearest target for a frame.
     let fresh = if market.is_some()
         && let Some(s) = t.cache.try_read()
     {
+        if let Some(account) = account {
+            let preset = info.as_ref().and_then(|i| i.rules.as_ref());
+            one_account_data(
+                &mut data, &s, t, account, preset, store, contract, last, product,
+            );
+        }
+        if let Some((name, members)) = &pt.group {
+            group_data(&mut data, &s, t, name, members, contract, last, product);
+        }
+        true
+    } else {
+        false
+    };
+    // The cache or the store busy (the pump applying events, the feed writing): the last
+    // frame's panel for this account or group, never one without its position, orders or
+    // exits.
+    let mut kept = pt.last_bar.borrow_mut();
+    if fresh {
+        *kept = Some((key, data.clone()));
+    } else if let Some((a, prev)) = kept.as_ref()
+        && *a == key
+    {
+        data = prev.clone();
+    }
+    drop(kept);
+    if let Some(m) = pt.local_flash() {
+        data.flashes.push((pt.local_flash_label, m.to_owned()));
+    }
+    Some(data)
+}
+
+/// A group's panel before its members are read (`group_data` fills it): no member listed to
+/// start from.
+fn group_baseline() -> BarData {
+    BarData {
+        account_name: String::new(),
+        badge: "PAPER",
+        read_only: None,
+        venue: None,
+        venue_warning: None,
+        position: None,
+        stop: None,
+        target: None,
+        day_pnl: None,
+        mode: crate::pnl::PnlDisplay::default(),
+        rules: Vec::new(),
+        blocked: None,
+        blocked_short: None,
+        guard: None,
+        news: None,
+        news_block: None,
+        flashes: Vec::new(),
+        unresolved: 0,
+        working: 0,
+        market_left: None,
+        strategies_armed: 0,
+    }
+}
+
+/// One account's panel data under the cache lock (`bar_data`); a group's card replaces most
+/// of it after (`group_data`).
+#[allow(clippy::too_many_arguments)]
+fn one_account_data(
+    data: &mut BarData,
+    s: &crate::trading::TradeState,
+    t: &Trading,
+    account: &AccountId,
+    preset: Option<&lines_trading::RulePreset>,
+    store: &ChartStore,
+    contract: Option<ContractKey>,
+    last: Option<Price>,
+    product: &Product,
+) {
+    {
         if let Some(g) = s.guard(account) {
             // Time left on the core's clock (wall live, market time in replays).
-            let now = t.now(v.trade_store());
+            let now = t.now(store);
             data.guard = guard_line(
                 g.state,
                 g.reason.as_deref().unwrap_or(""),
@@ -2047,7 +2168,7 @@ fn gather<V: TradePane>(v: &V, product: &Product, cx: &App) -> Option<BarData> {
             }
         }
         // The calendar: a release coming, or the account's news blackout, for this product.
-        if let Some(now) = t.now(v.trade_store()) {
+        if let Some(now) = t.now(store) {
             let rule = s
                 .account(account)
                 .and_then(|a| crate::econ_ui::rule_of(&a.limits));
@@ -2066,10 +2187,8 @@ fn gather<V: TradePane>(v: &V, product: &Product, cx: &App) -> Option<BarData> {
             data.day_pnl = Some(a.day_pnl);
             // The limits in force (they change from the Settings window), else the account's
             // starting preset.
-            if let (Some(r), Some(preset)) = (
-                &a.rules,
-                a.limits.rules_in_force.as_ref().or(info.rules.as_ref()),
-            ) {
+            if let (Some(r), Some(preset)) = (&a.rules, a.limits.rules_in_force.as_ref().or(preset))
+            {
                 if let (Some(left), Some(limit)) = (r.daily_loss_left, preset.daily_loss_limit) {
                     data.rules.push(("Daily loss", left, Money::whole(limit)));
                 }
@@ -2112,28 +2231,7 @@ fn gather<V: TradePane>(v: &V, product: &Product, cx: &App) -> Option<BarData> {
             })
             .collect();
         data.unresolved = s.unresolved(account);
-        if let Some((name, members)) = &pt.group {
-            group_data(&mut data, &s, t, name, members, contract, last, product);
-        }
-        true
-    } else {
-        false
-    };
-    // The cache or the store busy (the pump applying events, the feed writing): the last
-    // frame's panel for this account, never one without its position, orders or exits.
-    let mut kept = pt.last_bar.borrow_mut();
-    if fresh {
-        *kept = Some((account.clone(), data.clone()));
-    } else if let Some((a, prev)) = kept.as_ref()
-        && a == account
-    {
-        data = prev.clone();
     }
-    drop(kept);
-    if let Some(m) = pt.local_flash() {
-        data.flashes.push((pt.local_flash_label, m.to_owned()));
-    }
-    Some(data)
 }
 
 /// A group's badge: its most real member's kind (a group may span paper and venues; never
@@ -5888,6 +5986,25 @@ pub fn close_account_menu<V: TradePane>(v: &mut V, cx: &mut Context<V>) {
 /// Rows the account list shows before it scrolls.
 const MENU_ROWS: f32 = 15.0;
 
+/// The account list's Groups section: each group's name, member count and badge (its most
+/// real member's, from the list already read: a member not listed reads LIVE, never PAPER).
+pub(crate) fn menu_groups(
+    groups: &[lines_trading::group::AccountGroup],
+    accounts: &[crate::trading::AccountInfo],
+) -> Vec<(String, usize, &'static str)> {
+    groups
+        .iter()
+        .map(|g| {
+            let word = crate::footer::group_word(
+                g.members
+                    .iter()
+                    .map(|m| accounts.iter().find(|a| &a.id == m).map(|a| a.badge)),
+            );
+            (g.name.clone(), g.members.len(), word)
+        })
+        .collect()
+}
+
 fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<AnyElement> {
     if !v.trade_ref().account_menu {
         return None;
@@ -5932,15 +6049,10 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
     let accounts = trading.accounts();
     // Groups (Settings › Groups), their own section after the accounts'. Never waits on the
     // trading thread while drawing (busy this instant: the next frame).
-    let groups: Vec<(String, usize)> = trading
+    let groups: Vec<(String, usize, &'static str)> = trading
         .cache
         .try_read()
-        .map(|c| {
-            c.groups()
-                .iter()
-                .map(|g| (g.name.clone(), g.members.len()))
-                .collect()
-        })
+        .map(|c| menu_groups(c.groups(), &accounts))
         .unwrap_or_default();
     let sections = crate::account_menu::sections(&accounts, |v| trading.venue_short(v));
     let row_h = crate::zoom::ui(22.0);
@@ -6060,7 +6172,7 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
                 .child("Groups"),
         );
     }
-    for (i, (name, n)) in groups.into_iter().enumerate() {
+    for (i, (name, n, word)) in groups.into_iter().enumerate() {
         let on = current_group.as_deref() == Some(name.as_str());
         let pick = name.clone();
         rows = rows.child(
@@ -6087,7 +6199,7 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
                         })
                         .child(if on { format!("✓ {name}") } else { name }),
                 )
-                .child(badge("PAPER", t))
+                .child(badge(word, t))
                 .child(
                     div()
                         .flex_1()
@@ -6231,21 +6343,9 @@ pub fn chart_chip<V: TradePane>(
     fits: bool,
     cx: &mut Context<V>,
 ) -> Option<AnyElement> {
-    let trading = Trading::try_global(cx)?;
-    let pt = v.trade_ref();
-    let info = pt.account.as_ref().and_then(|a| trading.account(a))?;
-    let group_word = pt.group.as_ref().map(|(_, m)| group_badge(trading, m));
+    let data = chip_data(Trading::try_global(cx)?, v.trade_ref())?;
     if !fits {
-        return Some(account_badge(group_word.unwrap_or(info.badge), t).into_any_element());
-    }
-    // Name and badge only: the header's fit model measures exactly these.
-    let mut data = empty_data(&info, trading);
-    data.read_only = None;
-    data.venue = None;
-    if let Some((name, members)) = &pt.group {
-        // As `chart_account` measures it.
-        data.account_name = format!("Group: {name} ({})", members.len());
-        data.badge = group_word.unwrap_or("PAPER");
+        return Some(account_badge(data.badge, t).into_any_element());
     }
     // Whole or not at all (the header's fit decides): never shrunk and cut.
     Some(
@@ -6254,6 +6354,26 @@ pub fn chart_chip<V: TradePane>(
             .child(account_chip(v, Some(&data), t, cx))
             .into_any_element(),
     )
+}
+
+/// A chart header's chip data (`chart_chip`): name and badge only, as the header's fit model
+/// measures them. One account: listed (`None`: waiting for its broker). A group: always, its
+/// most real member's badge, whatever its first member is (listed or not): paper vs live is
+/// never dropped.
+fn chip_data(trading: &Trading, pt: &PaneTrade) -> Option<BarData> {
+    let mut data = match &pt.group {
+        Some((name, members)) => {
+            let mut data = group_baseline();
+            // As `chart_account` measures it.
+            data.account_name = format!("Group: {name} ({})", members.len());
+            data.badge = group_badge(trading, members);
+            data
+        }
+        None => empty_data(&trading.account(pt.account.as_ref()?)?, trading),
+    };
+    data.read_only = None;
+    data.venue = None;
+    Some(data)
 }
 
 // ---- position bracket (one stop and one target for the whole position) ---------------------
@@ -6950,6 +7070,216 @@ mod tests {
                 }
             )
             .is_err()
+        );
+    }
+
+    /// A pane on `group` (its first member the pane's account, as `PaneTrade::new` sets it),
+    /// or on one account (`group` `None`, `members` its one account).
+    fn pane_on(group: Option<&str>, members: &[&str]) -> PaneTrade {
+        let mut pt = PaneTrade::with(None, None);
+        let members = crate::trading::venue_tests::ids(members);
+        pt.account = members.first().cloned();
+        pt.group = group.map(|g| (g.to_owned(), members));
+        pt
+    }
+
+    /// A group whose first member is read-only (observe mode) or not listed by its broker
+    /// now is never read-only as a whole: Flatten and Cancel all still go as the group's, the
+    /// tradable members act and the read-only one is refused alone. One account stays locked.
+    #[test]
+    fn a_groups_first_member_never_locks_the_group() {
+        use crate::trading::venue_tests::{es, ids, mixed_trading};
+        let t = mixed_trading();
+        for first in ["venue-sim", "offline-venue"] {
+            let one = pane_on(None, &[first]);
+            assert!(pane_is_read_only(&t, &one), "{first}");
+            assert!(pane_read_only(&t, &one).is_some(), "{first}");
+            let group = pane_on(Some("Copy"), &[first, "paper"]);
+            assert!(!pane_is_read_only(&t, &group), "{first}");
+            assert_eq!(pane_read_only(&t, &group), None, "{first}");
+        }
+        // The core's group, its read-only member first.
+        let members = ids(&["venue-sim", "paper"]);
+        let made = t.submit(
+            lines_trading::Source::Test,
+            Instant::now(),
+            TradeCommand::CreateGroup {
+                name: "Copy".into(),
+                members: members.clone(),
+            },
+        );
+        t.settle();
+        assert!(t.cache.read().result(made).unwrap().is_ok());
+        let resting = t.submit(
+            lines_trading::Source::Test,
+            Instant::now(),
+            TradeCommand::PlaceOrder(lines_trading::OrderSpec {
+                account: AccountId::new("paper"),
+                contract: es(),
+                side: Side::Buy,
+                qty: Qty(1),
+                kind: lines_trading::OrderKind::Limit {
+                    price: Price(599_000),
+                },
+            }),
+        );
+        t.settle();
+        assert!(t.cache.read().result(resting).unwrap().is_ok());
+        let pt = pane_on(Some("Copy"), &["venue-sim", "paper"]);
+        let g = pt.group.as_ref().map(|(n, m)| (n.as_str(), m.as_slice()));
+        // What the pane sends for Cancel all and Flatten (`run_cmd`, never locked above).
+        let account = pt.account.clone().unwrap();
+        let cancel = for_group(
+            g,
+            TradeCommand::CancelAll {
+                account: account.clone(),
+                contract: Some(es()),
+            },
+        )
+        .unwrap();
+        assert_eq!(group_act(&cancel), Some(GroupAct::CancelAll));
+        let flat = for_group(
+            g,
+            TradeCommand::Flatten {
+                account,
+                contract: Some(es()),
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(flat, TradeCommand::GroupFlatten { .. }),
+            "{flat:?}"
+        );
+        let id = t.submit(lines_trading::Source::Dom, Instant::now(), cancel);
+        t.settle();
+        let s = t.cache.read();
+        let (_, results) = s.group_result(id).expect("the group's answer");
+        assert_eq!(results.len(), 2);
+        assert!(results[0].result.is_err(), "read-only: refused alone");
+        // Sent to the paper core and taken (the cancel itself lands after its latency).
+        assert_eq!(results[1].account, AccountId::new("paper"));
+        assert!(results[1].result.is_ok(), "paper cancelled: {results:?}");
+        drop(s);
+        let id = t.submit(lines_trading::Source::Dom, Instant::now(), flat);
+        t.settle();
+        let s = t.cache.read();
+        let (_, results) = s.group_result(id).expect("the group's answer");
+        assert!(
+            results[0].result.is_err() && results[1].result.is_ok(),
+            "{results:?}"
+        );
+    }
+
+    /// A group restored with its first member on a venue not connected this run keeps its
+    /// whole card and its chart chip: name, LIVE badge (never dropped or PAPER), the members'
+    /// orders, and the member not connected said by name. An empty group keeps its name; one
+    /// unlisted account still waits for its broker.
+    #[test]
+    fn an_unlisted_first_member_keeps_the_groups_card() {
+        use crate::trading::venue_tests::{es, mixed_trading, store_at};
+        let t = mixed_trading();
+        let placed = t.submit(
+            lines_trading::Source::Test,
+            Instant::now(),
+            TradeCommand::PlaceOrder(lines_trading::OrderSpec {
+                account: AccountId::new("paper"),
+                contract: es(),
+                side: Side::Buy,
+                qty: Qty(1),
+                kind: lines_trading::OrderKind::Limit {
+                    price: Price(599_000),
+                },
+            }),
+        );
+        t.settle();
+        assert!(t.cache.read().result(placed).unwrap().is_ok());
+        let store = store_at(599_975);
+        let product = lines_feed::catalog::get(lines_feed::catalog::ES).unwrap();
+        let mode = crate::pnl::PnlDisplay::default();
+        let pt = pane_on(Some("Copy"), &["offline-venue", "paper"]);
+        let data = bar_data(&t, &pt, &store, &product, mode).expect("the group's card");
+        assert_eq!(data.account_name, "Group: Copy (2)");
+        assert_eq!(data.badge, "LIVE");
+        assert_eq!(data.read_only, None);
+        assert_eq!(
+            data.venue,
+            Some((
+                format!("offline-venue {}", crate::groups_view::NOT_CONNECTED),
+                true
+            ))
+        );
+        assert_eq!(data.working, 1, "the paper member's order");
+        // Kept for a busy frame under the group's switch, not the member's id.
+        assert_eq!(
+            pt.last_bar.borrow().as_ref().map(|(k, _)| k.clone()),
+            pt.switch_id()
+        );
+        let chip = chip_data(&t, &pt).expect("the chart's chip");
+        assert_eq!(chip.account_name, "Group: Copy (2)");
+        assert_eq!(chip.badge, "LIVE");
+        // A group with no member: its name, no account needed.
+        let empty = pane_on(Some("Empty"), &[]);
+        let data = bar_data(&t, &empty, &store, &product, mode).expect("the empty group's card");
+        assert_eq!(data.account_name, "Group: Empty (0)");
+        assert_eq!(data.badge, "PAPER");
+        assert_eq!(chip_data(&t, &empty).unwrap().badge, "PAPER");
+        // One account not listed: waits for its broker, as before.
+        let one = pane_on(None, &["offline-venue"]);
+        assert!(bar_data(&t, &one, &store, &product, mode).is_none());
+        assert!(chip_data(&t, &one).is_none());
+        // A listed one: its own card and badge.
+        let live = pane_on(None, &["venue-live"]);
+        assert_eq!(chip_data(&t, &live).unwrap().badge, "LIVE");
+        assert_eq!(
+            bar_data(&t, &live, &store, &product, mode).unwrap().badge,
+            "LIVE"
+        );
+    }
+
+    /// The account list's Groups section badges each group by its most real member: a live
+    /// or not-listed member reads LIVE, a Sim one SIM; paper only for an all-paper group.
+    #[test]
+    fn the_account_menu_badges_each_group_by_its_most_real_member() {
+        use crate::trading::AccountInfo;
+        use lines_trading::group::AccountGroup;
+        let kind = |id: &str, badge: &'static str| {
+            let mut a = AccountInfo::paper(AccountId::new(id), id.to_owned(), None);
+            if badge != "PAPER" {
+                a.paper = false;
+                a.venue = Some(0);
+                a.badge = badge;
+            }
+            a
+        };
+        let accounts = [
+            kind("paper", "PAPER"),
+            kind("venue-s1", "SIM"),
+            kind("venue-live", "LIVE"),
+        ];
+        let group = |name: &str, members: &[&str]| AccountGroup {
+            name: name.into(),
+            members: members.iter().map(|m| AccountId::new(m)).collect(),
+            ..Default::default()
+        };
+        let groups = [
+            group("Paper", &["paper"]),
+            group("Sim", &["paper", "venue-s1"]),
+            group("Mixed", &["paper", "venue-s1", "venue-live"]),
+            group("Offline", &["offline-venue", "paper"]),
+            group("Empty", &[]),
+        ];
+        let menu = menu_groups(&groups, &accounts);
+        let words: Vec<(&str, usize, &str)> =
+            menu.iter().map(|(n, k, w)| (n.as_str(), *k, *w)).collect();
+        assert_eq!(
+            words,
+            [
+                ("Paper", 1, "PAPER"),
+                ("Sim", 2, "SIM"),
+                ("Mixed", 3, "LIVE"),
+                ("Offline", 2, "LIVE"),
+                ("Empty", 0, "PAPER"),
+            ]
         );
     }
 

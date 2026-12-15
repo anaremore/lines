@@ -947,6 +947,24 @@ fn cancel_and_flatten_parts_act_on_the_members_named_and_are_never_gated() {
     let (_, results) = r.group_results();
     assert!(results[0].result.is_ok());
     assert!(results[1].result.is_err());
+    // A member named twice is refused whole, as for a place: never acted on twice.
+    for twice in [
+        Command::GroupCancelMembers {
+            origin: ORIGIN,
+            group: "Copy".into(),
+            contract: Some(es()),
+            members: ids(&["a", "a"]),
+        },
+        Command::GroupFlattenMembers {
+            origin: ORIGIN,
+            group: "Copy".into(),
+            contract: None,
+            members: ids(&["b", "b"]),
+        },
+    ] {
+        let e = r.cmd(twice).unwrap_err();
+        assert!(e.message.contains("listed twice"), "{}", e.message);
+    }
 }
 
 /// The home core keeps a group's venue members: accounts another core lists, and members

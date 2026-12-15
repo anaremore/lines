@@ -26,7 +26,7 @@ use lines_trading::{
 
 use super::{FlashKind, Trading, TradingSetup};
 
-fn es() -> ContractKey {
+pub(crate) fn es() -> ContractKey {
     ContractKey::monthly(catalog::ES, 2026, Month::new(12).unwrap())
 }
 
@@ -638,7 +638,7 @@ fn the_journal_counts_a_venue_execution_once_whatever_arrives_first() {
 }
 
 /// A store with one ES trade at `price`.
-fn store_at(price: i64) -> Arc<lines_feed::store::ChartStore> {
+pub(crate) fn store_at(price: i64) -> Arc<lines_feed::store::ChartStore> {
     let store = Arc::new(lines_feed::store::ChartStore::new(
         catalog::get(catalog::ES).unwrap(),
         Some(es()),
@@ -988,7 +988,13 @@ fn mixed() -> (Arc<Shared>, Trading) {
     (shared, t)
 }
 
-fn ids(v: &[&str]) -> Vec<AccountId> {
+/// [`mixed`]'s trading alone (its venue kept alive by the trading layer), for other modules'
+/// tests: `paper`, tradable `venue-s1` (Sim) and `venue-live`, read-only `venue-sim`.
+pub(crate) fn mixed_trading() -> Trading {
+    mixed().1
+}
+
+pub(crate) fn ids(v: &[&str]) -> Vec<AccountId> {
     v.iter().map(|s| AccountId::new(s)).collect()
 }
 

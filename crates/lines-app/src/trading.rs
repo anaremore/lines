@@ -254,10 +254,16 @@ impl TradeState {
                         at: now,
                     });
                 }
-                if self.results.len() == KEEP_RESULTS {
-                    self.results.pop_front();
+                // A split group command answered again (a late venue) replaces its first
+                // answer in place, as its per-member results do: one entry per command.
+                if let Some(kept) = self.results.iter_mut().find(|(i, _)| *i == id) {
+                    kept.1 = result;
+                } else {
+                    if self.results.len() == KEEP_RESULTS {
+                        self.results.pop_front();
+                    }
+                    self.results.push_back((id, result));
                 }
-                self.results.push_back((id, result));
                 note.map(|n| n.account)
             }
             Event::Order(o) => {
@@ -2273,9 +2279,11 @@ impl Trading {
             }
             _ => return None,
         };
-        let g = self
-            .cache
-            .read()
+        // Held from the group's lookup until the parts are sent (lock order: cache, then
+        // accounts), so the members split are the group's as sent and no part's answer is
+        // applied before its run is known (the pumps take this lock for every event).
+        let mut s = self.cache.read();
+        let g = s
             .groups()
             .iter()
             .find(|g| lines_trading::group::same_name(&g.name, name))
@@ -2288,9 +2296,6 @@ impl Trading {
         {
             return None;
         }
-        // Held while the parts are sent, so no part's answer is applied before its run is
-        // known (the pumps take this lock for every event).
-        let mut s = self.cache.read();
         // Sent for the members the sender saw: the group's now, or nothing.
         let same = seen.len() == g.members.len() && seen.iter().all(|m| g.members.contains(m));
         if !seen.is_empty() && !same {
@@ -4027,6 +4032,13 @@ mod tests {
         assert_eq!(results, &[placed, late][..]);
         assert_eq!(s.group_results.len(), 1, "replaced, not added");
         assert_eq!(s.result(origin), Some(&Ok(vec![OrderId(3), OrderId(7)])));
+        // The command's own answer too: replaced in place, one entry, never two kept.
+        assert_eq!(
+            s.results.iter().filter(|(i, _)| *i == origin).count(),
+            1,
+            "{:?}",
+            s.results
+        );
     }
 
     /// A group order through the app: one order per member, the per-member results kept for
@@ -5008,7 +5020,7 @@ mod tests {
 
 #[cfg(test)]
 #[path = "trading_venue_tests.rs"]
-mod venue_tests;
+pub(crate) mod venue_tests;
 
 #[path = "group_fanout.rs"]
 mod group_fanout;

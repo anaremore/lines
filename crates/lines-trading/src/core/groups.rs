@@ -134,16 +134,20 @@ impl TradingCore {
                 contract,
                 members,
                 ..
-            } => self.members_each(now, env, group, unit(members), true, |account, _| {
-                Ok(Command::CancelAll { account, contract })
+            } => group::check_members(&members).and_then(|()| {
+                self.members_each(now, env, group, unit(members), true, |account, _| {
+                    Ok(Command::CancelAll { account, contract })
+                })
             }),
             Command::GroupFlattenMembers {
                 group,
                 contract,
                 members,
                 ..
-            } => self.members_each(now, env, group, unit(members), true, |account, _| {
-                Ok(Command::Flatten { account, contract })
+            } => group::check_members(&members).and_then(|()| {
+                self.members_each(now, env, group, unit(members), true, |account, _| {
+                    Ok(Command::Flatten { account, contract })
+                })
             }),
             Command::GroupPlaceMembers {
                 origin,
