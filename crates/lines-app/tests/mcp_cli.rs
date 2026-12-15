@@ -182,8 +182,8 @@ fn lines_mcp_respects_in_app_approval_gate_allow_and_deny() {
     let tools = resp["result"]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        10,
-        "expected 10 M1 tools (ping_app + 9 read-only)"
+        12,
+        "expected 12 M1 tools (ping_app + 9 read-only + 2 journal)"
     );
 
     drop(stdin);

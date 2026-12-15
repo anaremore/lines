@@ -1064,6 +1064,9 @@ pub struct Trading {
     /// Screenshot fixture (`--journal-tags`): the journal opens its tag editor on its newest
     /// trade, two older trades tagged first. Never set in the app.
     pub start_journal_tags: bool,
+    /// Screenshot fixture (`--journal-what-if`): journals start with what-if on. Never set in
+    /// the app.
+    pub start_journal_what_if: bool,
     /// Screenshot fixture (`--drag-order PRICE`): charts and DOMs hold their newest working
     /// entry dragged to this price (`dom_orders::DragOrder::fixture`). Never set in the app.
     pub start_drag_order: Option<String>,
@@ -1807,6 +1810,7 @@ impl Trading {
             start_order_controls: false,
             start_account_menu: false,
             start_journal_tags: false,
+            start_journal_what_if: false,
             start_drag_order: None,
             start_panel_menu: None,
             start_chain_ticket: None,

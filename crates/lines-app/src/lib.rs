@@ -1067,6 +1067,10 @@ struct Cli {
     /// first (synthetic tags, for the chips and the recent list).
     #[arg(long, requires = "screenshot")]
     journal_tags: bool,
+    /// Screenshot: journals start with what-if on (stop after 2 losses, max 3 trades a day,
+    /// daily loss cap $500).
+    #[arg(long, requires = "screenshot")]
+    journal_what_if: bool,
     /// Screenshot: DOMs start with this trade panel list open: `qty` or `bracket`.
     #[arg(long, requires = "screenshot", value_parser = ["qty", "bracket"])]
     panel_menu: Option<String>,
@@ -2580,6 +2584,7 @@ where
                 strategies_demo: cli.strategies_demo,
                 account_menu: cli.account_menu,
                 journal_tags: cli.journal_tags,
+                journal_what_if: cli.journal_what_if,
                 panel_menu: cli.panel_menu.as_deref().map(|m| match m {
                     "bracket" => trade_bar::PanelMenu::Bracket,
                     _ => trade_bar::PanelMenu::Qty,

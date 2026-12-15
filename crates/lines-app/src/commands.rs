@@ -166,6 +166,8 @@ pub enum Command {
     JournalGroup(crate::wsdoc::JournalGroup),
     /// The focused journal: which accounts it shows (every account, one group, one account).
     JournalFilter(JournalFilterCmd),
+    /// The focused journal's what-if: on/off (`None`), or one rule turned on or off.
+    JournalWhatIf(Option<crate::journal_view::WhatIfPreset>),
     /// The focused chart's studies menu (VWAPs, volume profile, levels; templates).
     Studies,
     /// The focused chart keeps its own studies (a copy of its symbol's), or takes its symbol's
@@ -975,6 +977,8 @@ pub fn label(c: Command) -> String {
             crate::wsdoc::JournalGroup::Tags => "Journal: P&L by tag",
         }
         .into(),
+        Command::JournalWhatIf(None) => "Journal: what-if on/off".into(),
+        Command::JournalWhatIf(Some(p)) => format!("Journal: what-if: {}", p.label()),
         Command::JournalFilter(f) => match f {
             JournalFilterCmd::All => "Journal: show all accounts",
             JournalFilterCmd::Next => "Journal: show the next account or group",
@@ -1183,6 +1187,11 @@ pub fn palette() -> Vec<Command> {
         Command::JournalGroup(crate::wsdoc::JournalGroup::Tags),
         Command::JournalFilter(JournalFilterCmd::All),
         Command::JournalFilter(JournalFilterCmd::Next),
+        Command::JournalWhatIf(None),
+        Command::JournalWhatIf(Some(crate::journal_view::WhatIfPreset::StopAfterLosses)),
+        Command::JournalWhatIf(Some(crate::journal_view::WhatIfPreset::MaxTrades)),
+        Command::JournalWhatIf(Some(crate::journal_view::WhatIfPreset::DailyLossCap)),
+        Command::JournalWhatIf(Some(crate::journal_view::WhatIfPreset::Cooldown)),
         Command::Studies,
         Command::SeparateStudies,
         Command::TimeframeMenu,

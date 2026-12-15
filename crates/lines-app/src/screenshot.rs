@@ -82,6 +82,8 @@ pub struct Shot {
     pub account_menu: bool,
     /// The journal's tag editor open (`--journal-tags`).
     pub journal_tags: bool,
+    /// Journals start with what-if on (`--journal-what-if`).
+    pub journal_what_if: bool,
     /// DOMs start with this trade panel list open (`--panel-menu`).
     pub panel_menu: Option<crate::trade_bar::PanelMenu>,
     /// Chain panes start with this ticket open (`--chain-ticket`).
@@ -263,6 +265,7 @@ pub fn run(registry: FeedRegistry, ws: Workspace, mut shot: Shot) -> Result<i32>
         strategies_demo,
         account_menu,
         journal_tags,
+        journal_what_if,
         panel_menu,
         chain_ticket,
         pnl,
@@ -358,6 +361,7 @@ pub fn run(registry: FeedRegistry, ws: Workspace, mut shot: Shot) -> Result<i32>
     }
     trading.start_account_menu = account_menu;
     trading.start_journal_tags = journal_tags;
+    trading.start_journal_what_if = journal_what_if;
     trading.start_panel_menu = panel_menu;
     trading.start_chain_ticket = chain_ticket;
     trading.start_editor = bracket_editor;

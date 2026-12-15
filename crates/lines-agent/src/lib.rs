@@ -36,7 +36,8 @@ pub use ipc::{Endpoint, PeerInfo, TokenFile, default_endpoint, default_token_pat
 pub use protocol::{MAX_FRAME_BYTES, PROTOCOL_VERSION};
 pub use server::{AgentServer, ServerConfig};
 pub use state::{
-    AccountSummary, BarItem, BarsSnapshot, BookLevel, FillSummary, MAX_TEXT_BYTES,
-    NullReadProvider, OrderSummary, PaneSummary, PositionSummary, QuoteSnapshot, ReadProvider,
-    StrategySummary, WorkspaceSummary,
+    AccountSummary, BarItem, BarsSnapshot, BookLevel, FillSummary, JournalTradeSummary,
+    JournalTradesQuery, MAX_JOURNAL_TAGS, MAX_TAG_BYTES, MAX_TEXT_BYTES, NullReadProvider,
+    OrderSummary, PaneSummary, PositionSummary, QuoteSnapshot, ReadProvider, StrategySummary,
+    WhatIfOutcome, WhatIfQuery, WhatIfSummary, WhatIfTotals, WorkspaceSummary,
 };

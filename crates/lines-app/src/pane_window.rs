@@ -85,9 +85,10 @@ fn command(cmd: Command) -> Option<Command> {
         // The replay is app-wide too (Go to is the main window's prompt).
         Command::Replay(r) if r != crate::commands::ReplayCmd::GoTo => Some(cmd),
         // A popped-out journal's own views (its menu's Show and Accounts lists).
-        Command::JournalGroup(_) | Command::JournalAllDates | Command::JournalFilter(_) => {
-            Some(cmd)
-        }
+        Command::JournalGroup(_)
+        | Command::JournalAllDates
+        | Command::JournalFilter(_)
+        | Command::JournalWhatIf(_) => Some(cmd),
         _ => None,
     }
 }
@@ -178,10 +179,12 @@ impl PaneWindow {
             Some(
                 c @ (Command::JournalGroup(_)
                 | Command::JournalAllDates
-                | Command::JournalFilter(_)),
+                | Command::JournalFilter(_)
+                | Command::JournalWhatIf(_)),
             ) => {
                 if let PaneHandle::Journal(j) = &self.handle {
                     j.update(cx, |v, cx| match c {
+                        Command::JournalWhatIf(p) => crate::workspace::journal_what_if(v, p, cx),
                         Command::JournalGroup(g) => v.set_group(g, cx),
                         Command::JournalFilter(f) => {
                             // A row no longer listed: nothing changes (the menu reopens fresh).

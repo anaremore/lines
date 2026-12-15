@@ -62,6 +62,10 @@ const STAGED: &str = "buy limit 6011.00 stop 6009.00 target 6023.00";
 /// Three paper round trips (the tag editor's scenes need a few trades).
 const JOURNAL_TAGS_SCRIPT: &str = "buy 1 mkt; ack; print 6011.50; wait 10; sell 1 mkt; ack; buy 2 mkt; ack; wait 10; sell 2 mkt; ack; buy 1 mkt; ack; wait 5; sell 1 mkt; ack";
 
+/// Five one-lot round trips: two losses, then two winners and a loss (the what-if skips the
+/// last three after the second loss).
+const JOURNAL_WHAT_IF_SCRIPT: &str = "print 6010.00; buy 1 mkt; ack; print 6004.00; wait 10; sell 1 mkt; ack; buy 1 mkt; ack; print 6000.00; wait 10; sell 1 mkt; ack; buy 1 mkt; ack; print 6009.00; wait 10; sell 1 mkt; ack; buy 1 mkt; ack; print 6015.00; wait 10; sell 1 mkt; ack; buy 1 mkt; ack; print 6011.00; wait 10; sell 1 mkt; ack";
+
 /// The scenes. `dir` holds the workspace files some of them use.
 pub fn scenes(dir: &Path) -> Vec<Scene> {
     let ws = |f: &str| dir.join(f).display().to_string();
@@ -690,6 +694,20 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
         a.push("--paper".into());
         a.push(JOURNAL_TAGS_SCRIPT.into());
         v.push(s(name, false, end, a));
+    }
+    // The journal's what-if (stop after 2 losses, max 3 trades a day, $500 daily loss cap):
+    // two losses, then the winners after them skipped, struck through.
+    for (name, theme, quick) in [
+        ("journal-what-if-dark", "dark", true),
+        ("journal-what-if-light", "light", false),
+    ] {
+        let mut a = vec!["--workspace".into(), ws("journal-tab.json")];
+        a.extend(args(&format!(
+            "--size 1400x800 --theme {theme} --journal-what-if"
+        )));
+        a.push("--paper".into());
+        a.push(JOURNAL_WHAT_IF_SCRIPT.into());
+        v.push(s(name, quick, end, a));
     }
     // A broker's executions made outside Lines (synthetic): fee-table estimates labelled,
     // MAE/MFE "no data" where Lines' prints didn't cover a trade, consistency progress.
