@@ -360,3 +360,79 @@ fn pruning_keeps_the_newest_trade_dates() {
     assert!(!path.with_extension("jsonl.tmp").exists());
     drop(s);
 }
+
+/// A hand-edited (deserialized) policy is checked where it is used, not only in Settings: a
+/// ceiling outside 1 to 100 % and an unusable tier can't be judged, so entries wait.
+#[test]
+fn malformed_saved_policies_fail_closed() {
+    let p = preset(Some(3_000), Some((2_000, DrawdownMode::Intraday, None)));
+    let st = RuleStatus {
+        today: Some(Money::ZERO),
+        to_profit_target: Some(Money::whole(3_000)),
+        to_drawdown: Some(Money::whole(2_000)),
+        ..Default::default()
+    };
+    let v = view(st, p, Money::ZERO);
+    for pct in [0u8, 101, 255] {
+        let c: Ceiling = serde_json::from_str(&format!(
+            r#"{{"pct":{pct},"of":"profit_target","on_reach":"pause_and_flatten"}}"#
+        ))
+        .unwrap();
+        assert!(ceiling(&c, &v).is_err(), "{pct} %");
+    }
+    let ok: Ceiling =
+        serde_json::from_str(r#"{"pct":28,"of":"profit_target","on_reach":"pause"}"#).unwrap();
+    assert_eq!(ceiling(&ok, &v).unwrap().level, CeilingLevel::Clear);
+    for bad in [
+        r#"{"min_cushion_pct":50,"factor":{"num":0,"den":2}}"#,
+        r#"{"min_cushion_pct":50,"factor":{"num":1,"den":0}}"#,
+        r#"{"min_cushion_pct":101,"factor":{"num":1,"den":2}}"#,
+    ] {
+        let t: Tier = serde_json::from_str(bad).unwrap();
+        let tiers = policy::sorted(&[Tier::defaults()[0], t]);
+        assert!(tier_for(&tiers, &v).is_err(), "{bad}");
+    }
+    assert_eq!(tier_for(&policy::sorted(&Tier::defaults()), &v), Ok(0));
+}
+
+/// Products that overflow `i128` read as reached (ceiling) or not met (tier), never wrapped.
+#[test]
+fn policy_arithmetic_never_wraps() {
+    let huge = Money(i128::MAX / 50);
+    assert_eq!(
+        ceiling_level(huge, 28, Money::whole(3_000)),
+        CeilingLevel::Reached
+    );
+    let tiers = policy::sorted(&Tier::defaults());
+    assert_eq!(tier_rank(&tiers, huge, Money(i128::MAX / 50)), tiers.len());
+    let fig = policy::CeilingFigures {
+        level: CeilingLevel::Reached,
+        today: huge,
+        base: Money::whole(1),
+    };
+    assert_eq!(fig.pct_now(), 0);
+}
+
+/// A drift that doesn't fit `i64` is refused, never wrapped.
+#[test]
+fn drift_never_wraps() {
+    let nq = catalog::get(catalog::NQ).unwrap();
+    let r = drift(Some(i64::MAX), Some(-1), MemberSize::ONE, &nq, &nq);
+    assert!(r.is_err());
+    assert_eq!(split(1, i64::MIN), (-1, i64::MIN + 1));
+}
+
+/// A header of version 0 and a date with extra parts are refused.
+#[test]
+fn origin_headers_and_dates_are_strict() {
+    assert!(parse(b"{\"copier_origins\":0}\n").is_err());
+    let line = |date: &str| {
+        format!(
+            "{{\"copier_origins\":1}}\n{{\"origin\":1,\"at\":10000,\"date\":\"{date}\",\"group\":\"Copy\",\"leader_event\":{{\"account\":\"l\"}},\"follower\":\"f\",\"result\":\"placed\"}}\n"
+        )
+    };
+    let good = parse(line("2026-11-10").as_bytes()).unwrap();
+    assert_eq!((good.records.len(), good.skipped), (1, 0));
+    let bad = parse(line("2026-11-10-7").as_bytes()).unwrap();
+    assert_eq!((bad.records.len(), bad.skipped), (0, 1));
+}

@@ -30,16 +30,24 @@ impl CeilingFigures {
         if self.base.0 <= 0 {
             return 0;
         }
-        self.today.0 * 100 / self.base.0
+        self.today.0.checked_mul(100).map_or(0, |d| d / self.base.0)
     }
 }
 
-/// `D × 100 ≥ pct × B` and the warning band, exact.
+/// `D × 100 ≥ pct × B` and the warning band, exact. A product that overflows reads as
+/// reached (fail closed); [`ceiling`] checks `pct` and `B` first.
 pub fn ceiling_level(today: Money, pct: u8, base: Money) -> CeilingLevel {
-    let d100 = today.0 * 100;
-    if d100 >= i128::from(pct) * base.0 {
-        CeilingLevel::Reached
-    } else if today.0 > 0 && d100 >= i128::from(pct.saturating_sub(3)) * base.0 {
+    let (Some(d100), Some(at)) = (
+        today.0.checked_mul(100),
+        i128::from(pct).checked_mul(base.0),
+    ) else {
+        return CeilingLevel::Reached;
+    };
+    if d100 >= at {
+        return CeilingLevel::Reached;
+    }
+    let warn = i128::from(pct.saturating_sub(3)).checked_mul(base.0);
+    if today.0 > 0 && warn.is_none_or(|w| d100 >= w) {
         CeilingLevel::Warn
     } else {
         CeilingLevel::Clear
@@ -47,8 +55,12 @@ pub fn ceiling_level(today: Money, pct: u8, base: Money) -> CeilingLevel {
 }
 
 /// The ceiling for a follower's account event. `Err` (with the reason, shown) when the account
-/// can't be judged: no prop rules, no profit target, today's P&L unknown.
+/// can't be judged: no prop rules, no profit target, today's P&L unknown, or a saved ceiling
+/// outside 1 to 100 % (a hand-edited file: checked here too, never only in Settings).
 pub fn ceiling(c: &Ceiling, view: &AccountView) -> Result<CeilingFigures, String> {
+    if !(1..=100).contains(&c.pct) {
+        return Err("the consistency ceiling is 1 to 100 %".into());
+    }
     let rules = view
         .rules
         .as_ref()
@@ -70,9 +82,16 @@ pub fn ceiling(c: &Ceiling, view: &AccountView) -> Result<CeilingFigures, String
             let to_target = rules
                 .to_profit_target
                 .ok_or("the account's total profit isn't known yet")?;
-            t.max(t - to_target + view.unrealised)
+            let total =
+                t.0.checked_sub(to_target.0)
+                    .and_then(|x| x.checked_add(view.unrealised.0))
+                    .ok_or("the account's total profit is out of range")?;
+            t.max(Money(total))
         }
     };
+    if base.0 <= 0 {
+        return Err("the consistency ceiling's base isn't above zero".into());
+    }
     Ok(CeilingFigures {
         level: ceiling_level(today, c.pct, base),
         today,
@@ -88,17 +107,33 @@ pub fn sorted(tiers: &[Tier]) -> Vec<Tier> {
 }
 
 /// The tier a cushion `c` of a drawdown `a` falls in: its index in [`sorted`] order, or
-/// `tiers.len()` below the lowest (entries pause). `C × 100 ≥ min_pct × A`, exact.
+/// `tiers.len()` below the lowest (entries pause). `C × 100 ≥ min_pct × A`, exact; a product
+/// that overflows doesn't meet the tier (fail toward smaller copies).
 pub fn tier_rank(sorted: &[Tier], cushion: Money, amount: Money) -> usize {
     sorted
         .iter()
-        .position(|t| cushion.0 * 100 >= i128::from(t.min_cushion_pct) * amount.0)
+        .position(|t| {
+            match (
+                cushion.0.checked_mul(100),
+                i128::from(t.min_cushion_pct).checked_mul(amount.0),
+            ) {
+                (Some(c), Some(need)) => c >= need,
+                _ => false,
+            }
+        })
         .unwrap_or(sorted.len())
 }
 
 /// The raw tier rank for a follower's account event. `Err` (shown) when the cushion or the
-/// drawdown isn't known.
+/// drawdown isn't known, or a saved tier is unusable (a cushion over 100 %, a zero factor: a
+/// hand-edited file, checked here too).
 pub fn tier_for(sorted: &[Tier], view: &AccountView) -> Result<usize, String> {
+    if sorted
+        .iter()
+        .any(|t| t.min_cushion_pct > 100 || t.factor.num == 0 || t.factor.den == 0)
+    {
+        return Err("a drawdown tier is unusable (cushion over 100 % or a zero size)".into());
+    }
     let amount = view
         .limits
         .rules_in_force

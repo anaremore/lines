@@ -40,7 +40,10 @@ pub fn drift(
         return Ok(Drift::Unknown);
     };
     Ok(match map_position(l, size, from, to)? {
-        Mapped::Whole(e) => Drift::Exact(e - f),
+        Mapped::Whole(e) => Drift::Exact(
+            e.checked_sub(f)
+                .ok_or_else(|| Reject::new(RejectCode::Invalid, "the drift is out of range"))?,
+        ),
         Mapped::NotWhole { num, den } => Drift::NonWhole { num, den },
     })
 }
@@ -51,7 +54,10 @@ pub fn split(cur: i64, owed: i64) -> (i64, i64) {
     if cur == 0 || owed == 0 || cur.signum() == owed.signum() {
         return (0, owed);
     }
-    let reduce = owed.signum() * owed.abs().min(cur.abs());
+    // |reduce| ≤ |owed| with the same sign, so `owed − reduce` can't overflow; `unsigned_abs`
+    // keeps i64::MIN exact.
+    let mag = owed.unsigned_abs().min(cur.unsigned_abs());
+    let reduce = i64::try_from(mag).map_or(owed, |m| owed.signum() * m);
     (reduce, owed - reduce)
 }
 
@@ -60,7 +66,7 @@ fn market(account: &AccountId, contract: ContractKey, signed: i64) -> OrderSpec 
         account: account.clone(),
         contract,
         side: if signed > 0 { Side::Buy } else { Side::Sell },
-        qty: Qty(signed.abs()),
+        qty: Qty(signed.saturating_abs()),
         kind: OrderKind::Market,
     }
 }

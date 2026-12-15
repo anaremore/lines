@@ -106,7 +106,7 @@ impl Rig {
         r.engine.set_groups(&groups);
         // The app seeds the engine with each account's latest view from its cache; here a
         // settings command publishes one (a flat account has no other event yet).
-        for a in ["f", "g"] {
+        for a in ["l", "f", "g"] {
             r.core.submit(
                 r.now(),
                 Source::Test,
@@ -149,6 +149,33 @@ impl Rig {
             self.events.extend(evs);
         }
         self.records.extend(self.engine.take_records());
+    }
+
+    /// Core events into the engine only: its actions stay unsent (in flight, unanswered).
+    fn feed(&mut self) {
+        self.engine.tick(self.now(), self.date);
+        for e in self.core.drain() {
+            self.engine.on_event(self.now(), self.date, &e);
+            self.events.push(e);
+        }
+    }
+
+    fn submit(&mut self, c: Command) {
+        self.core.submit(self.now(), Source::Dom, Instant::now(), c);
+    }
+
+    fn modify(&mut self, order: OrderId, qty: Option<i64>, price: Option<f64>) {
+        self.submit(Command::ModifyOrder {
+            account: id("l"),
+            order,
+            qty: qty.map(Qty),
+            price: price.map(px),
+            move_bracket: false,
+        });
+    }
+
+    fn status(&self, a: &str) -> lines_trading::copier::FollowerStatus {
+        self.engine.status("Copy", &id(a)).unwrap()
     }
 
     /// The next trade date, for the core (its clock) and the engine alike.
@@ -282,9 +309,24 @@ fn fills_mode_copies_the_cumulative_position() {
         e,
         Event::Command { source: Source::Copier(g), result: Ok(_), .. } if *g == gid
     )));
-    // One origin record per follower action, every one placed.
+    // One origin record per follower action, every one placed, each naming the leader's
+    // order whose fill it copies.
     assert_eq!(r.records.len(), r.log.len());
     assert!(r.records.iter().all(|x| x.result == CopyResult::Placed));
+    let leader_fills: BTreeSet<OrderId> = r
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Fill(f) if f.account == id("l") => Some(f.order),
+            _ => None,
+        })
+        .collect();
+    assert!(r.records.iter().all(|x| {
+        x.leader_event.account == id("l")
+            && x.leader_event
+                .fill
+                .is_some_and(|o| leader_fills.contains(&o))
+    }));
     // In line now.
     let d = r.engine.drift("Copy", &id("f"), nq()).unwrap();
     assert_eq!(d.drift, Drift::Exact(0));
@@ -618,6 +660,27 @@ fn the_engine_is_deterministic() {
 /// A venue broker that accepts every request silently.
 struct Venue;
 
+/// A venue that calls itself "paper" but isn't a simulation: still a venue to the gate.
+struct NamedPaper;
+
+impl Broker for NamedPaper {
+    fn name(&self) -> &str {
+        "paper"
+    }
+    fn capabilities(&self) -> BrokerCaps {
+        Venue.capabilities()
+    }
+    fn request(&mut self, _now: UtcMillis, _req: BrokerRequest) {}
+    fn market(&mut self, _now: UtcMillis, _c: ContractKey, _i: &MarketInput) {}
+    fn poll(&mut self, _now: UtcMillis, _out: &mut Vec<BrokerEvent>) {}
+    fn next_wake(&self) -> Option<UtcMillis> {
+        None
+    }
+    fn snapshot(&self) -> BrokerSnapshot {
+        BrokerSnapshot::default()
+    }
+}
+
 impl Broker for Venue {
     fn name(&self) -> &str {
         "venue"
@@ -685,11 +748,20 @@ fn the_copier_gate_holds_venue_followers() {
     paper.add_account(AccountConfig::paper("p", 50_000), None);
     assert!(result(&mut paper, copier, place("p")).is_ok());
 
-    let mut core = TradingCore::new(Box::new(Venue));
-    core.add_account(AccountConfig::paper("v", 50_000), None);
     let denied = |r: Result<Vec<OrderId>, lines_trading::Reject>| {
         r.expect_err("denied").code == RejectCode::Copier
     };
+    // A venue named "paper" isn't paper: live, off.
+    let mut named = TradingCore::new(Box::new(NamedPaper));
+    named.add_account(AccountConfig::paper("n", 50_000), None);
+    assert_eq!(
+        named.copier_follower_kind(&id("n")),
+        lines_trading::FollowerKind::Live
+    );
+    assert!(denied(result(&mut named, copier, place("n"))));
+
+    let mut core = TradingCore::new(Box::new(Venue));
+    core.add_account(AccountConfig::paper("v", 50_000), None);
     // Unknown kind: live, off.
     assert!(denied(result(&mut core, copier, place("v"))));
     assert!(denied(result(
@@ -785,4 +857,336 @@ fn the_copier_never_sends_other_commands() {
         let e = result(&mut core, copier, c).unwrap_err();
         assert_eq!(e.code, RejectCode::Copier);
     }
+}
+
+// ---- review round: throttles, locks, Match leader, mirrors --------------------------------
+
+fn ceiling(pct: u8, on_reach: OnReach) -> FollowerPolicy {
+    FollowerPolicy {
+        consistency_ceiling: Some(Ceiling {
+            pct,
+            of: CeilingBase::ProfitTarget,
+            on_reach,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A ceiling-only follower whose account event hasn't come yet can't be judged: its entries
+/// wait (fail closed) while another follower copies. An account event that came before its
+/// group is judged as soon as the group arrives.
+#[test]
+fn a_ceiling_not_judged_yet_fails_closed() {
+    let mut r = Rig::new(with_policy("f", ceiling(10, OnReach::Pause)));
+    // A fresh engine: the groups, but no account events yet.
+    r.engine = CopierEngine::new(1);
+    let groups = r.core.groups().to_vec();
+    r.engine.set_groups(&groups);
+    r.pump();
+    assert_eq!(
+        r.status("f").paused.as_deref(),
+        Some("Paused: today's P&L isn't known yet")
+    );
+    r.leader_market(Side::Buy, 1);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 1));
+    assert!(r.records.iter().any(|x| {
+        x.follower == id("f")
+            && x.result == CopyResult::Refused
+            && x.reason.as_deref() == Some("Paused: today's P&L isn't known yet")
+    }));
+
+    // Account events first, then the groups: judged at once.
+    let mut r = Rig::new(with_policy("f", ceiling(10, OnReach::Pause)));
+    r.engine = CopierEngine::new(1);
+    r.engine.tick(r.now(), r.date);
+    for a in ["f", "g"] {
+        r.submit(Command::SetMaxOrderQty {
+            account: id(a),
+            max: None,
+        });
+    }
+    r.pump();
+    let groups = r.core.groups().to_vec();
+    r.engine.set_groups(&groups);
+    assert_eq!(r.status("f").paused, None);
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("f", nq()), 1);
+}
+
+/// A ceiling on an account without prop rules pauses it as soon as its account event is seen.
+#[test]
+fn a_ceiling_without_prop_rules_pauses_at_once() {
+    let mut g = copy_group(&[]);
+    // The leader is g; l (no prop rules) follows with a ceiling.
+    g.leader = Some(id("g"));
+    g.throttle
+        .insert(id("l"), ceiling(10, OnReach::PauseAndFlatten));
+    let r = Rig::new(g);
+    let s = r.engine.status("Copy", &id("l")).unwrap();
+    assert!(s.paused.as_deref().unwrap().contains("prop rules"), "{s:?}");
+}
+
+/// Switching a paused ceiling off lifts its pause and warning at once; a new trade date ends
+/// yesterday's warning even before a new account event.
+#[test]
+fn a_ceiling_switched_off_or_rolled_over_lets_go() {
+    let mut r = Rig::new(with_policy("f", ceiling(10, OnReach::Pause)));
+    r.leader_market(Side::Buy, 1);
+    r.both(21_016.0);
+    assert!(r.status("f").paused.is_some());
+    // Off.
+    r.core.restore_groups(vec![copy_group(&[])]);
+    let groups = r.core.groups().to_vec();
+    r.engine.set_groups(&groups);
+    let s = r.status("f");
+    assert_eq!((s.paused, s.warning), (None, None));
+    r.leader_market(Side::Buy, 1);
+    assert_eq!(r.pos("f", nq()), 2, "entries copy again");
+
+    // A warning yesterday is gone today.
+    let mut r = Rig::new(with_policy("f", ceiling(10, OnReach::Pause)));
+    r.leader_market(Side::Buy, 1);
+    r.both(21_014.0);
+    assert!(r.status("f").warning.is_some());
+    r.next_day();
+    r.pump();
+    assert_eq!(r.status("f").warning, None);
+}
+
+/// A copy that ends without filling (canceled here) lets go of its contract's size lock.
+#[test]
+fn an_unfilled_copy_releases_its_lock() {
+    let mut g = copy_group(&[]);
+    g.members = vec![id("l"), id("f")];
+    g.copy = Some(CopyMode::WorkingOrders);
+    let mut r = Rig::new(g);
+    let lo = r.leader(
+        Side::Buy,
+        1,
+        OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    );
+    r.wait();
+    assert_eq!(
+        r.engine.locked_size("Copy", &id("f"), nq()),
+        Some(MemberSize::ONE)
+    );
+    r.submit(Command::CancelOrder {
+        account: id("l"),
+        order: lo,
+    });
+    r.pump();
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 0);
+    assert_eq!(r.engine.locked_size("Copy", &id("f"), nq()), None);
+}
+
+/// Match leader twice before the first fills is refused (it would double the position), and a
+/// trim to a lower drawdown tier re-locks the copies at that tier's size.
+#[test]
+fn match_leader_waits_for_its_orders_and_relocks_a_trim() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    r.submit(Command::PlaceOrder(OrderSpec {
+        account: id("f"),
+        contract: nq(),
+        side: Side::Sell,
+        qty: Qty(1),
+        kind: OrderKind::Market,
+    }));
+    r.pump();
+    r.wait();
+    assert_eq!(r.pos("f", nq()), 1);
+    r.engine.match_leader("Copy", &id("f"), nq()).unwrap();
+    let e = r.engine.match_leader("Copy", &id("f"), nq()).unwrap_err();
+    assert_eq!(e.message, "copy orders are still working on this contract");
+    r.pump();
+    r.wait();
+    assert_eq!(r.pos("f", nq()), 2, "matched once");
+
+    // Tiers: 4 open at 1/1, then the cushion falls to 1/4.
+    let p = FollowerPolicy {
+        buffer_tiers: Tier::defaults(),
+        ..Default::default()
+    };
+    let mut r = Rig::new(with_policy("f", p));
+    r.both(21_000.0);
+    r.leader_market(Side::Buy, 4);
+    r.both(20_985.0);
+    assert_eq!(r.status("f").size, Some(MemberSize { num: 1, den: 4 }));
+    assert_eq!(
+        r.engine.locked_size("Copy", &id("f"), nq()),
+        Some(MemberSize::ONE)
+    );
+    r.engine.match_leader("Copy", &id("f"), nq()).unwrap();
+    r.pump();
+    r.wait();
+    assert_eq!(r.pos("f", nq()), 1, "trimmed to 4 × 1/4");
+    assert_eq!(
+        r.engine.locked_size("Copy", &id("f"), nq()),
+        Some(MemberSize { num: 1, den: 4 })
+    );
+    assert_eq!(
+        r.engine.drift("Copy", &id("f"), nq()).unwrap().drift,
+        Drift::Exact(0)
+    );
+}
+
+fn working_group() -> AccountGroup {
+    let mut g = copy_group(&[]);
+    g.members = vec![id("l"), id("f")];
+    g.copy = Some(CopyMode::WorkingOrders);
+    g
+}
+
+/// A leader's order grown while the follower's entries are paused: the mirror can't follow,
+/// so it is canceled and the refusal recorded. The pause here comes from a saved ceiling of
+/// 0 % (a hand-edited file), which can't be judged.
+#[test]
+fn a_mirror_isnt_grown_while_paused() {
+    let mut r = Rig::new(working_group());
+    let lo = r.leader(
+        Side::Buy,
+        1,
+        OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    );
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 1);
+    let mut g = working_group();
+    g.throttle
+        .insert(id("f"), ceiling(0, OnReach::PauseAndFlatten));
+    r.core.restore_groups(vec![g]);
+    let groups = r.core.groups().to_vec();
+    r.engine.set_groups(&groups);
+    assert!(r.status("f").paused.unwrap().contains("1 to 100"));
+    assert!(
+        !r.log.iter().any(|a| a.kind == ActionKind::Flatten),
+        "an unjudged ceiling never flattens"
+    );
+    r.modify(lo, Some(3), None);
+    r.pump();
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 0, "canceled");
+    assert!(
+        !r.log
+            .iter()
+            .any(|a| matches!(a.kind, ActionKind::Modify { .. }))
+    );
+    assert!(r.records.iter().any(|x| {
+        x.result == CopyResult::Refused
+            && x.reason.as_deref().is_some_and(|m| m.contains("1 to 100"))
+    }));
+}
+
+/// A move the follower's core refuses cancels the mirror and unlinks it, so a later leader
+/// fill sends only what it owes (no phantom copy of the leader's still-working order).
+#[test]
+fn a_refused_mirror_move_cancels_the_mirror() {
+    let mut r = Rig::new(working_group());
+    r.submit(Command::SetMaxOrderQty {
+        account: id("f"),
+        max: Some(2),
+    });
+    r.pump();
+    let lo = r.leader(
+        Side::Buy,
+        1,
+        OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    );
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 1);
+    r.modify(lo, Some(5), None);
+    r.pump();
+    r.wait();
+    assert!(
+        r.log.iter().any(|a| matches!(
+            a.kind,
+            ActionKind::Modify {
+                qty: Some(Qty(5)),
+                ..
+            }
+        )),
+        "the move was sent"
+    );
+    assert!(
+        r.records.iter().any(|x| x.result == CopyResult::Refused),
+        "and refused"
+    );
+    assert_eq!(
+        r.core.open_orders(&id("f")).count(),
+        0,
+        "the mirror is canceled"
+    );
+    // The leader's 5-lot still works; its 1-lot market fill copies 1.
+    r.leader_market(Side::Buy, 1);
+    assert_eq!((r.pos("l", nq()), r.pos("f", nq())), (1, 1));
+}
+
+/// Two moves while the mirror's place is unanswered both reach it (price, then size).
+#[test]
+fn moves_before_the_mirror_is_known_add_up() {
+    let mut r = Rig::new(working_group());
+    let cid = r.core.submit(
+        r.now(),
+        Source::Dom,
+        Instant::now(),
+        Command::PlaceOrder(OrderSpec {
+            account: id("l"),
+            contract: nq(),
+            side: Side::Buy,
+            qty: Qty(1),
+            kind: OrderKind::Limit {
+                price: px(20_990.0),
+            },
+        }),
+    );
+    r.feed();
+    let lo = r
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Command {
+                id, result: Ok(o), ..
+            } if *id == cid => Some(o[0]),
+            _ => None,
+        })
+        .unwrap();
+    r.modify(lo, None, Some(20_995.0));
+    r.t += LAT + 1;
+    r.core.tick(r.now());
+    r.feed();
+    r.modify(lo, Some(2), None);
+    r.t += LAT + 1;
+    r.core.tick(r.now());
+    r.feed();
+    assert!(
+        !r.log.iter().any(|a| a.follower == id("f")),
+        "the mirror's place is still unsent"
+    );
+    r.pump();
+    r.wait();
+    let moves: Vec<_> = r
+        .log
+        .iter()
+        .filter_map(|a| match a.kind {
+            ActionKind::Modify { qty, price, .. } => Some((qty, price)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moves, vec![(Some(Qty(2)), Some(px(20_995.0)))]);
+    let o = r.core.open_orders(&id("f")).next().unwrap().clone();
+    assert_eq!(
+        (o.qty, o.kind),
+        (
+            Qty(2),
+            OrderKind::Limit {
+                price: px(20_995.0)
+            }
+        )
+    );
 }

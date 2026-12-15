@@ -162,6 +162,9 @@ struct Follower {
     resumed_on: Option<CivilDate>,
     /// A throttle that can't be judged now (fail closed: entries wait), and why.
     policy_error: Option<String>,
+    /// The consistency ceiling was judged from an account event (until then entries wait:
+    /// today's P&L isn't known).
+    ceiling_seen: bool,
     /// The drawdown tier rank in force and the trade date it was set on.
     tier: Option<(CivilDate, usize)>,
     /// The size each contract's open copies were made at (until the follower is flat there).
@@ -180,9 +183,10 @@ struct InFlight {
     follower: AccountId,
     cause: LeaderCause,
     command: Option<CommandId>,
-    /// For a place: the follower's contract, side and quantity, and the leader order it
-    /// mirrors.
-    place: Option<(ContractKey, Side, Qty, Option<OrderId>)>,
+    /// For a place: the follower's contract, side and quantity.
+    place: Option<(ContractKey, Side, Qty)>,
+    /// The leader order a mirror's place or modify follows (working-orders mode).
+    leader_order: Option<OrderId>,
 }
 
 /// The copier (module docs).
@@ -201,10 +205,12 @@ pub struct CopierEngine {
     leader_orders: BTreeMap<OrderId, Order>,
     /// Open orders of followers not known as copies yet (their command's answer comes later).
     follower_orders: BTreeMap<OrderId, Order>,
-    /// Each follower's latest account event (tiers are judged again from it on a new date).
-    views: BTreeMap<AccountId, AccountView>,
-    /// Leader (account, contract)s that filled since their last position event.
-    filled: BTreeSet<(AccountId, ContractKey)>,
+    /// Each account's latest account event and the trade date it came on (throttles are
+    /// judged again from it on a new date and when a group's policy changes).
+    views: BTreeMap<AccountId, (CivilDate, AccountView)>,
+    /// Leader (account, contract)s that filled since their last position event, with the
+    /// newest fill's order (`None`: a fill made outside Lines).
+    filled: BTreeMap<(AccountId, ContractKey), Option<OrderId>>,
     next_origin: u64,
     in_flight: BTreeMap<OriginId, InFlight>,
     commands: BTreeMap<CommandId, OriginId>,
@@ -232,7 +238,7 @@ impl CopierEngine {
             leader_orders: BTreeMap::new(),
             follower_orders: BTreeMap::new(),
             views: BTreeMap::new(),
-            filled: BTreeSet::new(),
+            filled: BTreeMap::new(),
             next_origin: first_origin,
             in_flight: BTreeMap::new(),
             commands: BTreeMap::new(),
@@ -269,7 +275,34 @@ impl CopierEngine {
         });
         for (id, g) in &self.groups {
             for f in g.followers() {
-                self.followers.entry((*id, f.clone())).or_default();
+                let st = self.followers.entry((*id, f.clone())).or_default();
+                // A policy switched off lifts what it held; one still on is judged again below.
+                let p = g.throttle.get(f);
+                if p.is_none_or(|p| p.consistency_ceiling.is_none()) {
+                    st.paused_on = None;
+                    st.pause_text = None;
+                    st.resumed_on = None;
+                    st.ceiling = CeilingLevel::Clear;
+                    st.ceiling_text = None;
+                    st.ceiling_seen = false;
+                }
+                if p.is_none_or(|p| p.buffer_tiers.is_empty()) {
+                    st.tier = None;
+                }
+                st.policy_error = None;
+            }
+        }
+        // Throttles from each follower's latest account event, even one that came before its
+        // group (or before this edit of its policy).
+        if let Some(date) = self.date {
+            let views: Vec<(CivilDate, AccountView)> = self
+                .views
+                .iter()
+                .filter(|(a, _)| self.followers.keys().any(|(_, f)| f == *a))
+                .map(|(_, v)| v.clone())
+                .collect();
+            for (on, v) in views {
+                self.throttles(&v, date, on == date);
             }
         }
     }
@@ -300,7 +333,7 @@ impl CopierEngine {
         let rolled = self.date.is_some_and(|d| d != date);
         self.date = Some(date);
         if rolled {
-            let views: Vec<AccountView> = self.views.values().cloned().collect();
+            let views: Vec<AccountView> = self.views.values().map(|(_, v)| v.clone()).collect();
             for v in views {
                 self.throttles(&v, date, false);
             }
@@ -316,7 +349,8 @@ impl CopierEngine {
             Event::Order(o) => self.order(o),
             Event::Fill(f) => {
                 if self.is_leader(&f.account) {
-                    self.filled.insert((f.account.clone(), f.contract));
+                    let order = (f.order != crate::core::EXTERNAL_ORDER).then_some(f.order);
+                    self.filled.insert((f.account.clone(), f.contract), order);
                 }
             }
             Event::Position(p) => {
@@ -324,16 +358,15 @@ impl CopierEngine {
                 self.positions
                     .insert((p.account.clone(), p.contract), p.qty);
                 let key = (p.account.clone(), p.contract);
-                if self.filled.remove(&key) {
-                    self.leader_moved(&p.account, p.contract, None);
+                if let Some(order) = self.filled.remove(&key) {
+                    self.leader_moved(&p.account, p.contract, order);
                 }
                 self.settle(&p.account);
             }
             Event::Account(a) => {
                 self.loaded.insert(a.account.clone());
-                if self.followers.keys().any(|(_, f)| f == &a.account) {
-                    self.views.insert(a.account.clone(), a.clone());
-                }
+                // Every account's: a group naming it as a follower may come later.
+                self.views.insert(a.account.clone(), (date, a.clone()));
                 self.throttles(a, date, true);
             }
             _ => {}
@@ -399,6 +432,24 @@ impl CopierEngine {
         })
     }
 
+    /// The size a follower's copies on the leader's `contract` were made at, while it holds
+    /// a position or has copies working there (`None`: flat with nothing working).
+    pub fn locked_size(
+        &self,
+        group: &str,
+        follower: &AccountId,
+        contract: ContractKey,
+    ) -> Option<MemberSize> {
+        let id = self.group_id(group).ok()?;
+        let g = self.groups.get(&id)?;
+        let (fc, ..) = Self::contracts(g, follower, contract).ok()?;
+        self.followers
+            .get(&(id, follower.clone()))?
+            .locks
+            .get(&fc)
+            .copied()
+    }
+
     /// A follower's drift on the leader's `contract` (unknown while either account isn't
     /// loaded or its venue is down), with the newest failure that may explain it.
     pub fn drift(
@@ -458,6 +509,13 @@ impl CopierEngine {
             )
         })?;
         let (fc, fp, lp) = Self::contracts(&g, follower, contract)?;
+        if self.busy(id, follower, fc) {
+            // Its answer would count twice: wait until they end.
+            return Err(Reject::new(
+                RejectCode::Copier,
+                "copy orders are still working on this contract",
+            ));
+        }
         let date = self.date.unwrap_or(CivilDate::from_utc(self.now));
         let paused = self.entries_paused(&g, follower, f, date);
         let size = self
@@ -479,13 +537,17 @@ impl CopierEngine {
                 format!("{why}: Match leader would open a position"),
             ));
         }
-        if open != 0 && cur + reduce == 0 {
-            // Opening from flat: the copies are at this size.
-            self.followers
-                .get_mut(&(id, follower.clone()))
-                .expect("checked")
-                .locks
-                .insert(fc, size);
+        // The follower ends at the leader's position at this size (a trim to a lower tier
+        // included): its copies are at this size now, or it is flat.
+        let locks = &mut self
+            .followers
+            .get_mut(&(id, follower.clone()))
+            .expect("checked")
+            .locks;
+        if cur + reduce + open != 0 {
+            locks.insert(fc, size);
+        } else {
+            locks.remove(&fc);
         }
         let cause = LeaderCause {
             account: leader,
@@ -568,10 +630,11 @@ impl CopierEngine {
             return Err(format!("Paused: drawdown cushion below {lowest} %"));
         };
         base.times(t.factor)
-            .ok_or_else(|| "the copy size is too large".into())
+            .ok_or_else(|| format!("Paused: the copy size {base} × {} can't be used", t.factor))
     }
 
-    /// Why new entries aren't copied to `follower` now, if they aren't.
+    /// Why new entries aren't copied to `follower` now, if they aren't. Only a policy in force
+    /// pauses, and a ceiling not judged yet does (fail closed).
     fn entries_paused(
         &self,
         g: &AccountGroup,
@@ -579,17 +642,56 @@ impl CopierEngine {
         f: &Follower,
         date: CivilDate,
     ) -> Option<String> {
-        if f.paused_on == Some(date) {
+        let p = g.throttle.get(follower);
+        let ceiling = p.is_some_and(|p| p.consistency_ceiling.is_some());
+        let any = ceiling || p.is_some_and(|p| !p.buffer_tiers.is_empty());
+        if ceiling && f.paused_on == Some(date) {
             return Some(
                 f.pause_text
                     .clone()
                     .unwrap_or_else(|| "Paused: consistency ceiling".into()),
             );
         }
-        if let Some(e) = &f.policy_error {
+        if any && let Some(e) = &f.policy_error {
             return Some(format!("Paused: {e}"));
         }
+        if ceiling && !f.ceiling_seen {
+            return Some("Paused: today's P&L isn't known yet".into());
+        }
         self.size_now(g, follower, f).err()
+    }
+
+    /// Why a mirror made at `size` can't grow now: entries paused, or the size in force differs.
+    fn adds_wait(
+        &self,
+        id: CopyGroupId,
+        g: &AccountGroup,
+        follower: &AccountId,
+        size: MemberSize,
+        date: CivilDate,
+    ) -> Option<String> {
+        let f = self.followers.get(&(id, follower.clone()))?;
+        if let Some(why) = self.entries_paused(g, follower, f, date) {
+            return Some(why);
+        }
+        match self.size_now(g, follower, f) {
+            Ok(now) if now != size => Some(format!(
+                "Adds wait: the drawdown tier's size is {now} now, the mirror's {size}"
+            )),
+            Ok(_) => None,
+            Err(why) => Some(why),
+        }
+    }
+
+    /// The follower has copy orders working, or copy places not answered yet, on `fc`.
+    fn busy(&self, id: CopyGroupId, follower: &AccountId, fc: ContractKey) -> bool {
+        let held = self
+            .followers
+            .get(&(id, follower.clone()))
+            .is_some_and(|f| f.copies.values().any(|c| c.contract == fc));
+        held || self.in_flight.values().any(|x| {
+            x.group == id && &x.follower == follower && x.place.is_some_and(|(c, ..)| c == fc)
+        })
     }
 
     fn emit(
@@ -604,7 +706,7 @@ impl CopierEngine {
         let origin = OriginId(self.next_origin);
         self.next_origin += 1;
         let place = match &kind {
-            ActionKind::Place(s) => Some((s.contract, s.side, s.qty, leader_order)),
+            ActionKind::Place(s) => Some((s.contract, s.side, s.qty)),
             _ => None,
         };
         self.in_flight.insert(
@@ -616,6 +718,7 @@ impl CopierEngine {
                 cause: cause.clone(),
                 command: None,
                 place,
+                leader_order,
             },
         );
         self.actions.push(CopierAction {
@@ -682,7 +785,7 @@ impl CopierEngine {
             .filter(|x| x.group == id && &x.follower == follower)
             .filter_map(|x| x.place)
             .filter(|(c, ..)| *c == fc)
-            .map(|(_, side, qty, _)| side.sign() * qty.0)
+            .map(|(_, side, qty)| side.sign() * qty.0)
             .sum();
         held + sent
     }
@@ -856,7 +959,7 @@ impl CopierEngine {
         let key = (x.group, x.follower.clone());
         match result {
             Ok(ids) => {
-                if let Some((contract, side, qty, leader_order)) = x.place {
+                if let Some((contract, side, qty)) = x.place {
                     for oid in ids {
                         let filled = self
                             .follower_orders
@@ -875,7 +978,7 @@ impl CopierEngine {
                             );
                         }
                     }
-                    if let Some(lo) = leader_order {
+                    if let Some(lo) = x.leader_order {
                         self.linked(x.group, &x.follower, lo, ids.first().copied());
                     }
                 }
@@ -891,10 +994,20 @@ impl CopierEngine {
                 );
             }
             Err(r) => {
-                if let Some((.., Some(lo))) = x.place
-                    && let Some(f) = self.followers.get_mut(&key)
-                {
-                    f.links.remove(&lo);
+                match (x.place, x.leader_order) {
+                    (Some(_), Some(lo)) => {
+                        if let Some(f) = self.followers.get_mut(&key) {
+                            f.links.remove(&lo);
+                        }
+                    }
+                    (None, Some(lo)) => {
+                        // A refused move: the mirror no longer matches the leader's order, so
+                        // it is canceled, never left working wrong.
+                        if let Some(g) = self.groups.get(&x.group).cloned() {
+                            self.end_mirror(x.group, &g, &x.follower, lo, x.cause.clone());
+                        }
+                    }
+                    _ => {}
                 }
                 self.fail(x.group, &x.follower, &r.message);
                 self.record(
@@ -960,7 +1073,7 @@ impl CopierEngine {
                 follower,
                 cause,
                 ActionKind::Modify { order, qty, price },
-                None,
+                Some(leader_order),
             );
         }
     }
@@ -988,6 +1101,7 @@ impl CopierEngine {
         }
         // A follower's copy.
         let mut is_copy = false;
+        let mut ended = false;
         let keys: Vec<(CopyGroupId, AccountId)> = self
             .followers
             .keys()
@@ -1000,6 +1114,8 @@ impl CopierEngine {
             };
             is_copy = true;
             if o.state.is_terminal() || o.state == OrderState::Unresolved {
+                // A fill settles on its position event; anything else ends here.
+                ended |= o.state != OrderState::Filled;
                 let f = self.followers.get_mut(&key).expect("a follower");
                 f.copies.remove(&o.id);
                 if o.state == OrderState::Filled {
@@ -1076,6 +1192,9 @@ impl CopierEngine {
                 c.filled = o.filled;
             }
         }
+        if ended {
+            self.settle(&o.account);
+        }
         if !is_copy && self.followers.keys().any(|(_, f)| f == &o.account) {
             if o.is_open() {
                 self.follower_orders.insert(o.id, o.clone());
@@ -1140,6 +1259,25 @@ impl CopierEngine {
                             }
                         }
                     };
+                    if o.qty > b.qty
+                        && let Some(why) = self.adds_wait(id, &g, &follower, l.size, date)
+                    {
+                        // More of an entry while paused or at another tier's size: the mirror
+                        // can't follow, so it is canceled, never left smaller than the leader's.
+                        self.fail(id, &follower, &why);
+                        self.record(
+                            None,
+                            &g.name,
+                            cause.clone(),
+                            &follower,
+                            None,
+                            Vec::new(),
+                            CopyResult::Refused,
+                            Some(why),
+                        );
+                        self.end_mirror(id, &g, &follower, o.id, cause.clone());
+                        continue;
+                    }
                     let price = if b.kind == o.kind { None } else { price };
                     match l.follower_order {
                         Some(order) => {
@@ -1149,7 +1287,7 @@ impl CopierEngine {
                                 &follower,
                                 cause.clone(),
                                 ActionKind::Modify { order, qty, price },
-                                None,
+                                Some(o.id),
                             );
                         }
                         None => {
@@ -1158,7 +1296,9 @@ impl CopierEngine {
                                 .get_mut(&key)
                                 .and_then(|f| f.links.get_mut(&o.id))
                             {
-                                link.modify_wanted = Some((qty, price));
+                                // Moves while the place is in flight add up (the newest of each).
+                                let (pq, pp) = link.modify_wanted.unwrap_or((None, None));
+                                link.modify_wanted = Some((qty.or(pq), price.or(pp)));
                             }
                         }
                     }
@@ -1392,9 +1532,15 @@ impl CopierEngine {
                 if f.resumed_on.is_some_and(|d| d != date) {
                     f.resumed_on = None;
                 }
+                if !fresh {
+                    // Yesterday's warning ends with yesterday.
+                    f.ceiling = CeilingLevel::Clear;
+                    f.ceiling_text = None;
+                }
                 if let Some(c) = p.consistency_ceiling.filter(|_| fresh) {
                     match policy::ceiling(&c, a) {
                         Ok(fig) => {
+                            f.ceiling_seen = true;
                             let of = match c.of {
                                 crate::group::CeilingBase::ProfitTarget => "target",
                                 crate::group::CeilingBase::TotalProfit => "total profit",
@@ -1417,7 +1563,12 @@ impl CopierEngine {
                                 flatten = c.on_reach == OnReach::PauseAndFlatten;
                             }
                         }
-                        Err(e) => f.policy_error = Some(e),
+                        Err(e) => {
+                            f.ceiling_seen = false;
+                            f.ceiling = CeilingLevel::Clear;
+                            f.ceiling_text = None;
+                            f.policy_error = Some(e);
+                        }
                     }
                 }
                 if !p.buffer_tiers.is_empty() {

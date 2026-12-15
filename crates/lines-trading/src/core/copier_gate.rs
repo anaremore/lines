@@ -57,10 +57,12 @@ impl TradingCore {
         &self.copier
     }
 
-    /// How the gate sees `account`: every account of a paper broker's core is paper; a venue
+    /// How the gate sees `account`: every account of a paper broker's core (simulated and named
+    /// "paper") is paper; a venue
     /// account is simulated only when its venue says so (`set_account_kind`), else live.
     pub fn copier_follower_kind(&self, account: &AccountId) -> FollowerKind {
-        if self.broker.name().eq_ignore_ascii_case("paper") {
+        // Both: a venue broker that names itself "paper" is still a venue.
+        if self.broker.simulated() && self.broker.name().eq_ignore_ascii_case("paper") {
             return FollowerKind::Paper;
         }
         match self.agent.account_kinds.get(account) {

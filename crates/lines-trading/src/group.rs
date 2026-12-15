@@ -95,13 +95,17 @@ impl ContractMap {
         let from = lines_feed::catalog::get(contract.product)
             .ok_or_else(|| Reject::new(RejectCode::UnknownContract, "unknown leader product"))?;
         let to = self.product_for(&from)?;
-        Ok((
-            ContractKey {
-                product: to.id,
-                delivery: contract.delivery,
-            },
-            to,
-        ))
+        let out = ContractKey {
+            product: to.id,
+            delivery: contract.delivery,
+        };
+        if !to.lists(&out) {
+            return Err(Reject::new(
+                RejectCode::UnknownContract,
+                format!("{} doesn't list the leader's delivery", to.symbol),
+            ));
+        }
+        Ok((out, to))
     }
 
     /// Every pair is a mapping [`copy_qty`] allows (checked when the map is saved).
@@ -181,8 +185,12 @@ pub enum Mapped {
 /// `from` to `to` or the size is unusable (a zero denominator).
 fn scaled(q: i64, size: MemberSize, from: &Product, to: &Product) -> Result<Mapped, Reject> {
     let (uf, ut) = mapping(from, to)?;
-    if size.den == 0 {
-        return Err(Reject::new(RejectCode::Invalid, "a size can't be n/0"));
+    // A hand-edited file can hold either: 0/n would flatten every copy, n/0 divides by zero.
+    if size.den == 0 || size.num == 0 {
+        return Err(Reject::new(
+            RejectCode::Invalid,
+            format!("a size can't be {size}"),
+        ));
     }
     let n = i128::from(q) * i128::from(size.num) * uf;
     let d = i128::from(size.den) * ut;
@@ -366,8 +374,11 @@ impl MemberSize {
     }
 
     /// `self × other`, reduced by their gcd (a ratio times a tier factor). `None` if a part
-    /// doesn't fit a `u32`.
+    /// doesn't fit a `u32` or either size has a zero part (unusable, from a hand-edited file).
     pub fn times(self, other: MemberSize) -> Option<MemberSize> {
+        if self.num == 0 || self.den == 0 || other.num == 0 || other.den == 0 {
+            return None;
+        }
         let n = u64::from(self.num) * u64::from(other.num);
         let d = u64::from(self.den) * u64::from(other.den);
         let g = gcd(i128::from(n), i128::from(d)).max(1) as u64;
@@ -772,6 +783,34 @@ mod tests {
         assert_eq!(
             out,
             vec![g("Evals", &["a", "b"]), g("Funded", &["unknown-yet"])]
+        );
+    }
+
+    /// Sizes from a hand-edited file are checked where they are used: 0/n would flatten every
+    /// copy and n/0 divides by zero, so both are refused, never applied.
+    #[test]
+    fn deserialized_zero_sizes_are_refused() {
+        for bad in [r#"{"num":0,"den":1}"#, r#"{"num":1,"den":0}"#] {
+            let s: MemberSize = serde_json::from_str(bad).unwrap();
+            assert!(copy_qty(Qty(1), s, &p("NQ"), &p("NQ")).is_err(), "{bad}");
+            assert!(map_position(3, s, &p("NQ"), &p("NQ")).is_err(), "{bad}");
+            assert!(map_position(0, s, &p("NQ"), &p("NQ")).is_err(), "{bad}");
+            assert_eq!(s.times(MemberSize::ONE), None, "{bad}");
+            assert_eq!(MemberSize::ONE.times(s), None, "{bad}");
+        }
+    }
+
+    /// A mapped contract must be one the follower's product lists.
+    #[test]
+    fn a_mapped_contract_must_be_listed() {
+        let map = ContractMap([("NQ".to_owned(), "MNQ".to_owned())].into());
+        let dec = ContractKey::monthly(catalog::NQ, 2026, lines_core::Month::new(12).unwrap());
+        assert_eq!(map.contract_for(dec).unwrap().0.product, catalog::MNQ);
+        // January isn't in the quarterly cycle.
+        let jan = ContractKey::monthly(catalog::NQ, 2027, lines_core::Month::new(1).unwrap());
+        assert_eq!(
+            map.contract_for(jan).unwrap_err().code,
+            RejectCode::UnknownContract
         );
     }
 }

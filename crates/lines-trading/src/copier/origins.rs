@@ -106,6 +106,9 @@ mod date_serde {
         let mut it = s.split('-').map(|x| x.parse::<u32>().ok());
         let date = (|| {
             let (y, m, d) = (it.next()??, it.next()??, it.next()??);
+            if it.next().is_some() {
+                return None;
+            }
             CivilDate::new(
                 u16::try_from(y).ok()?,
                 u8::try_from(m).ok()?,
@@ -144,6 +147,9 @@ pub fn parse(bytes: &[u8]) -> Result<Loaded> {
         let end = pos + nl + 1;
         if first {
             let h: Header = serde_json::from_slice(line).context("copier origins header")?;
+            if h.copier_origins == 0 {
+                bail!("copier origins version 0 isn't a version");
+            }
             if h.copier_origins > VERSION {
                 bail!(
                     "copier origins version {} is newer than this build reads ({VERSION})",
