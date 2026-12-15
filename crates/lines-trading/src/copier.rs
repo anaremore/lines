@@ -611,6 +611,9 @@ impl CopierEngine {
         f: &Follower,
     ) -> Result<MemberSize, String> {
         let base = g.size_of(follower);
+        if base.num == 0 || base.den == 0 {
+            return Err(format!("Paused: the copy size {base} can't be used"));
+        }
         let tiers = g
             .throttle
             .get(follower)
@@ -1418,9 +1421,7 @@ impl CopierEngine {
             .followers
             .get_mut(&(id, follower.clone()))
             .expect("a follower");
-        if cur == 0 {
-            f.locks.insert(fc, size);
-        }
+        f.locks.entry(fc).or_insert(size);
         f.links.insert(
             o.id,
             Link {
@@ -1494,7 +1495,7 @@ impl CopierEngine {
                     .get(&(account.clone(), c))
                     .copied()
                     .unwrap_or(0);
-                if pos == 0 && self.working(key.0, &key.1, c) == 0 {
+                if pos == 0 && !self.busy(key.0, &key.1, c) {
                     self.followers
                         .get_mut(&key)
                         .expect("a follower")
@@ -1508,6 +1509,12 @@ impl CopierEngine {
     /// A follower's account event: its consistency ceiling (`fresh`: a new event, not the last
     /// one judged again on a new date, whose "today" would be yesterday's) and drawdown tier.
     fn throttles(&mut self, a: &AccountView, date: CivilDate, fresh: bool) {
+        let open_exposure = a.unrealised != crate::types::Money::ZERO
+            || self.disconnected.contains(&a.account)
+            || self
+                .positions
+                .iter()
+                .any(|((acc, _), qty)| acc == &a.account && *qty != 0);
         let keys: Vec<(CopyGroupId, AccountId)> = self
             .followers
             .keys()
@@ -1522,9 +1529,7 @@ impl CopierEngine {
             let mut flatten = false;
             {
                 let f = self.followers.get_mut(&key).expect("a follower");
-                if fresh {
-                    f.policy_error = None;
-                }
+                f.policy_error = None;
                 // A new trade date ends yesterday's pause and resume.
                 if f.paused_on.is_some_and(|d| d != date) {
                     f.paused_on = None;
@@ -1537,9 +1542,9 @@ impl CopierEngine {
                     f.ceiling = CeilingLevel::Clear;
                     f.ceiling_text = None;
                 }
-                if let Some(c) = p.consistency_ceiling.filter(|_| fresh) {
+                if let Some(c) = p.consistency_ceiling {
                     match policy::ceiling(&c, a) {
-                        Ok(fig) => {
+                        Ok(fig) if fresh => {
                             f.ceiling_seen = true;
                             let of = match c.of {
                                 crate::group::CeilingBase::ProfitTarget => "target",
@@ -1562,6 +1567,11 @@ impl CopierEngine {
                                 ));
                                 flatten = c.on_reach == OnReach::PauseAndFlatten;
                             }
+                        }
+                        Ok(_) => {
+                            // A flat account opened the new date at $0 today; an account carrying
+                            // an open position (or offline) waits for today's account event.
+                            f.ceiling_seen = !open_exposure;
                         }
                         Err(e) => {
                             f.ceiling_seen = false;

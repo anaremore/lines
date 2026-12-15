@@ -1190,3 +1190,116 @@ fn moves_before_the_mirror_is_known_add_up() {
         )
     );
 }
+
+/// An overnight winning runner carries open P&L into the new trade date, so entries wait until
+/// a new-day account event judges today's P&L (while closing copies still go through).
+#[test]
+fn an_overnight_runner_waits_for_todays_account_event() {
+    let mut r = Rig::new(with_policy("f", ceiling(10, OnReach::Pause)));
+    r.leader_market(Side::Buy, 1);
+    r.both(21_016.0);
+    assert!(
+        r.status("f")
+            .paused
+            .as_deref()
+            .unwrap()
+            .contains("consistency ceiling")
+    );
+    // Roll into day 2 before any day-2 account event for f.
+    r.next_day();
+    r.engine.tick(r.now(), r.date);
+    assert_eq!(
+        r.status("f").paused.as_deref(),
+        Some("Paused: today's P&L isn't known yet")
+    );
+    // A leader add before f's day-2 account event is held back on f, while g copies.
+    r.leader_market(Side::Buy, 1);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (1, 2));
+    // Once a day-2 mark publishes f's account event, the open +$320 runner pauses day 2 at once.
+    r.both(21_016.0);
+    assert_eq!(
+        r.status("f").paused.as_deref(),
+        Some("Paused: consistency ceiling (10 % of target today)")
+    );
+    // Exits still copy even while paused.
+    r.leader_market(Side::Sell, 2);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 0));
+}
+
+/// Editing a group's policy on a new trade date before any new-day account event still fails
+/// closed on malformed or unjudgable ceilings and zero base ratios.
+#[test]
+fn a_day_two_policy_edit_before_any_account_event_fails_closed() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.next_day();
+    r.engine.tick(r.now(), r.date);
+    // 0 % ceiling edited on day 2 with only day 1's cached account view.
+    let mut g = copy_group(&[]);
+    g.throttle
+        .insert(id("f"), ceiling(0, OnReach::PauseAndFlatten));
+    r.core.restore_groups(vec![g]);
+    let groups = r.core.groups().to_vec();
+    r.engine.set_groups(&groups);
+    assert!(
+        r.status("f")
+            .paused
+            .as_deref()
+            .unwrap()
+            .contains("1 to 100")
+    );
+    r.leader_market(Side::Buy, 1);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 1));
+
+    // A zero base ratio without buffer tiers also reports paused and no usable size.
+    let mut g = copy_group(&[("f", MemberSize { num: 0, den: 1 })]);
+    g.members = vec![id("l"), id("f")];
+    r.engine.set_groups(&[g]);
+    let s = r.status("f");
+    assert_eq!(s.size, None);
+    assert!(s.paused.as_deref().unwrap().contains("can't be used"));
+}
+
+/// Two opposite-side working mirrors of equal quantity net to zero signed working qty, yet
+/// both are still live copies so settle() must keep the contract's size lock.
+#[test]
+fn opposite_working_mirrors_keep_their_size_lock() {
+    let mut g = working_group();
+    g.throttle.insert(
+        id("f"),
+        FollowerPolicy {
+            buffer_tiers: Tier::defaults(),
+            ..Default::default()
+        },
+    );
+    let mut r = Rig::new(g);
+    let buy = r.leader(
+        Side::Buy,
+        4,
+        OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    );
+    let sell = r.leader(
+        Side::Sell,
+        4,
+        OrderKind::Limit {
+            price: px(21_010.0),
+        },
+    );
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 2);
+    assert_eq!(
+        r.engine.locked_size("Copy", &id("f"), nq()),
+        Some(MemberSize::ONE),
+        "net-zero opposite working mirrors keep the size lock"
+    );
+    for order in [buy, sell] {
+        r.submit(Command::CancelOrder {
+            account: id("l"),
+            order,
+        });
+    }
+    r.pump();
+    r.wait();
+    assert_eq!(r.engine.locked_size("Copy", &id("f"), nq()), None);
+}
