@@ -161,7 +161,7 @@ impl ChartRefs {
         }
         // Longest spoken phrase first: "weekly hedge pressure" before "hedge pressure".
         self.terms
-            .sort_by(|a, b| b.0.split(' ').count().cmp(&a.0.split(' ').count()));
+            .sort_by_key(|a| std::cmp::Reverse(a.0.split(' ').count()));
     }
 
     /// Add a named price (its names normalized with the chart's terms).
@@ -923,7 +923,7 @@ impl Vocab {
                 v.chart_terms.push((t.1.clone(), t.1.to_uppercase()));
             }
             v.terms
-                .sort_by(|a, b| b.0.split(' ').count().cmp(&a.0.split(' ').count()));
+                .sort_by_key(|a| std::cmp::Reverse(a.0.split(' ').count()));
             for e in &c.entries {
                 for n in &e.names {
                     if !GRAMMAR.contains(&n.as_str())
@@ -1048,7 +1048,7 @@ pub fn rewrite_spoken_terms(text: &str, terms: &[(&str, &str)]) -> String {
         })
         .filter(|(s, _)| !s.is_empty())
         .collect();
-    sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let mut i = 0;
     'outer: while i < words.len() {
