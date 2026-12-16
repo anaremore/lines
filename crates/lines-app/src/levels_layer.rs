@@ -1188,9 +1188,13 @@ impl LevelsLayer {
             });
             (d.product.clone(), d.contract)
         };
+        let prev_market = self.chart.as_ref().map(|(_, p, c)| (p.id, *c));
         self.vwap = None; // the new feed's node is acquired when a map needs it
         self.price = Some(product.price);
-        self.chart = Some((store.clone(), product, contract));
+        self.chart = Some((store.clone(), product.clone(), contract));
+        if prev_market.is_some_and(|m| m != (product.id, contract)) {
+            self.slots.retain(|s| !s.handle.is_tool());
+        }
         // The old slots stay held while the new ones are acquired, so re-attaching to the
         // same market joins the running tasks (same map, no "missing", no refetch or
         // replay re-read); slots for another market are dropped after.
@@ -1209,17 +1213,28 @@ impl LevelsLayer {
         };
         self.serving_gen = lines_feed::levels::serving_generation();
         let mut old = std::mem::take(&mut self.slots);
-        let sources = if contract.is_some_and(|c| c.option_key().is_some()) {
+        let is_option = contract.is_some_and(|c| c.option_key().is_some());
+        let sources = if is_option {
             Vec::new()
         } else {
             lines_feed::levels::serving(&product)
         };
         let market = (product.id, contract);
-        // A drawing tool's slot stays (its drawings follow the chart's product: `set_tool_maps`).
+        // A drawing tool's slot stays only while it belongs to this chart's product (and never on
+        // an option chart); `set_tool_maps` rebuilds tool slots for the new product at render.
         let tools: Vec<Slot> = {
             let (tools, rest) = old.into_iter().partition(|s| s.handle.is_tool());
             old = rest;
             tools
+                .into_iter()
+                .filter(|s| {
+                    !is_option
+                        && matches!(
+                            &s.handle,
+                            Feed::Tool { map: Some(m), .. } if m.product == product.id
+                        )
+                })
+                .collect()
         };
         self.slots = sources
             .into_iter()
@@ -2890,7 +2905,7 @@ impl LevelsLayer {
             // Names come from the map drawn (its types and looks are indexed by its kinds);
             // prices from the live map, while its kinds are the drawn map's. A map with other
             // kinds isn't drawn yet: its levels are refused until it is.
-            let Some(drawn) = s.map.as_ref() else {
+            let Some(drawn) = s.map.as_ref().filter(|m| m.product == product.id) else {
                 continue;
             };
             let (map, refused) = match (status, live.as_ref()) {
@@ -2899,7 +2914,11 @@ impl LevelsLayer {
                 (Some(LevelStatus::Missing), _) | (Some(LevelStatus::Current), None) => {
                     (drawn, Some("missing on the chart"))
                 }
-                (Some(LevelStatus::Current), Some(m)) if m.kinds == drawn.kinds => (m, None),
+                (Some(LevelStatus::Current), Some(m))
+                    if m.product == product.id && m.kinds == drawn.kinds =>
+                {
+                    (m, None)
+                }
                 (Some(LevelStatus::Current), Some(_)) => (drawn, Some("updating: try again")),
             };
             for l in &map.levels {
