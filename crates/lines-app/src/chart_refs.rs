@@ -53,7 +53,8 @@ pub struct PriceRef {
     pub spoken: Vec<String>,
     /// `spoken`, normalized.
     names: Vec<String>,
-    /// An external level source's: never exported off this computer (`agent`).
+    /// An external level source's, or the trader's own drawing: never exported off this
+    /// computer by price (`agent`, the local model's description).
     pub external: bool,
 }
 
@@ -63,6 +64,8 @@ pub struct ChartRefs {
     pub product: Option<Product>,
     /// The chart's contract (`ESZ26`), for notes.
     pub contract: Option<String>,
+    /// The chart's contract: an order on another delivery month is never priced from it.
+    pub key: Option<lines_core::ContractKey>,
     pub entries: Vec<PriceRef>,
     /// Spoken terms of the sources on the chart: (spoken words, label), normalized.
     terms: Vec<(String, String)>,
@@ -264,6 +267,35 @@ impl ChartRefs {
                     .iter()
                     .filter(|e| matches!(e.value, RefValue::Zone { .. }))
                     .count();
+                let mut lines: Vec<Price> = found
+                    .iter()
+                    .filter_map(|e| match e.value {
+                        RefValue::Line(p) => Some(p),
+                        _ => None,
+                    })
+                    .collect();
+                lines.sort();
+                lines.dedup();
+                // A position picks an edge of a zone, or one of two or more lines that share
+                // one label; never a single line's own price, nor across different studies
+                // (ETH and RTH VWAPs).
+                let fits = match (zones, lines.len()) {
+                    (0, n) => n >= 2 && one_label && pos != Pos::Mid,
+                    (_, 0) => one_label,
+                    _ => false,
+                };
+                if !fits {
+                    let word = match pos {
+                        Pos::Upper => "upper",
+                        Pos::Lower => "lower",
+                        Pos::Mid => "mid",
+                    };
+                    return Found::Refused(if one_label && lines.len() < 2 && zones == 0 {
+                        format!("{shown} is one line: there is no {word} {shown}")
+                    } else {
+                        format!("{word} {shown}: more than one study has that name, name which one")
+                    });
+                }
                 let edge = |e: &PriceRef| -> Option<Price> {
                     match (e.value.clone(), pos) {
                         (RefValue::Line(p), Pos::Upper | Pos::Lower) => Some(p),
@@ -1300,6 +1332,28 @@ pub(crate) mod tests {
         for s in ["lower DD", "bottom DD", "dd low", "dd bot", "lower dd line"] {
             assert_eq!(price(&c, s).0, px("6895"), "{s}");
         }
+    }
+
+    #[test]
+    fn a_position_never_moves_a_single_line_or_crosses_studies() {
+        let mut c = chart();
+        // One VWAP, no bands: "upper vwap band" is no price.
+        for s in [
+            "upper vwap band",
+            "lower vwap",
+            "vwap high",
+            "hp low",
+            "mid DD",
+        ] {
+            assert!(matches!(c.find(s), Found::Refused(_)), "{s}");
+        }
+        c.push(PriceRef::new(
+            "RTH VWAP",
+            "RTH VWAP",
+            RefValue::Line(px("6952")),
+            vwap_names(&lines_indicators::Reset::Rth),
+        ));
+        assert!(refused(&c, "upper vwap").contains("more than one study"));
     }
 
     #[test]

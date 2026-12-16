@@ -4179,8 +4179,8 @@ impl ChartView {
         use crate::chart_refs::{ChartRefs, PROFILE_NAMES, PriceRef, RefValue};
         let product = self.instrument.clone();
         let mut r = ChartRefs::new(product.clone());
-        r.contract = crate::trade_bar::contract_now(&self.store)
-            .map(|k| k.label(&product).as_str().to_owned());
+        r.key = crate::trade_bar::contract_now(&self.store);
+        r.contract = r.key.map(|k| k.label(&product).as_str().to_owned());
         if self.visibility.hide_studies {
             return r;
         }
@@ -4197,12 +4197,10 @@ impl ChartView {
         }
         self.levels.price_refs(&product, &mut r);
         for (text, p) in self.drawings.labelled_levels() {
-            r.push(PriceRef::new(
-                text,
-                "Drawings",
-                RefValue::Line(p),
-                std::iter::empty(),
-            ));
+            let mut d = PriceRef::new(text, "Drawings", RefValue::Line(p), std::iter::empty());
+            // The trader's own marks may copy private levels: never exported by price.
+            d.external = true;
+            r.push(d);
         }
         r
     }

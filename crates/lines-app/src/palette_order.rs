@@ -262,6 +262,12 @@ fn sibling_market(
             }
             let theirs = d.contract?;
             let (y, m) = theirs.year_month()?;
+            // Only onto the product's own front month: a mini and its micro may expire on
+            // different days (CL and MCL), so a mapped month may already be gone.
+            let ours = lines_feed::front_month(product, None)?;
+            if ours.year_month() != Some((y, m)) {
+                return None;
+            }
             let market = Market {
                 bid: d.book.best_bid().map(|b| b.0).or(d.bid),
                 ask: d.book.best_ask().map(|a| a.0).or(d.ask),
@@ -297,6 +303,18 @@ pub fn resolve_in(
     }
     let (refs, _) = refs_for(&product, target, panes, cx);
     let mut t = resolve_with(intent, &product, contract, market, &refs)?;
+    // A price named on a chart of another delivery month is off by the spread: refused.
+    let named = t.entry_ref.is_some() || t.stop_ref.is_some() || t.target_ref.is_some();
+    if named
+        && let Some(chart) = refs.key
+        && chart.year_month() != contract.year_month()
+    {
+        return Err(format!(
+            "the chart shows {}, the order is for {}: name prices on the order's own month",
+            refs.contract.as_deref().unwrap_or("another month"),
+            contract.label(&product).as_str()
+        ));
+    }
     t.quote_from = quote_from;
     Ok(t)
 }

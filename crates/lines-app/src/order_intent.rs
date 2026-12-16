@@ -375,6 +375,15 @@ fn clean_word(word: &str, clean: &mut String) {
             {
                 clean.push('-');
             }
+            // A sign between a name and a number (`vwap-2pt`, `vwap+2pt`): a word of its own,
+            // never dropped.
+            '-' | '+'
+                if i > 0
+                    && chars[i - 1].is_alphabetic()
+                    && chars.get(i + 1).is_some_and(char::is_ascii_digit) =>
+            {
+                clean.push_str(if c == '-' { " minus " } else { " plus " });
+            }
             ',' => {
                 let digit = |j: Option<&char>| j.is_some_and(|c| c.is_ascii_digit());
                 let thousands = i > 0
