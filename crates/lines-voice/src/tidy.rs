@@ -240,17 +240,47 @@ impl Out {
 /// grouping commas removed, dotted letters joined (`E.S.` → `ES`), and hyphenated words split
 /// (`e-mini` → `e`, `mini`).
 fn split_command_token(token: &str) -> Vec<Word> {
-    // A written sign belongs to a number (`+0.5`, `-2`).
-    let sign = token
-        .strip_prefix(['+', '-'])
-        .filter(|rest| {
-            let rest = rest.strip_prefix('.').unwrap_or(rest);
-            rest.starts_with(|c: char| c.is_ascii_digit())
-        })
-        .map(|_| &token[..1]);
-    let trimmed = token
-        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '$' && c != '.')
+    // Strip outer wrapper punctuation (`(-10)`, `"-7700"`) before inspecting any leading sign,
+    // including Unicode minus (`\u{2212}`) and signed currency (`-$7,700`, `$-7,700`).
+    let is_sign = |c: char| matches!(c, '+' | '-' | '\u{2212}');
+    let inner = token
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && !is_sign(c) && c != '$' && c != '.')
         .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '%');
+    let mut seen_minus = false;
+    let mut seen_plus = false;
+    let mut prefix_bytes = 0;
+    for c in inner.chars() {
+        match c {
+            '-' | '\u{2212}' => {
+                seen_minus = true;
+                prefix_bytes += c.len_utf8();
+            }
+            '+' => {
+                seen_plus = true;
+                prefix_bytes += 1;
+            }
+            '$' => {
+                prefix_bytes += 1;
+            }
+            _ => break,
+        }
+    }
+    let after_prefix = &inner[prefix_bytes..];
+    let starts_with_num = after_prefix
+        .strip_prefix('.')
+        .unwrap_or(after_prefix)
+        .starts_with(|c: char| c.is_ascii_digit());
+    let (sign, trimmed) = if (seen_minus || seen_plus) && starts_with_num {
+        // When signed (`-$7,700`, `$-7,700`, `-7700`, `+0.5`), emit `-` or `+` directly on the
+        // number (dropping any `$` between the sign and digits so downstream tokenizers keep `-`
+        // attached to the digits).
+        (Some(if seen_minus { "-" } else { "+" }), after_prefix)
+    } else {
+        (
+            None,
+            inner.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '$' && c != '.'),
+        )
+    };
     // A leading dot only belongs to a decimal (`.25`).
     let trimmed =
         if trimmed.starts_with('.') && !trimmed[1..].starts_with(|c: char| c.is_ascii_digit()) {
@@ -396,8 +426,12 @@ const LEVEL_PHRASES: &[(&[&str], &str)] = &[
     (&["o", "v", "n", "h", "p"], "OVNHP"),
     (&["overnight", "m", "h", "p"], "OVNMHP"),
     (&["overnight", "mhp"], "OVNMHP"),
+    (&["ovn", "m", "h", "p"], "OVNMHP"),
+    (&["ovn", "mhp"], "OVNMHP"),
     (&["overnight", "h", "p"], "OVNHP"),
     (&["overnight", "hp"], "OVNHP"),
+    (&["ovn", "h", "p"], "OVNHP"),
+    (&["ovn", "hp"], "OVNHP"),
     (&["dynamic", "m", "h", "p"], "Dyn MHP"),
     (&["dyn", "m", "h", "p"], "Dyn MHP"),
     (&["dynamic", "mhp"], "Dyn MHP"),
@@ -1490,5 +1524,26 @@ mod tests {
         );
         let band = tidy_transcript("at upper d d band").unwrap_or_default();
         assert!(!band.contains("DD"), "{band:?}");
+    }
+
+    #[test]
+    fn wrapped_currency_unicode_and_repeated_minus_signs_are_never_stripped() {
+        for (raw, want) in [
+            ("Buy (-10) MES at 7700", "Buy -10 MES at 7700"),
+            ("Buy 10 MES at (-7700)", "Buy 10 MES at -7700"),
+            ("Buy 10 MES at \"-7700\"", "Buy 10 MES at -7700"),
+            ("Buy 2 MES at (-0.5) RI", "Buy 2 MES at -0.5 RI"),
+            ("Buy 10 MES at -$7,700", "Buy 10 MES at -7700"),
+            ("Buy 10 MES at $-7,700", "Buy 10 MES at -7700"),
+            ("Buy 10 MES at -$604850", "Buy 10 MES at -604850"),
+            ("Buy 10 MES at \u{2212}7700", "Buy 10 MES at -7700"),
+            ("Buy 2 MES at \u{2212}0.5 RI", "Buy 2 MES at -0.5 RI"),
+            ("Buy 10 MES at --7700", "Buy 10 MES at -7700"),
+            ("Buy 2 MES at (+0.5) RI", "Buy 2 MES at +0.5 RI"),
+            ("Buy 2 MES at O.V.N. H.P.", "Buy 2 MES at OVNHP"),
+            ("Buy 2 MES at OVN MHP", "Buy 2 MES at OVNMHP"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
     }
 }
