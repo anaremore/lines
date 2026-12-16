@@ -2842,7 +2842,15 @@ impl LevelsLayer {
     /// source's spoken terms. Lines that end, and zones bounded in time, are history: not
     /// named. A stale or missing source's levels are named and refused (never a price from a
     /// map that isn't current); a VWAP-relative level resolves on the chart's ETH VWAP now.
-    pub fn price_refs(&self, product: &Product, out: &mut crate::chart_refs::ChartRefs) {
+    /// Freshness is judged now, from the source itself (`market_time`: the chart's market
+    /// clock, a replay source's), never from the last paint's snapshot: a quiet market, a paused
+    /// feed or a hidden tab paints nothing, and a map gone stale since must not price an order.
+    pub fn price_refs(
+        &self,
+        product: &Product,
+        market_time: Option<UtcMillis>,
+        out: &mut crate::chart_refs::ChartRefs,
+    ) {
         use crate::chart_refs::{PriceRef, RefValue, snap as on_grid};
         use lines_core::Price;
         if self.config.hidden {
@@ -2863,11 +2871,36 @@ impl LevelsLayer {
                 .or_else(|| lines_feed::levels::draw_tool(source).map(|t| t.spoken_terms()))
                 .unwrap_or(&[]);
             out.add_terms(terms);
-            let Some(map) = s.map.as_ref() else { continue };
-            let refused = match s.status {
-                LevelStatus::Stale { .. } => Some("stale"),
-                LevelStatus::Missing => Some("missing"),
-                LevelStatus::Current => None,
+            // The source as it is now (`None`: its state is being written: refused, never the
+            // last paint's guess), on the same clock as `snapshot`.
+            let (status, live) = match &s.handle {
+                Feed::Tool { map, .. } => (Some(LevelStatus::Current), map.clone()),
+                Feed::Source(h) => match h.cell().try_read() {
+                    Some(st) => {
+                        let now = if st.replay {
+                            market_time.or(self.clock).unwrap_or(UtcMillis(i64::MIN))
+                        } else {
+                            lines_feed::now_utc()
+                        };
+                        (Some(st.status(now)), st.map.clone())
+                    }
+                    None => (None, None),
+                },
+            };
+            // Names come from the map drawn (its types and looks are indexed by its kinds);
+            // prices from the live map, while its kinds are the drawn map's. A map with other
+            // kinds isn't drawn yet: its levels are refused until it is.
+            let Some(drawn) = s.map.as_ref() else {
+                continue;
+            };
+            let (map, refused) = match (status, live.as_ref()) {
+                (None, _) => (drawn, Some("busy: try again")),
+                (Some(LevelStatus::Stale { .. }), _) => (drawn, Some("stale on the chart")),
+                (Some(LevelStatus::Missing), _) | (Some(LevelStatus::Current), None) => {
+                    (drawn, Some("missing on the chart"))
+                }
+                (Some(LevelStatus::Current), Some(m)) if m.kinds == drawn.kinds => (m, None),
+                (Some(LevelStatus::Current), Some(_)) => (drawn, Some("updating: try again")),
             };
             for l in &map.levels {
                 let k = usize::from(l.kind);
@@ -2897,7 +2930,7 @@ impl LevelsLayer {
                     on_grid(x, product).ok_or_else(|| format!("{label} has no price"))
                 };
                 let value = match (refused, &l.shape) {
-                    (Some(why), _) => RefValue::Refused(format!("{label} is {why} on the chart")),
+                    (Some(why), _) => RefValue::Refused(format!("{label} is {why}")),
                     (None, LevelShape::Line(v)) => match at(v) {
                         Ok(p) => RefValue::Line(p),
                         Err(e) => RefValue::Refused(e),

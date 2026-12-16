@@ -937,9 +937,29 @@ impl Studies {
 
     /// (Re)subscribe every shown study on `feed` (a new chart, or the chart switched symbol).
     /// A hidden study holds no engine node: it is neither computed nor drawn until shown.
+    /// Everything computed on the previous feed is dropped: until the new feed's values are
+    /// prepared, no study names a price (`price_refs`) from the old market.
     pub fn attach(&mut self, feed: FeedInfo) {
         self.feed = Some(feed);
         for s in &mut self.list {
+            s.columns.clear();
+            s.candles.clear();
+            s.extent = None;
+            s.newest = None;
+            s.approx = false;
+            s.newest_time = None;
+            s.newest_from = None;
+            s.newest_vwap = None;
+            s.end_tags = None;
+            s.off_scale = false;
+            s.vol = VolumeFrame::default();
+            s.ext = ExtFrame::default();
+            s.levels = Levels::default();
+            s.levels_key = None;
+            s.level_rows = [None; 9];
+            s.has_rth = false;
+            s.short = false;
+            s.error = None;
             let hidden = s.config.display().hidden;
             s.handle = if hidden {
                 None
@@ -3580,6 +3600,91 @@ mod tests {
             display: Default::default(),
             style: Default::default(),
         }
+    }
+
+    /// Regression (review round 1, PR 300): a chart switched to another market kept its old
+    /// studies' values, so an order by name priced off the previous product until (or, on a
+    /// chart that never paints, forever) the new feed's first frame. Re-attaching drops them.
+    #[test]
+    fn attaching_a_new_feed_drops_the_old_markets_prices() {
+        use crate::chart_refs::{ChartRefs, RefValue};
+        use lines_indicators::{MaKind, MaSource, MaSpec};
+        let es = lines_feed::catalog::by_symbol("ES").expect("ES");
+        let fp = Footprint::new(60_000, 10);
+        let none = crate::levels_layer::LevelsLayer::new(Default::default());
+        let start = lines_core::UtcMillis::parse_iso("2026-11-10T23:00:00Z")
+            .unwrap()
+            .0;
+        let base: Vec<lines_core::Bar> = (0..(41 * 60))
+            .map(|i: i64| lines_core::Bar {
+                time: lines_core::UtcMillis(start + i * 60_000),
+                open: lines_core::Price(600_000 + i % 97 * 25),
+                high: lines_core::Price(600_050 + i % 97 * 25),
+                low: lines_core::Price(599_950 + i % 97 * 25),
+                close: lines_core::Price(600_025 + i % 97 * 25),
+                volume: lines_core::Qty(1),
+            })
+            .collect();
+        let mut st = Studies::new(vec![
+            IndicatorConfig::Ma {
+                spec: MaSpec {
+                    kind: MaKind::Sma,
+                    length: 3,
+                    source: MaSource::Close,
+                },
+                color: 1,
+                display: Default::default(),
+                style: Default::default(),
+            },
+            IndicatorConfig::SessionLevels {
+                spec: Default::default(),
+                display: Default::default(),
+                style: Default::default(),
+            },
+        ]);
+        let info = |feed| FeedInfo {
+            feed,
+            product: es.id,
+            period_ms: 60_000,
+            max_bars: 10_000,
+        };
+        st.feed = Some(info(1));
+        let mut vp = viewport();
+        vp.price_lo = 599_000.0;
+        vp.price_hi = 603_000.0;
+        vp.right_index = 59.0;
+        let chart = &base[base.len() - 60..];
+        st.prepare(BarsView::fixed(chart, 60_000), &base, &fp, &none, &vp, 200);
+        let lines = |st: &Studies| {
+            let mut r = ChartRefs::new(es.clone());
+            st.price_refs(&es, &mut r);
+            let n = r.entries.len();
+            let priced = r
+                .entries
+                .iter()
+                .filter(|e| matches!(e.value, RefValue::Line(_)))
+                .count();
+            (n, priced)
+        };
+        let (n, priced) = lines(&st);
+        assert!(
+            n > 2 && priced == n,
+            "all priced on the first feed: {n} {priced}"
+        );
+        // The chart switches market: every name stays, none has a price until the new feed
+        // is prepared.
+        st.attach(info(2));
+        let (n2, priced) = lines(&st);
+        assert_eq!(priced, 0, "nothing priced from the old market");
+        assert!(n2 >= 1, "the average is still named (refused)");
+        assert!(st.list.iter().all(|s| s.newest_vwap.is_none()
+            && s.newest_time.is_none()
+            && s.columns.is_empty()
+            && s.levels_key.is_none()
+            && s.level_rows.iter().all(Option::is_none)));
+        // The new feed's first frame prices them again.
+        st.prepare(BarsView::fixed(chart, 60_000), &base, &fp, &none, &vp, 200);
+        assert_eq!(lines(&st), (n, n));
     }
 
     /// A moving average draws from the chart's own bars at each bar's value; hidden, it does

@@ -545,8 +545,16 @@ pub fn mentions_side(text: &str) -> bool {
 /// Why `text` can never be an order (a negation, a condition, a question, a second order),
 /// whether or not it reads as one: checked before a local model is asked, so no model ever
 /// turns such words into an order.
+#[cfg(test)]
 pub fn refusal(text: &str) -> Option<String> {
     refusal_in(&tokens(text, &catalog_symbol, &Vocab::new(None)))
+}
+
+/// [`refusal`] with the chart's names read first (`parse_on`'s order): a chart label or a
+/// drawing's name holding a refusal word ("not filled gap", "if broken") is a name there,
+/// so it doesn't keep the words from the model.
+pub fn refusal_on(text: &str, refs: &ChartRefs) -> Option<String> {
+    refusal_in(&tokens(text, &catalog_symbol, &Vocab::new(Some(refs))))
 }
 
 fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Halt> {
@@ -813,6 +821,8 @@ pub struct Ticket {
     /// The quote came from another product's chart on the same grid (`ESZ26`: a micro order
     /// from its mini's chart).
     pub quote_from: Option<String>,
+    /// The prices named came from that sibling's chart (`ESZ26`), whether or not the quote did.
+    pub refs_from: Option<String>,
 }
 
 /// Price text (`7700`, `7,700.25`, `$68.50`) onto the product's tick grid, exactly. Off the
@@ -1237,6 +1247,7 @@ pub fn resolve_with(
         stop_ref,
         target_ref,
         quote_from: None,
+        refs_from: None,
     })
 }
 
@@ -1825,6 +1836,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("give its unit"), "{e}");
+    }
+
+    /// Review round 1, PR 300: the check before the local model read the words without the
+    /// chart's names, so a drawing named with a refusal word kept an unclear sentence from
+    /// the model. With the chart's names, a name is a name; the words alone still refuse.
+    #[test]
+    fn the_refusal_before_the_model_reads_the_charts_names() {
+        use crate::chart_refs::{PriceRef, RefValue};
+        let mut refs = crate::chart_refs::tests::desk();
+        let mut d = PriceRef::new(
+            "Not filled gap",
+            "Drawings",
+            RefValue::Line(lines_core::Price(697_500)),
+            std::iter::empty(),
+        );
+        d.external = true;
+        refs.push(d);
+        let text = "buy MES at not filled gap";
+        assert!(refusal(text).is_some(), "without the chart: a negation");
+        assert_eq!(refusal_on(text, &refs), None, "with it: a name");
+        assert!(refusal_on("don't buy MES at VWAP", &refs).is_some());
     }
 
     #[test]

@@ -3970,7 +3970,8 @@ impl WindowView {
     /// Ask the local model about the palette's words (`now`: Tab; else after the pause, if
     /// nothing was typed since). Only for words the grammar didn't refuse; never when off.
     fn palette_ask_ai(&mut self, now: bool, cx: &mut Context<Self>) {
-        let chart = self.palette_refs(cx).describe(crate::local_ai::MAX_CHART);
+        let refs = self.palette_refs(cx);
+        let chart = refs.describe(crate::local_ai::MAX_CHART);
         let s = crate::picker_view::settings(cx);
         let Some(cfg) = crate::local_ai::config(
             s.local_ai,
@@ -4002,8 +4003,9 @@ impl WindowView {
         {
             return;
         }
-        // Words that can never be an order never reach the model.
-        if let Some(why) = crate::order_intent::refusal(query) {
+        // Words that can never be an order never reach the model (the chart's names read
+        // first, as the grammar read them: a name holding a refusal word is a name).
+        if let Some(why) = crate::order_intent::refusal_on(query, &refs) {
             *order = Some(Box::new(crate::palette_order::TypedOrder {
                 intent: Err(why),
                 from_ai: false,

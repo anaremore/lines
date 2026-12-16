@@ -301,22 +301,39 @@ pub fn resolve_in(
     {
         (contract, market, quote_from) = (k, m, Some(from));
     }
-    let (refs, _) = refs_for(&product, target, panes, cx);
+    let (refs, refs_from) = refs_for(&product, target, panes, cx);
     let mut t = resolve_with(intent, &product, contract, market, &refs)?;
-    // A price named on a chart of another delivery month is off by the spread: refused.
     let named = t.entry_ref.is_some() || t.stop_ref.is_some() || t.target_ref.is_some();
-    if named
-        && let Some(chart) = refs.key
-        && chart.year_month() != contract.year_month()
-    {
+    named_month_check(named, &refs, contract, &product)?;
+    t.quote_from = quote_from;
+    // Prices named on a sibling's chart say so, whether or not the quote came from it too.
+    t.refs_from = refs_from.filter(|_| named);
+    Ok(t)
+}
+
+/// A price named on a chart of another delivery month is off by the spread: refused. So is
+/// one named while the chart's contract can't be read (still loading, or its data busy): the
+/// month is never assumed.
+fn named_month_check(
+    named: bool,
+    refs: &ChartRefs,
+    contract: ContractKey,
+    product: &Product,
+) -> Result<(), String> {
+    if !named {
+        return Ok(());
+    }
+    let Some(chart) = refs.key else {
+        return Err("the chart's contract isn't ready yet: try again".into());
+    };
+    if chart.year_month() != contract.year_month() {
         return Err(format!(
             "the chart shows {}, the order is for {}: name prices on the order's own month",
             refs.contract.as_deref().unwrap_or("another month"),
-            contract.label(&product).as_str()
+            contract.label(product).as_str()
         ));
     }
-    t.quote_from = quote_from;
-    Ok(t)
+    Ok(())
 }
 
 /// The chart to stage on: the target itself when it is a chart; with a DOM as the target, the
@@ -649,17 +666,21 @@ pub fn card(
                 div()
                     .flex()
                     .flex_row()
+                    .items_start()
                     .gap_2()
                     .child(
                         div()
+                            .flex_none()
                             .px_1()
                             .rounded_sm()
                             .bg(t.warn)
                             .text_color(t.on_warn)
                             .font_weight(FontWeight::BOLD)
+                            .whitespace_nowrap()
                             .child("Not an order"),
                     )
-                    .child(div().text_color(t.text_main).child(e.clone())),
+                    // A long reason wraps inside the card.
+                    .child(div().min_w_0().text_color(t.text_main).child(e.clone())),
             );
             if typed.unclear && ai_on {
                 body = body.child(dim(match ai {
@@ -678,62 +699,85 @@ pub fn card(
     let buy = tk.side == Side::Buy;
     let side_color = if buy { t.up } else { t.down };
     let contract = tk.contract.label(&tk.product).as_str().to_owned();
+    // Where a named price came from: its own child, so a long name wraps onto a continuation
+    // line (it may break between words) while every price, size, tick count, amount and
+    // contract stays whole and on the card (`docs/design.md` §4).
+    let provenance = |r: String| {
+        div()
+            .min_w_0()
+            .font_family(crate::fonts::MONO)
+            .text_color(t.text_main)
+            .child(format!("({r})"))
+    };
     body = body.child(
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_x_2()
             .child(
                 div()
+                    .flex_none()
                     .font_family(crate::fonts::MONO)
                     .font_weight(FontWeight::BOLD)
                     .text_color(side_color)
                     .whitespace_nowrap()
                     .child(tk.headline()),
             )
-            .when_some(tk.entry_ref.clone(), |d, r| {
-                d.child(
-                    div()
-                        .font_family(crate::fonts::MONO)
-                        .text_color(t.text_main)
-                        .whitespace_nowrap()
-                        .child(format!("({r})")),
-                )
-            })
-            .child(dim(contract)),
+            .when_some(tk.entry_ref.clone(), |d, r| d.child(provenance(r)))
+            .child(dim(contract).flex_none().whitespace_nowrap()),
     );
-    let line = |tag: &'static str, value: String| {
+    let line = |tag: &'static str, value: String, r: &Option<String>| {
         div()
             .flex()
             .flex_row()
             .gap_2()
             .child(
                 div()
+                    .flex_none()
                     .w(crate::zoom::ui(28.0))
                     .text_color(t.text_dim)
                     .child(tag),
             )
-            .child(mono(value))
-    };
-    let named = |s: String, r: &Option<String>| match r {
-        Some(r) => format!("{s}  ({r})"),
-        None => s,
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_x_2()
+                    .child(mono(value).flex_none())
+                    .when_some(r.clone(), |d, r| d.child(provenance(r))),
+            )
     };
     if let Some(p) = tk.target {
         body = body.child(line(
             "TP",
-            named(leg_line(tk, p, tk.target_ticks, mode), &tk.target_ref),
+            leg_line(tk, p, tk.target_ticks, mode),
+            &tk.target_ref,
         ));
     }
     if let Some(p) = tk.stop {
         body = body.child(line(
             "SL",
-            named(leg_line(tk, p, tk.stop_ticks, mode), &tk.stop_ref),
+            leg_line(tk, p, tk.stop_ticks, mode),
+            &tk.stop_ref,
         ));
     }
-    if let Some(from) = &tk.quote_from {
-        body = body.child(dim(format!("Quote from the {from} chart")));
+    match (&tk.quote_from, &tk.refs_from) {
+        (Some(q), Some(r)) if q == r => {
+            body = body.child(dim(format!("Quote and prices from {q}")));
+        }
+        (q, r) => {
+            if let Some(q) = q {
+                body = body.child(dim(format!("Quote from {q}")));
+            }
+            if let Some(r) = r {
+                body = body.child(dim(format!("Prices from the {r} chart")));
+            }
+        }
     }
     if tk.kind == OrderKind::Market
         && tk.has_legs()
@@ -827,6 +871,26 @@ mod tests {
         let p = lines_feed::catalog::by_symbol("MES").unwrap();
         let k = ContractKey::monthly(p.id, 2026, Month::new(12).unwrap());
         crate::order_intent::resolve(&i, &p, k, Market::default()).unwrap()
+    }
+
+    /// Regression (review round 1, PR 300): with the chart's contract unreadable (loading, or
+    /// its data busy), a named price skipped the month check. It fails closed now.
+    #[test]
+    fn a_named_price_needs_the_charts_month() {
+        let p = lines_feed::catalog::by_symbol("ES").unwrap();
+        let z26 = ContractKey::monthly(p.id, 2026, Month::new(12).unwrap());
+        let h27 = ContractKey::monthly(p.id, 2027, Month::new(3).unwrap());
+        let mut refs = ChartRefs::new(p.clone());
+        // Nothing named: no chart needed.
+        assert!(named_month_check(false, &refs, z26, &p).is_ok());
+        // Named, the chart's contract unknown: refused, never assumed.
+        let e = named_month_check(true, &refs, z26, &p).unwrap_err();
+        assert!(e.contains("isn't ready"), "{e}");
+        refs.key = Some(z26);
+        refs.contract = Some("ESZ26".into());
+        assert!(named_month_check(true, &refs, z26, &p).is_ok());
+        let e = named_month_check(true, &refs, h27, &p).unwrap_err();
+        assert!(e.contains("ESZ26") && e.contains("ESH27"), "{e}");
     }
 
     fn ctx(t: &Ticket, position: i64) -> crate::dom_trade::EntryCtx {

@@ -400,6 +400,76 @@ fn reattaching_to_the_same_market_keeps_the_map() {
     assert_ne!(text, "missing");
 }
 
+/// Regression (review round 1, PR 300): an order's price by name read the freshness the last
+/// paint saw, so on a chart that paints nothing (a quiet market, a paused feed, a hidden tab)
+/// a source gone stale since still priced orders. `price_refs` judges the source now.
+#[test]
+fn price_refs_judge_freshness_now_not_at_the_last_paint() {
+    use crate::chart_refs::{ChartRefs, RefValue};
+    let _one = DEMO.lock().unwrap_or_else(|e| e.into_inner());
+    lines_feed::levels::register(Arc::new(DemoLevels)).unwrap();
+    let store = es_store();
+    let mut layer = LevelsLayer::new(LevelsConfig::default());
+    layer.attach(&store);
+    assert!(lines_feed::levels::runtime::wait_settled(
+        std::time::Duration::from_secs(10)
+    ));
+    let i = layer
+        .sources()
+        .iter()
+        .position(|(id, ..)| id == "demo")
+        .expect("demo serves ES");
+    let market_time = store.read().market_time;
+    layer.snapshot(market_time);
+    assert_eq!(layer.slots[i].status, LevelStatus::Current);
+    let product = store.read().product.clone();
+    let demo = |layer: &LevelsLayer| {
+        let mut r = ChartRefs::new(product.clone());
+        layer.price_refs(&product, market_time, &mut r);
+        r.entries
+            .into_iter()
+            .filter(|e| e.group == "Demo levels")
+            .map(|e| e.value)
+            .collect::<Vec<_>>()
+    };
+    let now = demo(&layer);
+    assert!(
+        now.iter().any(|v| matches!(v, RefValue::Line(_))),
+        "current: priced"
+    );
+    // The source goes silent past its stale threshold; nothing paints (no `snapshot`).
+    let Feed::Source(h) = &layer.slots[i].handle else {
+        panic!("demo is a source");
+    };
+    let received = h.cell().read().received;
+    h.cell().read().received = Some(UtcMillis(i64::MIN / 2));
+    let stale = demo(&layer);
+    h.cell().read().received = received;
+    assert_eq!(
+        layer.slots[i].status,
+        LevelStatus::Current,
+        "the last paint still says current"
+    );
+    assert_eq!(stale.len(), now.len(), "every level still named");
+    for v in &stale {
+        let RefValue::Refused(why) = v else {
+            panic!("a stale map priced an order: {v:?}");
+        };
+        assert!(why.contains("stale"), "{why}");
+    }
+    // Its state being written: refused too, never the last paint's guess.
+    let busy = {
+        let _w = h.cell().read();
+        demo(&layer)
+    };
+    assert!(
+        busy.iter()
+            .all(|v| matches!(v, RefValue::Refused(w) if w.contains("busy"))),
+        "{busy:?}"
+    );
+    assert_eq!(demo(&layer), now, "fresh again once it reports");
+}
+
 /// An option chart has no level sources (decision 0028 puts options on the underlying's
 /// product: its levels are in another market's prices): no slot, no legend row, no error.
 /// The underlying's own chart still gets them.

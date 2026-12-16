@@ -289,7 +289,7 @@ impl ControlLayer {
             ToolDef {
                 name: "get_chart_indicators".to_owned(),
                 description:
-                    "List every open chart's built-in indicators and levels (VWAPs and bands, moving averages, session levels, volume profile POC/VAH/VAL, labelled drawings): label, exact tick-grid price or why it has none, and the names a trader may type or say for it in an order (e.g. \"buy 2 MES at VWAP\"). Hidden studies are omitted. External level sources are never exported."
+                    "List every open chart's built-in indicators and levels (VWAPs and bands, moving averages, session levels, volume profile POC/VAH/VAL): label, exact tick-grid price or why it has none, and the names a trader may type or say for it in an order (e.g. \"buy 2 MES at VWAP\"). Hidden studies are omitted. External level sources and the trader's drawings are never exported."
                         .to_owned(),
                 input_schema: json!({
                     "type": "object",

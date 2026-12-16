@@ -187,7 +187,7 @@ pub struct WorkspaceSummary {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChartIndicator {
     pub label: String,
-    /// What draws it (`ETH VWAP`, `Session levels`, `Volume profile`, `Drawings`).
+    /// What draws it (`ETH VWAP`, `Session levels`, `Volume profile`).
     pub study: String,
     /// Exact decimal on the tick grid (`6948.50`); a zone's lower edge.
     pub price: Option<String>,

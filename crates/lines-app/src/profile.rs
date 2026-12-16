@@ -344,6 +344,18 @@ impl VolumeProfileLayer {
         self.key = None;
     }
 
+    /// The chart switched market: the rows built on the old one are dropped (no POC or value
+    /// area until they are built on the new one).
+    pub fn feed_changed(&mut self) {
+        self.active = false;
+        self.key = None;
+        self.rows.rows.clear();
+        (self.rows.poc, self.rows.value_area) = (None, None);
+        self.label.clear();
+        self.shaped = None;
+        self.cut = None;
+    }
+
     /// The profile's label (mode, session, coverage), drawn after the indicator lines so it
     /// stays readable: the rows themselves are painted behind the candles. At the bottom of
     /// the plot, or of the chart's label column (`column`: its left edge with its margin, and
