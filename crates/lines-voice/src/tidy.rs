@@ -5,8 +5,10 @@
 //!   numbers stay, sentences are capitalized and end with punctuation.
 //! - [`tidy_trading_command`] turns a spoken trading phrase into the text Lines' command palette
 //!   expects: spoken symbols become tickers (`micro e s` → `MES`), spoken numbers become digits
-//!   (`sixty forty eight fifty` → `6048.50`), digit grouping commas go (`$7,700` → `$7700`) and
-//!   no trailing period is added.
+//!   (`sixty forty eight fifty` → `6048.50`), digit grouping commas go (`$7,700` → `$7700`),
+//!   spoken chart levels and studies become their labels (`v wap` → `VWAP`, `d d` → `DD`), signed
+//!   band multipliers are written compactly (`minus half r i` → `-0.5 RI`) and no trailing period
+//!   is added.
 
 /// Non-speech markers some ASR engines emit (matched case-insensitively).
 const NOISE_MARKERS: &[&str] = &[
@@ -142,7 +144,14 @@ pub fn tidy_transcript(raw: &str) -> Option<String> {
 ///   `sixty forty eight fifty` → `6048.50`, `sixty forty eight quarter` → `6048.25`, and a
 ///   run-together `604850` → `6048.50`. Elsewhere side-by-side numbers stay apart
 ///   (`ten ten` → `10 10`), so a stutter never inflates a quantity.
-/// - Numbers already in digits keep their value; grouping commas go (`$7,700` → `$7700`).
+/// - Spoken chart studies and levels become their labels ([`LEVEL_PHRASES`]): `v wap` /
+///   `vee wap` → `VWAP`, `e m a` → `EMA`, `p d h` → `PDH`, `v a l` → `VAL`, `d d` / `dee dee` →
+///   `DD`, `r i` → `RI`, `m h p` → `MHP`, `half gap` → `HG`, and so on.
+/// - A spoken sign before a band multiplier is written compactly: `minus half r i` → `-0.5 RI`,
+///   `plus one r i` → `+1 RI`, `minus two sigma` → `-2sd`. A sign before anything else
+///   (`VWAP minus 2 points`) is left as spoken.
+/// - Numbers already in digits keep their value and sign (`+0.5`); grouping commas go
+///   (`$7,700` → `$7700`).
 /// - Noise markers, fillers, stutters and edge punctuation go; no trailing period is added.
 ///
 /// Returns `None` when nothing is left.
@@ -155,9 +164,12 @@ pub fn tidy_trading_command(raw: &str) -> Option<String> {
             if FILLER_TOKENS.contains(&piece.lower.as_str()) {
                 continue;
             }
-            let stutter = words
-                .last()
-                .is_some_and(|last| last.lower == piece.lower && !is_number_token(&piece.lower));
+            // `d d` / `dee dee` is the DD band, not a stutter.
+            let stutter = words.last().is_some_and(|last| {
+                last.lower == piece.lower
+                    && !is_number_token(&piece.lower)
+                    && !matches!(piece.lower.as_str(), "d" | "dee")
+            });
             if !stutter {
                 words.push(piece);
             }
@@ -165,10 +177,11 @@ pub fn tidy_trading_command(raw: &str) -> Option<String> {
     }
     let mut words = replace_symbols(words);
     fix_order_verb(&mut words);
+    let words = replace_levels(words);
     let quarter_tick_index = words
         .iter()
         .any(|w| w.symbol && QUARTER_TICK_INDEX_SYMBOLS.contains(&w.text.as_str()));
-    let mut out = replace_numbers(&words);
+    let mut out = signed_multipliers(replace_numbers(&words));
     if quarter_tick_index {
         split_run_together_prices(&mut out);
     }
@@ -227,9 +240,47 @@ impl Out {
 /// grouping commas removed, dotted letters joined (`E.S.` → `ES`), and hyphenated words split
 /// (`e-mini` → `e`, `mini`).
 fn split_command_token(token: &str) -> Vec<Word> {
-    let trimmed = token
-        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '$' && c != '.')
+    // Strip outer wrapper punctuation (`(-10)`, `"-7700"`) before inspecting any leading sign,
+    // including Unicode minus (`\u{2212}`) and signed currency (`-$7,700`, `$-7,700`).
+    let is_sign = |c: char| matches!(c, '+' | '-' | '\u{2212}');
+    let inner = token
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && !is_sign(c) && c != '$' && c != '.')
         .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '%');
+    let mut seen_minus = false;
+    let mut seen_plus = false;
+    let mut prefix_bytes = 0;
+    for c in inner.chars() {
+        match c {
+            '-' | '\u{2212}' => {
+                seen_minus = true;
+                prefix_bytes += c.len_utf8();
+            }
+            '+' => {
+                seen_plus = true;
+                prefix_bytes += 1;
+            }
+            '$' => {
+                prefix_bytes += 1;
+            }
+            _ => break,
+        }
+    }
+    let after_prefix = &inner[prefix_bytes..];
+    let starts_with_num = after_prefix
+        .strip_prefix('.')
+        .unwrap_or(after_prefix)
+        .starts_with(|c: char| c.is_ascii_digit());
+    let (sign, trimmed) = if (seen_minus || seen_plus) && starts_with_num {
+        // When signed (`-$7,700`, `$-7,700`, `-7700`, `+0.5`), emit `-` or `+` directly on the
+        // number (dropping any `$` between the sign and digits so downstream tokenizers keep `-`
+        // attached to the digits).
+        (Some(if seen_minus { "-" } else { "+" }), after_prefix)
+    } else {
+        (
+            None,
+            inner.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '$' && c != '.'),
+        )
+    };
     // A leading dot only belongs to a decimal (`.25`).
     let trimmed =
         if trimmed.starts_with('.') && !trimmed[1..].starts_with(|c: char| c.is_ascii_digit()) {
@@ -243,7 +294,7 @@ fn split_command_token(token: &str) -> Vec<Word> {
     if trimmed.chars().any(|c| c.is_ascii_digit()) {
         let digits = strip_digit_grouping(trimmed);
         let grouped = digits.len() != trimmed.len();
-        let mut word = Word::new(digits);
+        let mut word = Word::new(format!("{}{digits}", sign.unwrap_or_default()));
         word.grouped = grouped;
         return vec![word];
     }
@@ -335,32 +386,178 @@ fn symbol_word(symbol: &str) -> Word {
 }
 
 fn replace_symbols(words: Vec<Word>) -> Vec<Word> {
-    let max_len = SYMBOL_PHRASES
-        .iter()
-        .map(|(p, _)| p.len())
-        .max()
-        .unwrap_or(1);
+    replace_phrases(words, SYMBOL_PHRASES, |lower| {
+        SYMBOLS
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(lower))
+            .copied()
+    })
+}
+
+/// Spoken chart studies, session and profile levels and band names, as lower-case word
+/// sequences. Longest forms are tried first. Only whole, adjacent words match, so `d d` is DD but
+/// `did` and `dead` are untouched.
+const LEVEL_PHRASES: &[(&[&str], &str)] = &[
+    (&["v", "w", "a", "p"], "VWAP"),
+    (&["vee", "w", "a", "p"], "VWAP"),
+    (&["v", "wap"], "VWAP"),
+    (&["vee", "wap"], "VWAP"),
+    (&["e", "m", "a"], "EMA"),
+    (&["s", "m", "a"], "SMA"),
+    (&["w", "m", "a"], "WMA"),
+    (&["p", "d", "h"], "PDH"),
+    (&["p", "d", "l"], "PDL"),
+    (&["p", "d", "c"], "PDC"),
+    (&["o", "n", "h"], "ONH"),
+    (&["o", "n", "l"], "ONL"),
+    (&["o", "r", "h"], "ORH"),
+    (&["o", "r", "l"], "ORL"),
+    (&["r", "t", "h"], "RTH"),
+    (&["e", "t", "h"], "ETH"),
+    (&["v", "p", "o", "c"], "POC"),
+    (&["p", "o", "c"], "POC"),
+    (&["v", "a", "h"], "VAH"),
+    (&["v", "a", "l"], "VAL"),
+    (&["d", "d"], "DD"),
+    (&["dee", "dee"], "DD"),
+    (&["r", "i"], "RI"),
+    (&["s", "d"], "SD"),
+    (&["o", "v", "n", "m", "h", "p"], "OVNMHP"),
+    (&["o", "v", "n", "h", "p"], "OVNHP"),
+    (&["overnight", "m", "h", "p"], "OVNMHP"),
+    (&["overnight", "mhp"], "OVNMHP"),
+    (&["ovn", "m", "h", "p"], "OVNMHP"),
+    (&["ovn", "mhp"], "OVNMHP"),
+    (&["overnight", "h", "p"], "OVNHP"),
+    (&["overnight", "hp"], "OVNHP"),
+    (&["ovn", "h", "p"], "OVNHP"),
+    (&["ovn", "hp"], "OVNHP"),
+    (&["dynamic", "m", "h", "p"], "Dyn MHP"),
+    (&["dyn", "m", "h", "p"], "Dyn MHP"),
+    (&["dynamic", "mhp"], "Dyn MHP"),
+    (&["dyn", "mhp"], "Dyn MHP"),
+    (&["dynamic", "h", "p"], "Dyn HP"),
+    (&["dyn", "h", "p"], "Dyn HP"),
+    (&["dynamic", "hp"], "Dyn HP"),
+    (&["dyn", "hp"], "Dyn HP"),
+    (&["m", "h", "p"], "MHP"),
+    (&["h", "p"], "HP"),
+    (&["h", "g"], "HG"),
+    (&["half", "gap"], "HG"),
+];
+
+/// Level labels an engine may already write as one word (`vwap`, `Ema`, `D.D.`), matched
+/// case-insensitively.
+const LEVEL_WORDS: [&str; 24] = [
+    "VWAP", "EMA", "SMA", "WMA", "PDH", "PDL", "PDC", "ONH", "ONL", "ORH", "ORL", "RTH", "ETH",
+    "POC", "VAH", "VAL", "DD", "RI", "SD", "HP", "MHP", "OVNHP", "OVNMHP", "HG",
+];
+
+fn replace_levels(words: Vec<Word>) -> Vec<Word> {
+    replace_phrases(words, LEVEL_PHRASES, |lower| match lower {
+        "vpoc" => Some("POC"),
+        _ => LEVEL_WORDS
+            .iter()
+            .find(|l| l.eq_ignore_ascii_case(lower))
+            .copied(),
+    })
+}
+
+/// Replaces each longest matching phrase (two or more words) with its label, then each single
+/// word `single` maps. Replaced words are never read as number words. Words already replaced by
+/// an earlier pass are left alone.
+fn replace_phrases(
+    words: Vec<Word>,
+    phrases: &[(&[&str], &'static str)],
+    single: impl Fn(&str) -> Option<&'static str>,
+) -> Vec<Word> {
+    let max_len = phrases.iter().map(|(p, _)| p.len()).max().unwrap_or(1);
     let mut out = Vec::with_capacity(words.len());
     let mut i = 0;
     'words: while i < words.len() {
         for len in (2..=max_len.min(words.len() - i)).rev() {
             let window = &words[i..i + len];
-            if let Some((_, symbol)) = SYMBOL_PHRASES.iter().find(|(phrase, _)| {
-                phrase.len() == len && phrase.iter().zip(window).all(|(p, w)| *p == w.lower)
+            if let Some((_, label)) = phrases.iter().find(|(phrase, _)| {
+                phrase.len() == len
+                    && phrase
+                        .iter()
+                        .zip(window)
+                        .all(|(p, w)| !w.symbol && *p == w.lower)
             }) {
-                out.push(symbol_word(symbol));
+                out.push(symbol_word(label));
                 i += len;
                 continue 'words;
             }
         }
         let word = &words[i];
-        match SYMBOLS.iter().find(|s| s.eq_ignore_ascii_case(&word.lower)) {
-            Some(symbol) => out.push(symbol_word(symbol)),
+        match single(&word.lower).filter(|_| !word.symbol) {
+            Some(label) => out.push(symbol_word(label)),
             None => out.push(word.clone()),
         }
         i += 1;
     }
     out
+}
+
+/// Band units a signed multiplier may scale.
+const BAND_UNITS: [&str; 7] = ["ri", "sd", "sigma", "sigmas", "σ", "band", "bands"];
+
+/// `minus half RI` → `-0.5 RI`, `plus 1 RI` → `+1 RI`, `minus 2 sigma` / `minus 2 SD` → `-2sd`:
+/// a spoken sign, then a multiplier (a number or `half`), then a band unit ([`BAND_UNITS`]).
+/// Anything else after a sign (`VWAP minus 2 points`) is left as spoken.
+fn signed_multipliers(out: Vec<Out>) -> Vec<Out> {
+    let mut result = Vec::with_capacity(out.len());
+    let mut i = 0;
+    while i < out.len() {
+        if let [sign, magnitude, unit, ..] = &out[i..]
+            && let Some(sign) = spoken_sign(&sign.text)
+            && let Some(magnitude) = multiplier(&magnitude.text)
+            && BAND_UNITS.contains(&unit.text.to_lowercase().as_str())
+        {
+            match unit.text.to_lowercase().as_str() {
+                "sd" | "sigma" | "sigmas" | "σ" => {
+                    result.push(Out::new(format!("{sign}{magnitude}sd")));
+                }
+                _ => {
+                    result.push(Out::new(format!("{sign}{magnitude}")));
+                    result.push(Out::new(unit.text.clone()));
+                }
+            }
+            i += 3;
+            continue;
+        }
+        result.push(out[i].clone());
+        i += 1;
+    }
+    result
+}
+
+fn spoken_sign(text: &str) -> Option<char> {
+    match text.to_lowercase().as_str() {
+        "plus" | "positive" => Some('+'),
+        "minus" | "negative" => Some('-'),
+        _ => None,
+    }
+}
+
+/// A band multiplier written plainly: `half` / `.5` / `0.50` → `0.5`, `1` → `1`, `1.50` → `1.5`.
+fn multiplier(text: &str) -> Option<String> {
+    if text.eq_ignore_ascii_case("half") {
+        return Some("0.5".to_owned());
+    }
+    let (int, frac) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    if (int.is_empty() && frac.is_empty()) || !digits(int) || !digits(frac) {
+        return None;
+    }
+    let int = int.trim_start_matches('0');
+    let int = if int.is_empty() { "0" } else { int };
+    let frac = frac.trim_end_matches('0');
+    Some(if frac.is_empty() {
+        int.to_owned()
+    } else {
+        format!("{int}.{frac}")
+    })
 }
 
 /// What a number word is.
@@ -1143,6 +1340,208 @@ mod tests {
             ("limit at forty two five hundred and five", "limit at 42505"),
             // Outside a price the shorthand is never read: no merged quantity.
             ("buy twenty one five hundred", "buy 21 500"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn spoken_studies_and_levels_become_labels() {
+        for (raw, want) in [
+            ("at v w a p", "at VWAP"),
+            ("at v. w. a. p.", "at VWAP"),
+            ("at V.W.A.P.", "at VWAP"),
+            ("at v wap", "at VWAP"),
+            ("at vee wap", "at VWAP"),
+            ("at Vwap", "at VWAP"),
+            ("at e m a", "at EMA"),
+            ("at s m a", "at SMA"),
+            ("at w m a", "at WMA"),
+            ("e m a twenty", "EMA 20"),
+            ("at p d h", "at PDH"),
+            ("at p d l", "at PDL"),
+            ("at p d c", "at PDC"),
+            ("at o n h", "at ONH"),
+            ("at o n l", "at ONL"),
+            ("at o r h", "at ORH"),
+            ("at o r l", "at ORL"),
+            ("r t h v wap", "RTH VWAP"),
+            ("e t h open", "ETH open"),
+            ("at p o c", "at POC"),
+            ("at v p o c", "at POC"),
+            ("at v a h", "at VAH"),
+            ("at v a l", "at VAL"),
+            ("at d d", "at DD"),
+            ("at d. d.", "at DD"),
+            ("at D.D.", "at DD"),
+            ("at upper d d band", "at upper DD band"),
+            ("at lower dee dee", "at lower DD"),
+            ("at r i", "at RI"),
+            ("at r. i.", "at RI"),
+            ("at h p", "at HP"),
+            ("at m h p", "at MHP"),
+            ("at o v n h p", "at OVNHP"),
+            ("at overnight h p", "at OVNHP"),
+            ("at o v n m h p", "at OVNMHP"),
+            ("at overnight m h p", "at OVNMHP"),
+            ("at dynamic h p", "at Dyn HP"),
+            ("at dyn h p", "at Dyn HP"),
+            ("at dynamic m h p", "at Dyn MHP"),
+            ("at dyn m h p", "at Dyn MHP"),
+            ("at h g", "at HG"),
+            ("at half gap", "at HG"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn level_letters_inside_words_are_untouched() {
+        for (raw, want) in [
+            ("did the dead deed", "did the dead deed"),
+            ("show the map", "show the map"),
+            ("eth", "ETH"),
+            ("hide help", "hide help"),
+            ("sell 10 half now", "sell 10 half now"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn signed_band_multipliers_are_compact() {
+        for (raw, want) in [
+            ("at plus half r i", "at +0.5 RI"),
+            ("at plus point five r i", "at +0.5 RI"),
+            ("at plus zero point five r i", "at +0.5 RI"),
+            ("at minus half r i", "at -0.5 RI"),
+            ("at minus point five r i", "at -0.5 RI"),
+            ("at minus zero point five r i", "at -0.5 RI"),
+            ("at negative half r i", "at -0.5 RI"),
+            ("at positive one r i", "at +1 RI"),
+            ("at plus one r i", "at +1 RI"),
+            ("at minus one r i", "at -1 RI"),
+            ("at plus two r i", "at +2 RI"),
+            ("at minus two r i", "at -2 RI"),
+            ("at plus one and a half r i", "at +1.5 RI"),
+            ("at plus one sigma", "at +1sd"),
+            ("at plus one s d", "at +1sd"),
+            ("at minus two sigma", "at -2sd"),
+            ("at minus two s d", "at -2sd"),
+            ("at minus two σ", "at -2sd"),
+            ("at plus one band", "at +1 band"),
+            // Already written: kept as written.
+            ("at +0.5 RI", "at +0.5 RI"),
+            ("at -2σ", "at -2σ"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn offsets_from_a_level_keep_their_words() {
+        for (raw, want) in [
+            (
+                "Buy two micro e s at v wap minus two points",
+                "Buy 2 MES at VWAP minus 2 points",
+            ),
+            (
+                "Buy two micro e s two points below v wap",
+                "Buy 2 MES 2 points below VWAP",
+            ),
+            (
+                "Sell two micro e s four ticks below lower d d band",
+                "Sell 2 MES 4 ticks below lower DD band",
+            ),
+            ("at v wap plus four ticks", "at VWAP plus 4 ticks"),
+            ("at v wap minus two", "at VWAP minus 2"),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn orders_at_levels_normalize_end_to_end() {
+        for (raw, want) in [
+            (
+                "Buy two micro e s at vee wap with a ten point stop and take profit",
+                "Buy 2 MES at VWAP with a 10 point stop and take profit",
+            ),
+            (
+                "Sell two micro e s at upper d d band stop five points target v w a p",
+                "Sell 2 MES at upper DD band stop 5 points target VWAP",
+            ),
+            (
+                "Buy two m e s at minus half r i stop at minus one r i target at plus point five r i",
+                "Buy 2 MES at -0.5 RI stop at -1 RI target at +0.5 RI",
+            ),
+            (
+                "Buy five e s two points below twenty e m a stop ten points target p d h",
+                "Buy 5 ES 2 points below 20 EMA stop 10 points target PDH",
+            ),
+            (
+                "Buy one m n q at v a l stop twenty ticks target p o c",
+                "Buy 1 MNQ at VAL stop 20 ticks target POC",
+            ),
+            ("buy two micro e s at twenty e m a", "buy 2 MES at 20 EMA"),
+            // Engine-written commands keep every number exactly.
+            (
+                "Buy 2 MES at VWAP with a 10 point stop and take profit",
+                "Buy 2 MES at VWAP with a 10 point stop and take profit",
+            ),
+            (
+                "Sell 2 MES at +0.5 RI stop at +1 RI target at VWAP",
+                "Sell 2 MES at +0.5 RI stop at +1 RI target at VWAP",
+            ),
+            (
+                "By 10 micro ES at 604850 stop at p d l",
+                "Buy 10 MES at 6048.50 stop at PDL",
+            ),
+            (
+                "Buy 1 BTC at 102550 target v wap",
+                "Buy 1 BTC at 102550 target VWAP",
+            ),
+            ("Buy 1 M2K at r t h v wap", "Buy 1 M2K at RTH VWAP"),
+            (
+                "buy 2 NQ at 215025 stop at o n l",
+                "buy 2 NQ at 215025 stop at ONL",
+            ),
+        ] {
+            assert_eq!(cmd(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn dictation_keeps_spoken_level_letters() {
+        // Dictation is plain text: no level labels and no signed multipliers.
+        assert_eq!(
+            tidy_transcript("sell near v wap and r i").as_deref(),
+            Some("Sell near v wap and r i.")
+        );
+        assert_eq!(
+            tidy_transcript("minus half r i").as_deref(),
+            Some("Minus half r i.")
+        );
+        let band = tidy_transcript("at upper d d band").unwrap_or_default();
+        assert!(!band.contains("DD"), "{band:?}");
+    }
+
+    #[test]
+    fn wrapped_currency_unicode_and_repeated_minus_signs_are_never_stripped() {
+        for (raw, want) in [
+            ("Buy (-10) MES at 7700", "Buy -10 MES at 7700"),
+            ("Buy 10 MES at (-7700)", "Buy 10 MES at -7700"),
+            ("Buy 10 MES at \"-7700\"", "Buy 10 MES at -7700"),
+            ("Buy 2 MES at (-0.5) RI", "Buy 2 MES at -0.5 RI"),
+            ("Buy 10 MES at -$7,700", "Buy 10 MES at -7700"),
+            ("Buy 10 MES at $-7,700", "Buy 10 MES at -7700"),
+            ("Buy 10 MES at -$604850", "Buy 10 MES at -604850"),
+            ("Buy 10 MES at \u{2212}7700", "Buy 10 MES at -7700"),
+            ("Buy 2 MES at \u{2212}0.5 RI", "Buy 2 MES at -0.5 RI"),
+            ("Buy 10 MES at --7700", "Buy 10 MES at -7700"),
+            ("Buy 2 MES at (+0.5) RI", "Buy 2 MES at +0.5 RI"),
+            ("Buy 2 MES at O.V.N. H.P.", "Buy 2 MES at OVNHP"),
+            ("Buy 2 MES at OVN MHP", "Buy 2 MES at OVNMHP"),
         ] {
             assert_eq!(cmd(raw), want, "{raw:?}");
         }
