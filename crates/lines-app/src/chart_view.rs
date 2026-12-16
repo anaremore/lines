@@ -4171,6 +4171,42 @@ impl ChartView {
         self.drawings.data().lock().items().to_vec()
     }
 
+    /// Every price shown on this chart by name (`crate::chart_refs`): its studies, the volume
+    /// profile's POC and value area, its level sources' active levels and its labelled
+    /// horizontal drawings. Nothing while studies are hidden; hidden studies, sources and
+    /// kinds name nothing.
+    pub fn chart_refs(&self) -> crate::chart_refs::ChartRefs {
+        use crate::chart_refs::{ChartRefs, PROFILE_NAMES, PriceRef, RefValue};
+        let product = self.instrument.clone();
+        let mut r = ChartRefs::new(product.clone());
+        r.contract = crate::trade_bar::contract_now(&self.store)
+            .map(|k| k.label(&product).as_str().to_owned());
+        if self.visibility.hide_studies {
+            return r;
+        }
+        self.studies.price_refs(&product, &mut r);
+        if let Some(prices) = self.profile.key_prices(product.price.tick) {
+            for ((label, spoken), p) in PROFILE_NAMES.iter().zip(prices) {
+                r.push(PriceRef::new(
+                    *label,
+                    "Volume profile",
+                    RefValue::Line(p),
+                    spoken.iter().map(|s| (*s).to_owned()),
+                ));
+            }
+        }
+        self.levels.price_refs(&product, &mut r);
+        for (text, p) in self.drawings.labelled_levels() {
+            r.push(PriceRef::new(
+                text,
+                "Drawings",
+                RefValue::Line(p),
+                std::iter::empty(),
+            ));
+        }
+        r
+    }
+
     /// External level sources on this chart, `(id, label, kinds)`, for menus.
     pub fn level_sources(&self) -> Vec<(String, &'static str, Vec<String>)> {
         self.levels.sources()

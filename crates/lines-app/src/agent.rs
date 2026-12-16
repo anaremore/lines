@@ -129,6 +129,50 @@ fn order_to_summary(o: &Order, unresolved: bool) -> OrderSummary {
     }
 }
 
+/// One chart's named prices for `get_chart_indicators`: built-in studies only (an external
+/// level source's levels are counted, never exported), bounded.
+pub fn chart_indicators(
+    refs: &crate::chart_refs::ChartRefs,
+) -> Option<lines_agent::ChartIndicators> {
+    use crate::chart_refs::RefValue;
+    let product = refs.product.as_ref()?;
+    let exact = |p: Price| crate::order_intent::exact_decimal(p, product);
+    let mut out = lines_agent::ChartIndicators {
+        symbol: product.symbol.to_owned(),
+        contract: refs.contract.clone(),
+        ..Default::default()
+    };
+    for e in &refs.entries {
+        if e.external {
+            out.external_levels_withheld += 1;
+            continue;
+        }
+        if out.indicators.len() >= lines_agent::MAX_CHART_INDICATORS {
+            out.indicators_truncated = true;
+            continue;
+        }
+        let (price, upper, unavailable) = match &e.value {
+            RefValue::Line(p) => (Some(exact(*p)), None, None),
+            RefValue::Zone { lower, upper } => (Some(exact(*lower)), Some(exact(*upper)), None),
+            RefValue::Refused(why) => (None, None, Some(why.clone())),
+        };
+        out.indicators.push(lines_agent::ChartIndicator {
+            label: e.label.clone(),
+            study: e.group.clone(),
+            price,
+            upper,
+            unavailable,
+            spoken: e
+                .spoken
+                .iter()
+                .take(lines_agent::MAX_SPOKEN)
+                .cloned()
+                .collect(),
+        });
+    }
+    Some(out)
+}
+
 /// Thread-safe, GPUI-free read provider backed by Lines' live app state.
 pub struct AppReadProvider {
     accounts: Arc<RwLock<Vec<AccountInfo>>>,
@@ -138,9 +182,17 @@ pub struct AppReadProvider {
     workspace: Arc<RwLock<WorkspaceSummary>>,
     /// The trade journal (`None`: no trading in this run).
     journal: Option<Arc<JournalShared>>,
+    /// Every open chart's built-in indicators, refreshed with the workspace summary.
+    charts: Arc<RwLock<Vec<lines_agent::ChartIndicators>>>,
 }
 
 impl AppReadProvider {
+    /// Serve `get_chart_indicators` from `charts`.
+    pub fn with_charts(mut self, charts: Arc<RwLock<Vec<lines_agent::ChartIndicators>>>) -> Self {
+        self.charts = charts;
+        self
+    }
+
     /// Serve the journal tools from `journal`.
     pub fn with_journal(mut self, journal: Arc<JournalShared>) -> Self {
         self.journal = Some(journal);
@@ -161,6 +213,7 @@ impl AppReadProvider {
             strategies,
             workspace,
             journal: None,
+            charts: Arc::default(),
         }
     }
 
@@ -458,6 +511,13 @@ impl ReadProvider for AppReadProvider {
             .into_iter()
             .map(|line| Untrusted::sanitize(&line, MAX_TEXT_BYTES))
             .collect()
+    }
+
+    fn chart_indicators(&self) -> Vec<lines_agent::ChartIndicators> {
+        self.charts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn workspace_summary(&self) -> WorkspaceSummary {
@@ -1247,6 +1307,7 @@ pub struct AgentRuntime {
     trading_handle: TradingHandle,
     strategies: Arc<RwLock<Option<Arc<dyn StrategySource>>>>,
     workspace: Arc<RwLock<WorkspaceSummary>>,
+    charts: Arc<RwLock<Vec<lines_agent::ChartIndicators>>>,
     endpoint_override: Option<String>,
     last_error: Option<String>,
 }
@@ -1263,6 +1324,7 @@ impl AgentRuntime {
     ) -> Self {
         let strategies_slot = Arc::new(RwLock::new(strategies));
         let workspace_slot = Arc::new(RwLock::new(WorkspaceSummary::default()));
+        let charts_slot: Arc<RwLock<Vec<lines_agent::ChartIndicators>>> = Arc::default();
         let paper_acting = Arc::new(AtomicBool::new(false));
         let allowed_products = Arc::new(RwLock::new(Vec::new()));
         let trading_handle = trading.handle().clone();
@@ -1275,7 +1337,8 @@ impl AgentRuntime {
                 strategies_slot.clone(),
                 workspace_slot.clone(),
             )
-            .with_journal(trading.journal.clone()),
+            .with_journal(trading.journal.clone())
+            .with_charts(charts_slot.clone()),
         );
         let actions = Arc::new(AppActionProvider {
             paper_acting: paper_acting.clone(),
@@ -1309,6 +1372,7 @@ impl AgentRuntime {
             trading_handle,
             strategies: strategies_slot,
             workspace: workspace_slot,
+            charts: charts_slot,
             endpoint_override,
             last_error: None,
         }
@@ -1395,6 +1459,10 @@ impl AgentRuntime {
 
     pub fn update_workspace_summary(&self, summary: WorkspaceSummary) {
         *self.workspace.write().unwrap_or_else(|e| e.into_inner()) = summary;
+    }
+
+    pub fn update_chart_indicators(&self, charts: Vec<lines_agent::ChartIndicators>) {
+        *self.charts.write().unwrap_or_else(|e| e.into_inner()) = charts;
     }
 
     pub fn set_strategies(&self, src: Option<Arc<dyn StrategySource>>) {
@@ -1964,5 +2032,42 @@ mod tests {
             order_command(&p, &traded),
             Ok(TradeCommand::PlaceOrder(_))
         ));
+    }
+
+    #[test]
+    fn chart_indicators_export_built_in_studies_only() {
+        use crate::chart_refs::{ChartRefs, PriceRef, RefValue};
+        let p = lines_feed::catalog::by_symbol("MES").unwrap();
+        let px = |s: &str| crate::order_intent::parse_price(s, &p).unwrap();
+        let mut r = ChartRefs::new(p.clone());
+        r.contract = Some("MESZ26".into());
+        r.push(PriceRef::new(
+            "ETH VWAP",
+            "ETH VWAP",
+            RefValue::Line(px("6948.5")),
+            vec!["vwap".to_owned()],
+        ));
+        r.push(PriceRef::new(
+            "EMA 200",
+            "EMA 200",
+            RefValue::Refused("EMA 200 doesn't have enough bars yet".into()),
+            Vec::new(),
+        ));
+        let mut ext = PriceRef::new("HP", "Levels", RefValue::Line(px("6935")), Vec::new());
+        ext.external = true;
+        r.push(ext);
+        let c = chart_indicators(&r).unwrap();
+        assert_eq!(
+            (c.symbol.as_str(), c.contract.as_deref()),
+            ("MES", Some("MESZ26"))
+        );
+        assert_eq!(c.external_levels_withheld, 1);
+        assert_eq!(c.indicators.len(), 2);
+        assert_eq!(c.indicators[0].price.as_deref(), Some("6948.5"));
+        assert_eq!(c.indicators[0].spoken, ["ETH VWAP", "vwap"]);
+        assert_eq!(c.indicators[1].price, None);
+        assert!(c.indicators[1].unavailable.is_some());
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("HP"), "{json}");
     }
 }

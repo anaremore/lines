@@ -725,7 +725,7 @@ impl PaletteVoice {
         {
             *previewing = false;
             if let Some(t) = text.as_deref().and_then(lines_voice::tidy_trading_command) {
-                *preview = Some(t);
+                *preview = Some(spoken_levels(&t));
             }
         }
     }
@@ -833,12 +833,19 @@ pub fn outcome(transcript: &str, raw: bool) -> Done {
     let tidy = if raw {
         lines_voice::tidy_transcript(transcript)
     } else {
-        lines_voice::tidy_trading_command(transcript)
+        lines_voice::tidy_trading_command(transcript).map(|t| spoken_levels(&t))
     };
     match tidy.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
         Some(t) => Done::Query(t),
         None => Done::NoSpeech,
     }
+}
+
+/// A trading transcript with the registered level sources' spoken terms written as their
+/// labels ("plus half risk interval" → "+0.5 RI": `chart_refs::rewrite_spoken_terms`). The
+/// order words read either form the same; this only makes the query read as the chart does.
+fn spoken_levels(text: &str) -> String {
+    crate::chart_refs::rewrite_spoken_terms(text, &crate::chart_refs::registered_terms())
 }
 
 /// What the microphone opening means for the take.

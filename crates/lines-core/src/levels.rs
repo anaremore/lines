@@ -1024,6 +1024,13 @@ pub struct LevelType {
     /// event is highlighted; otherwise not at all, and they claim no label row. Show on draws
     /// them always, as any type; a level of it in no event is drawn only then.
     pub hover_only: bool,
+    /// Spoken or typed names for this type (`&[]` unless the source says,
+    /// [`LevelType::spoken`]), e.g. `&["hedge pressure", "weekly hedge pressure"]` for an `HP`
+    /// type. The Commands menu's order words match them (ASCII case ignored, whitespace
+    /// collapsed) as they match [`LevelType::label`], the kind slug and each level's own label,
+    /// with the positional forms (`upper <name>`, `lower <name>`, `top of <name>`,
+    /// `bottom of <name>`) for a pair of lines or a zone.
+    pub spoken: &'static [&'static str],
 }
 
 /// A level type's label priority: when labels from every source on a chart crowd, a higher
@@ -1065,6 +1072,7 @@ impl LevelType {
             replaces: &[],
             label_priority: LabelPriority::Normal,
             hover_only: false,
+            spoken: &[],
         }
     }
 
@@ -1084,6 +1092,7 @@ impl LevelType {
             replaces: &[],
             label_priority: LabelPriority::Normal,
             hover_only: false,
+            spoken: &[],
         }
     }
 
@@ -1109,6 +1118,14 @@ impl LevelType {
     pub const fn hover_only(self) -> LevelType {
         LevelType {
             hover_only: true,
+            ..self
+        }
+    }
+
+    /// This type, also named by `names` when spoken or typed (see [`LevelType::spoken`]).
+    pub const fn spoken(self, names: &'static [&'static str]) -> LevelType {
+        LevelType {
+            spoken: names,
             ..self
         }
     }

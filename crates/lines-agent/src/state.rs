@@ -21,6 +21,10 @@ pub const MAX_WHAT_IF_OUTCOMES: usize = 200;
 /// Tags per trade and bytes per tag, as returned (a note is bounded by [`MAX_TEXT_BYTES`]).
 pub const MAX_JOURNAL_TAGS: usize = 20;
 pub const MAX_TAG_BYTES: usize = 64;
+/// Charts `get_chart_indicators` lists at most, indicators per chart, names per indicator.
+pub const MAX_CHARTS: usize = 32;
+pub const MAX_CHART_INDICATORS: usize = 200;
+pub const MAX_SPOKEN: usize = 24;
 
 pub const DEFAULT_POSITIONS: usize = 100;
 pub const DEFAULT_ORDERS: usize = 100;
@@ -177,6 +181,34 @@ pub struct WorkspaceSummary {
     pub active_feeds: Vec<String>,
 }
 
+/// One built-in indicator or level on an open chart (`get_chart_indicators`): its label, its
+/// price on the product's tick grid as an exact decimal (none while it has no usable value,
+/// with why), and the names a trader may type or say for it in an order.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChartIndicator {
+    pub label: String,
+    /// What draws it (`ETH VWAP`, `Session levels`, `Volume profile`, `Drawings`).
+    pub study: String,
+    /// Exact decimal on the tick grid (`6948.50`); a zone's lower edge.
+    pub price: Option<String>,
+    /// A zone's upper edge.
+    pub upper: Option<String>,
+    /// Why it has no price now (too few bars, a partial window).
+    pub unavailable: Option<String>,
+    pub spoken: Vec<String>,
+}
+
+/// One open chart's indicators. External level sources' levels are never exported (paid or
+/// private data); only how many were withheld.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ChartIndicators {
+    pub symbol: String,
+    pub contract: Option<String>,
+    pub indicators: Vec<ChartIndicator>,
+    pub indicators_truncated: bool,
+    pub external_levels_withheld: usize,
+}
+
 /// Which journal trades to list (`get_journal_trades`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JournalTradesQuery {
@@ -310,6 +342,10 @@ pub trait ReadProvider: Send + Sync {
     fn strategies(&self) -> Vec<StrategySummary>;
     fn logs(&self, limit: usize, filter: Option<&str>) -> Vec<Untrusted<String>>;
     fn workspace_summary(&self) -> WorkspaceSummary;
+    /// Every open chart's built-in indicators and levels, bounded (none by default).
+    fn chart_indicators(&self) -> Vec<ChartIndicators> {
+        Vec::new()
+    }
     /// Closed journal trades, newest first, at most `q.limit`; `true` if there were more.
     fn journal_trades(
         &self,

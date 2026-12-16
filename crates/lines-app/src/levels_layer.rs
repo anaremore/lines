@@ -2837,6 +2837,92 @@ impl LevelsLayer {
         self.slots[i].status = status;
     }
 
+    /// Every shown source's active levels by name (`crate::chart_refs`), generic over the
+    /// sources: each level's own label, its type's label, kind slug and spoken names, and the
+    /// source's spoken terms. Lines that end, and zones bounded in time, are history: not
+    /// named. A stale or missing source's levels are named and refused (never a price from a
+    /// map that isn't current); a VWAP-relative level resolves on the chart's ETH VWAP now.
+    pub fn price_refs(&self, product: &Product, out: &mut crate::chart_refs::ChartRefs) {
+        use crate::chart_refs::{PriceRef, RefValue, snap as on_grid};
+        use lines_core::Price;
+        if self.config.hidden {
+            return;
+        }
+        let vwap_now = self.vwap.as_ref().and_then(|h| {
+            h.cell()
+                .try_read()
+                .and_then(|o| o.points.last().map(|p| p.vwap))
+        });
+        for s in &self.slots {
+            let source = s.handle.source();
+            if !self.config.source_shown(source) {
+                continue;
+            }
+            let terms = lines_feed::levels::by_id(source)
+                .map(|x| x.spoken_terms())
+                .or_else(|| lines_feed::levels::draw_tool(source).map(|t| t.spoken_terms()))
+                .unwrap_or(&[]);
+            out.add_terms(terms);
+            let Some(map) = s.map.as_ref() else { continue };
+            let refused = match s.status {
+                LevelStatus::Stale { .. } => Some("stale"),
+                LevelStatus::Missing => Some("missing"),
+                LevelStatus::Current => None,
+            };
+            for l in &map.levels {
+                let k = usize::from(l.kind);
+                let Some(kind) = map.kinds.get(k) else {
+                    continue;
+                };
+                let ty = s.types.iter().find(|t| t.id == kind);
+                if !self
+                    .config
+                    .kind_shown_under(source, kind, ty.and_then(|t| t.parent))
+                    || !s.type_drawn(map, k)
+                    || l.to.is_some()
+                    || l.ended
+                {
+                    continue;
+                }
+                let label = l
+                    .label
+                    .clone()
+                    .filter(|l| !l.trim().is_empty())
+                    .or_else(|| ty.map(|t| t.label.to_owned()))
+                    .unwrap_or_else(|| kind.clone());
+                let at = |v: &lines_core::levels::LevelValue| -> Result<Price, String> {
+                    let x = v
+                        .resolve(vwap_now)
+                        .ok_or_else(|| format!("{label} has no VWAP value yet"))?;
+                    on_grid(x, product).ok_or_else(|| format!("{label} has no price"))
+                };
+                let value = match (refused, &l.shape) {
+                    (Some(why), _) => RefValue::Refused(format!("{label} is {why} on the chart")),
+                    (None, LevelShape::Line(v)) => match at(v) {
+                        Ok(p) => RefValue::Line(p),
+                        Err(e) => RefValue::Refused(e),
+                    },
+                    (None, LevelShape::Zone { lower, upper }) => match (at(lower), at(upper)) {
+                        (Ok(a), Ok(b)) => RefValue::Zone {
+                            lower: a.min(b),
+                            upper: a.max(b),
+                        },
+                        (Err(e), _) | (_, Err(e)) => RefValue::Refused(e),
+                    },
+                };
+                let mut names: Vec<String> = Vec::new();
+                if let Some(t) = ty {
+                    names.push(t.label.to_owned());
+                    names.extend(t.spoken.iter().map(|s| (*s).to_owned()));
+                }
+                names.push(kind.clone());
+                let mut r = PriceRef::new(label, s.label, value, names);
+                r.external = true;
+                out.push(r);
+            }
+        }
+    }
+
     /// Legend rows (render time, after [`Self::snapshot`]): one per source on this chart,
     /// with its freshness, from the same snapshot the levels are drawn from.
     pub fn legend(&self) -> Vec<LegendRow> {

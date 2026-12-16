@@ -363,6 +363,12 @@ pub trait LevelSource: Send + Sync + 'static {
     fn types(&self) -> &'static [LevelType] {
         &[]
     }
+    /// Spoken phrases and the label text they stand for in this source's level labels and
+    /// band units, `(spoken, label)`, e.g. `&[("risk interval", "RI")]`: the Commands menu
+    /// reads "plus half risk interval" as the level labelled `+0.5 RI`. Default: none.
+    fn spoken_terms(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
     /// What its labels say unless the chart changes it: the name (the default) or the name and
     /// price.
     fn label_mode(&self) -> LabelMode {
@@ -406,6 +412,10 @@ pub trait DrawTool: Send + Sync {
     /// The kinds it draws (labels, groups, default styles incl. `shown: false` for kinds off by
     /// default, label priority, hover-only), exactly as `LevelSource::types`.
     fn types(&self) -> &'static [LevelType];
+    /// Spoken phrases for its level labels, exactly as `LevelSource::spoken_terms`.
+    fn spoken_terms(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
     /// The levels for points `a` (placed first) and `b`. Lines start at their own `from` times;
     /// they run to the plot's right edge. `Err`: nothing drawn, the reason shown nowhere but the log.
     fn draw(&self, ctx: &DrawToolContext, a: Anchor, b: Anchor) -> Result<LevelMap, String>;

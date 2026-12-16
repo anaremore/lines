@@ -2328,6 +2328,83 @@ impl Studies {
 
     /// The legend under the readout: one row per study (render time, not paint), on a
     /// `label_bg` box so lines and profile rows never run through the text.
+    /// Every shown study's prices by name (`crate::chart_refs`): each VWAP and its enabled
+    /// bands, each moving average, each session level. A hidden study names nothing; one
+    /// without a value yet (too few bars, a partial window) is named and refused.
+    pub fn price_refs(&self, product: &Product, out: &mut crate::chart_refs::ChartRefs) {
+        use crate::chart_refs::{self as cr, PriceRef, RefValue};
+        for s in &self.list {
+            if s.config.display().hidden {
+                continue;
+            }
+            match &s.config {
+                IndicatorConfig::Vwap { spec, .. } => {
+                    let (label, _) = cr::vwap_session(&spec.reset);
+                    let point = s.handle.as_ref().and_then(|h| {
+                        h.cell()
+                            .try_read()
+                            .and_then(|o| o.points.last().map(|p| (p.vwap, p.sd)))
+                    });
+                    let (vwap, sd) = match point {
+                        Some((v, sd)) => (Some(v), Some(sd)),
+                        None => (s.newest_vwap, None),
+                    };
+                    let value = |v: Option<f64>| match v.and_then(|v| cr::snap(v, product)) {
+                        Some(p) => RefValue::Line(p),
+                        None => RefValue::Refused(format!("{label} has no value yet")),
+                    };
+                    out.push(PriceRef::new(
+                        label,
+                        label,
+                        value(vwap),
+                        cr::vwap_names(&spec.reset),
+                    ));
+                    let pairs = (1..=3u8).filter(|k| spec.bands.has(*k)).count();
+                    for k in (1..=3u8).filter(|k| spec.bands.has(*k)) {
+                        for up in [true, false] {
+                            let sign = if up { 1.0 } else { -1.0 };
+                            let v = vwap.zip(sd).map(|(v, sd)| v + sign * f64::from(k) * sd);
+                            out.push(PriceRef::new(
+                                format!("{label} {}{k}\u{3c3}", if up { '+' } else { '\u{2212}' }),
+                                label,
+                                value(v),
+                                cr::band_names(&spec.reset, k, up, pairs == 1),
+                            ));
+                        }
+                    }
+                }
+                IndicatorConfig::Ma { spec, .. } => {
+                    let name = spec.name();
+                    let value = match s.newest_vwap.and_then(|v| cr::snap(v, product)) {
+                        Some(p) if !s.short => RefValue::Line(p),
+                        _ => RefValue::Refused(format!("{name} doesn't have enough bars yet")),
+                    };
+                    let names = cr::ma_names(spec.kind, spec.period());
+                    out.push(PriceRef::new(name.clone(), name, value, names));
+                }
+                IndicatorConfig::SessionLevels { .. } => {
+                    for l in s.levels.iter() {
+                        let label = l.kind.label(s.has_rth);
+                        let value = if l.partial {
+                            RefValue::Refused(format!(
+                                "{label} is partial: its window began before the chart's data"
+                            ))
+                        } else {
+                            RefValue::Line(l.price)
+                        };
+                        let mut names: Vec<String> = cr::session_names(l.kind)
+                            .iter()
+                            .map(|s| (*s).to_owned())
+                            .collect();
+                        names.push(l.kind.label(true).to_owned());
+                        out.push(PriceRef::new(label, "Session levels", value, names));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn legend(&self, theme: &Theme, product: &Product) -> Vec<(StudyRef, Div, bool)> {
         // Drawn on the chart and named here (sub-pane studies are titled in their sub-pane).
         let shown = |s: &&Study| {
