@@ -13,6 +13,7 @@ mod chain_pnl;
 mod chain_ticket;
 mod chain_view;
 mod chart_draw;
+mod chart_refs;
 mod chart_trade;
 mod chart_view;
 mod color_picker;

@@ -131,19 +131,37 @@ JSON object and nothing else, with these string fields: symbol (product symbol s
 ES, NQ, MNQ, CL), side (buy or sell), kind (market, limit or stop), qty (whole number), \
 entry_price (the limit or stop price exactly as typed, or null for market), stop_leg and \
 target_leg (each either a price exactly as typed, a distance such as 10pt or 40t, or null). \
-Copy numbers exactly; never compute prices. If the text is not exactly one new order, or it \
+Copy numbers exactly; never compute prices. A price may also name an indicator or level \
+listed under Chart (use its label or one of its names, with an offset such as VWAP - 2pt or \
+2pt below VWAP; never its value). If the text is not exactly one new order, or it \
 is negated or conditional, reply {\"error\":\"not an order\"}.";
 
+/// The longest chart description sent (`ChartRefs::describe`).
+pub const MAX_CHART: usize = 2000;
+
 /// The chat request's JSON body.
+#[cfg(test)]
 pub fn request_body(model: &str, text: &str) -> String {
+    request_body_on(model, text, "")
+}
+
+/// [`request_body`] with the chart's named prices (`chart_refs::ChartRefs::describe`, capped
+/// at [`MAX_CHART`]) for the model to name, never to compute from.
+pub fn request_body_on(model: &str, text: &str, chart: &str) -> String {
     let text: String = text.chars().take(MAX_TEXT).collect();
+    let chart: String = chart.chars().take(MAX_CHART).collect();
+    let system = if chart.trim().is_empty() {
+        SYSTEM.to_owned()
+    } else {
+        format!("{SYSTEM}\n\n{chart}")
+    };
     serde_json::json!({
         "model": model,
         "temperature": 0,
         "stream": false,
         "response_format": { "type": "json_object" },
         "messages": [
-            { "role": "system", "content": SYSTEM },
+            { "role": "system", "content": system },
             { "role": "user", "content": text },
         ],
     })
@@ -202,7 +220,7 @@ pub fn parse_reply(body: &str) -> Result<ParsedOrderIntent, String> {
 }
 
 /// Ask the model (blocking: run it on a background thread).
-pub fn ask(cfg: &LocalAiConfig, text: &str) -> Result<ParsedOrderIntent, String> {
+pub fn ask(cfg: &LocalAiConfig, text: &str, chart: &str) -> Result<ParsedOrderIntent, String> {
     check_loopback(&cfg.url)?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
@@ -215,7 +233,7 @@ pub fn ask(cfg: &LocalAiConfig, text: &str) -> Result<ParsedOrderIntent, String>
     let mut resp = agent
         .post(&cfg.url)
         .header("Content-Type", "application/json")
-        .send(request_body(&cfg.model, text))
+        .send(request_body_on(&cfg.model, text, chart))
         .map_err(|e| format!("local model: {e}"))?;
     let body = resp
         .body_mut()
@@ -327,5 +345,22 @@ mod tests {
             MAX_TEXT
         );
         assert_eq!(body["response_format"]["type"], "json_object");
+    }
+
+    #[test]
+    fn the_charts_names_ride_in_the_system_prompt_capped() {
+        let chart = format!(
+            "Chart MES:\n- ETH VWAP = 6948.50 (names: vwap){}",
+            "x".repeat(5000)
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&request_body_on("m", "buy 2 mes at vwap", &chart)).unwrap();
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.starts_with(SYSTEM));
+        assert!(system.contains("ETH VWAP = 6948.50"));
+        assert!(system.len() <= SYSTEM.len() + 2 + MAX_CHART);
+        // No chart: the prompt as before.
+        let plain: serde_json::Value = serde_json::from_str(&request_body("m", "x")).unwrap();
+        assert_eq!(plain["messages"][0]["content"], SYSTEM);
     }
 }

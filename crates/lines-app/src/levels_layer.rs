@@ -1188,9 +1188,13 @@ impl LevelsLayer {
             });
             (d.product.clone(), d.contract)
         };
+        let prev_market = self.chart.as_ref().map(|(_, p, c)| (p.id, *c));
         self.vwap = None; // the new feed's node is acquired when a map needs it
         self.price = Some(product.price);
-        self.chart = Some((store.clone(), product, contract));
+        self.chart = Some((store.clone(), product.clone(), contract));
+        if prev_market.is_some_and(|m| m != (product.id, contract)) {
+            self.slots.retain(|s| !s.handle.is_tool());
+        }
         // The old slots stay held while the new ones are acquired, so re-attaching to the
         // same market joins the running tasks (same map, no "missing", no refetch or
         // replay re-read); slots for another market are dropped after.
@@ -1209,17 +1213,28 @@ impl LevelsLayer {
         };
         self.serving_gen = lines_feed::levels::serving_generation();
         let mut old = std::mem::take(&mut self.slots);
-        let sources = if contract.is_some_and(|c| c.option_key().is_some()) {
+        let is_option = contract.is_some_and(|c| c.option_key().is_some());
+        let sources = if is_option {
             Vec::new()
         } else {
             lines_feed::levels::serving(&product)
         };
         let market = (product.id, contract);
-        // A drawing tool's slot stays (its drawings follow the chart's product: `set_tool_maps`).
+        // A drawing tool's slot stays only while it belongs to this chart's product (and never on
+        // an option chart); `set_tool_maps` rebuilds tool slots for the new product at render.
         let tools: Vec<Slot> = {
             let (tools, rest) = old.into_iter().partition(|s| s.handle.is_tool());
             old = rest;
             tools
+                .into_iter()
+                .filter(|s| {
+                    !is_option
+                        && matches!(
+                            &s.handle,
+                            Feed::Tool { map: Some(m), .. } if m.product == product.id
+                        )
+                })
+                .collect()
         };
         self.slots = sources
             .into_iter()
@@ -2835,6 +2850,129 @@ impl LevelsLayer {
     #[cfg(test)]
     pub fn force_status(&mut self, i: usize, status: LevelStatus) {
         self.slots[i].status = status;
+    }
+
+    /// Every shown source's active levels by name (`crate::chart_refs`), generic over the
+    /// sources: each level's own label, its type's label, kind slug and spoken names, and the
+    /// source's spoken terms. Lines that end, and zones bounded in time, are history: not
+    /// named. A stale or missing source's levels are named and refused (never a price from a
+    /// map that isn't current); a VWAP-relative level resolves on the chart's ETH VWAP now.
+    /// Freshness is judged now, from the source itself (`market_time`: the chart's market
+    /// clock, a replay source's), never from the last paint's snapshot: a quiet market, a paused
+    /// feed or a hidden tab paints nothing, and a map gone stale since must not price an order.
+    pub fn price_refs(
+        &self,
+        product: &Product,
+        market_time: Option<UtcMillis>,
+        out: &mut crate::chart_refs::ChartRefs,
+    ) {
+        use crate::chart_refs::{PriceRef, RefValue, snap as on_grid};
+        use lines_core::Price;
+        if self.config.hidden {
+            return;
+        }
+        let vwap_now = self.vwap.as_ref().and_then(|h| {
+            h.cell()
+                .try_read()
+                .and_then(|o| o.points.last().map(|p| p.vwap))
+        });
+        for s in &self.slots {
+            let source = s.handle.source();
+            if !self.config.source_shown(source) {
+                continue;
+            }
+            let terms = lines_feed::levels::by_id(source)
+                .map(|x| x.spoken_terms())
+                .or_else(|| lines_feed::levels::draw_tool(source).map(|t| t.spoken_terms()))
+                .unwrap_or(&[]);
+            out.add_terms(terms);
+            // The source as it is now (`None`: its state is being written: refused, never the
+            // last paint's guess), on the same clock as `snapshot`.
+            let (status, live) = match &s.handle {
+                Feed::Tool { map, .. } => (Some(LevelStatus::Current), map.clone()),
+                Feed::Source(h) => match h.cell().try_read() {
+                    Some(st) => {
+                        let now = if st.replay {
+                            market_time.or(self.clock).unwrap_or(UtcMillis(i64::MIN))
+                        } else {
+                            lines_feed::now_utc()
+                        };
+                        (Some(st.status(now)), st.map.clone())
+                    }
+                    None => (None, None),
+                },
+            };
+            // Names come from the map drawn (its types and looks are indexed by its kinds);
+            // prices from the live map, while its kinds are the drawn map's. A map with other
+            // kinds isn't drawn yet: its levels are refused until it is.
+            let Some(drawn) = s.map.as_ref().filter(|m| m.product == product.id) else {
+                continue;
+            };
+            let (map, refused) = match (status, live.as_ref()) {
+                (None, _) => (drawn, Some("busy: try again")),
+                (Some(LevelStatus::Stale { .. }), _) => (drawn, Some("stale on the chart")),
+                (Some(LevelStatus::Missing), _) | (Some(LevelStatus::Current), None) => {
+                    (drawn, Some("missing on the chart"))
+                }
+                (Some(LevelStatus::Current), Some(m))
+                    if m.product == product.id && m.kinds == drawn.kinds =>
+                {
+                    (m, None)
+                }
+                (Some(LevelStatus::Current), Some(_)) => (drawn, Some("updating: try again")),
+            };
+            for l in &map.levels {
+                let k = usize::from(l.kind);
+                let Some(kind) = map.kinds.get(k) else {
+                    continue;
+                };
+                let ty = s.types.iter().find(|t| t.id == kind);
+                if !self
+                    .config
+                    .kind_shown_under(source, kind, ty.and_then(|t| t.parent))
+                    || !s.type_drawn(map, k)
+                    || l.to.is_some()
+                    || l.ended
+                {
+                    continue;
+                }
+                let label = l
+                    .label
+                    .clone()
+                    .filter(|l| !l.trim().is_empty())
+                    .or_else(|| ty.map(|t| t.label.to_owned()))
+                    .unwrap_or_else(|| kind.clone());
+                let at = |v: &lines_core::levels::LevelValue| -> Result<Price, String> {
+                    let x = v
+                        .resolve(vwap_now)
+                        .ok_or_else(|| format!("{label} has no VWAP value yet"))?;
+                    on_grid(x, product).ok_or_else(|| format!("{label} has no price"))
+                };
+                let value = match (refused, &l.shape) {
+                    (Some(why), _) => RefValue::Refused(format!("{label} is {why}")),
+                    (None, LevelShape::Line(v)) => match at(v) {
+                        Ok(p) => RefValue::Line(p),
+                        Err(e) => RefValue::Refused(e),
+                    },
+                    (None, LevelShape::Zone { lower, upper }) => match (at(lower), at(upper)) {
+                        (Ok(a), Ok(b)) => RefValue::Zone {
+                            lower: a.min(b),
+                            upper: a.max(b),
+                        },
+                        (Err(e), _) | (_, Err(e)) => RefValue::Refused(e),
+                    },
+                };
+                let mut names: Vec<String> = Vec::new();
+                if let Some(t) = ty {
+                    names.push(t.label.to_owned());
+                    names.extend(t.spoken.iter().map(|s| (*s).to_owned()));
+                }
+                names.push(kind.clone());
+                let mut r = PriceRef::new(label, s.label, value, names);
+                r.external = true;
+                out.push(r);
+            }
+        }
     }
 
     /// Legend rows (render time, after [`Self::snapshot`]): one per source on this chart,

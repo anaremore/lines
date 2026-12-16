@@ -26,8 +26,8 @@ use crate::protocol::{
 use crate::state::{
     DEFAULT_BARS, DEFAULT_DEPTH_LEVELS, DEFAULT_FILLS, DEFAULT_JOURNAL_TRADES, DEFAULT_LOGS,
     DEFAULT_ORDERS, DEFAULT_POSITIONS, DEFAULT_WHAT_IF_OUTCOMES, JournalTradesQuery, MAX_BARS,
-    MAX_DEPTH_LEVELS, MAX_FILLS, MAX_JOURNAL_TRADES, MAX_LOGS, MAX_ORDERS, MAX_POSITIONS,
-    MAX_WHAT_IF_OUTCOMES, NullReadProvider, ReadProvider, WhatIfQuery,
+    MAX_CHARTS, MAX_DEPTH_LEVELS, MAX_FILLS, MAX_JOURNAL_TRADES, MAX_LOGS, MAX_ORDERS,
+    MAX_POSITIONS, MAX_WHAT_IF_OUTCOMES, NullReadProvider, ReadProvider, WhatIfQuery,
 };
 
 /// Which surface is calling the control layer.
@@ -283,6 +283,19 @@ impl ControlLayer {
                 input_schema: json!({
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "get_chart_indicators".to_owned(),
+                description:
+                    "List every open chart's built-in indicators and levels (VWAPs and bands, moving averages, session levels, volume profile POC/VAH/VAL): label, exact tick-grid price or why it has none, and the names a trader may type or say for it in an order (e.g. \"buy 2 MES at VWAP\"). Hidden studies are omitted. External level sources and the trader's drawings are never exported."
+                        .to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "symbol": { "type": "string", "description": "Optional product filter (ES)." }
+                    },
                     "additionalProperties": false
                 }),
             },
@@ -793,6 +806,17 @@ impl ControlLayer {
                 let summary = self.reader.workspace_summary();
                 Ok(json!(summary))
             }
+            "get_chart_indicators" => {
+                let want = opt_str(&args, "symbol").map(str::to_ascii_uppercase);
+                let charts: Vec<_> = self
+                    .reader
+                    .chart_indicators()
+                    .into_iter()
+                    .filter(|c| want.as_ref().is_none_or(|w| *w == c.symbol))
+                    .take(MAX_CHARTS)
+                    .collect();
+                Ok(json!({ "charts": charts, "count": charts.len() }))
+            }
             "get_journal_trades" => {
                 let q = JournalTradesQuery {
                     account: opt_str(&args, "account").map(str::to_owned),
@@ -1233,7 +1257,7 @@ mod tests {
             )
             .unwrap();
         let tools = list.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         assert_eq!(tools[0]["name"], "ping_app");
 
         let payload = call(&ctl, "ping_app", json!({}));

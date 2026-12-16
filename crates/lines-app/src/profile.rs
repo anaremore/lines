@@ -323,9 +323,37 @@ impl VolumeProfileLayer {
         self.key.is_some()
     }
 
+    /// The POC, value area high and low as drawn now, on a `tick` grid (`None`: off, hidden or
+    /// nothing built). A row of several ticks: its middle tick (the POC, rounded down), its top
+    /// tick (the VAH) and its bottom tick (the VAL).
+    pub fn key_prices(&self, tick: i64) -> Option<[lines_core::Price; 3]> {
+        if !self.active || self.config.hidden || self.config.mode == ProfileMode::Off {
+            return None;
+        }
+        let r = &self.rows;
+        let (poc, (lo, hi)) = (r.poc?, r.value_area?);
+        let tick = tick.max(1);
+        let top = r.row_units.saturating_sub(tick).max(0);
+        let mid = (r.row_units / tick).saturating_sub(1) / 2 * tick;
+        let at = |i: usize, off: i64| lines_core::Price(r.row_price(i).0.saturating_add(off));
+        Some([at(poc, mid), at(hi, top), at(lo, 0)])
+    }
+
     pub fn set_config(&mut self, config: ProfileConfig) {
         self.config = config;
         self.key = None;
+    }
+
+    /// The chart switched market: the rows built on the old one are dropped (no POC or value
+    /// area until they are built on the new one).
+    pub fn feed_changed(&mut self) {
+        self.active = false;
+        self.key = None;
+        self.rows.rows.clear();
+        (self.rows.poc, self.rows.value_area) = (None, None);
+        self.label.clear();
+        self.shaped = None;
+        self.cut = None;
     }
 
     /// The profile's label (mode, session, coverage), drawn after the indicator lines so it

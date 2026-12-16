@@ -1511,3 +1511,64 @@ fn bars_prices_say_whether_a_span_has_bars() {
     assert!(!p.has_bars(UtcMillis(t0.0 + 2 * M), UtcMillis(t0.0 + 9 * M)));
     assert!(!p.has_bars(UtcMillis(t0.0 - 9 * M), t0));
 }
+
+/// Regression (review round 2, PR 300): switching a chart to another product before `render`
+/// runs `set_tool_maps` (e.g. a hidden linked chart) drops the old product's plugin drawing-tool
+/// levels at once so `LevelsLayer::price_refs` never prices the new product off the old tool map.
+#[test]
+fn attaching_another_product_drops_plugin_tool_prices() {
+    use crate::chart_refs::ChartRefs;
+    let _s = serial();
+    let mut r = Rig::new();
+    let (a, b) = (
+        r.anchor(100.0, 100.0).unwrap(),
+        r.anchor(200.0, 150.0).unwrap(),
+    );
+    r.d.place(pair(), a, b);
+    r.frame(0.0, 0.0);
+
+    let zn_store = Arc::new(lines_feed::store::ChartStore::new(
+        zn(),
+        None,
+        lines_core::Capabilities::default(),
+        "test",
+        M,
+        100,
+    ));
+    let mut layer = LevelsLayer::new(LevelsConfig::default());
+    layer.attach(&zn_store);
+    layer.set_tool_maps(r.d.tool_maps());
+    layer.snapshot(None);
+
+    let mut before = ChartRefs::new(zn());
+    layer.price_refs(&zn(), None, &mut before);
+    assert!(
+        !before.entries.is_empty(),
+        "tool levels are priced on their own product"
+    );
+
+    // Re-attaching to the same market (e.g. timeframe change) keeps the tool levels.
+    layer.attach(&zn_store);
+    let mut same = ChartRefs::new(zn());
+    layer.price_refs(&zn(), None, &mut same);
+    assert_eq!(same.entries.len(), before.entries.len());
+
+    // Switching to another product (without `render` / `set_tool_maps`) drops the old tool slot.
+    let es = lines_feed::catalog::by_symbol("ES").unwrap();
+    let es_store = Arc::new(lines_feed::store::ChartStore::new(
+        es.clone(),
+        None,
+        lines_core::Capabilities::default(),
+        "test",
+        M,
+        100,
+    ));
+    layer.attach(&es_store);
+    let mut after = ChartRefs::new(es.clone());
+    layer.price_refs(&es, None, &mut after);
+    assert!(
+        after.entries.iter().all(|e| e.group != "Pair"),
+        "old product's tool levels must not survive attach: {:?}",
+        after.entries
+    );
+}

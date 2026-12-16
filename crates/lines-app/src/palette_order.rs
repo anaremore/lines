@@ -21,7 +21,8 @@ use gpui::{
 use lines_core::{ContractKey, Product};
 use lines_trading::{OrderKind, Side, Source};
 
-use crate::order_intent::{Market, ParsedOrderIntent, Ticket, fmt_price, leg_line, resolve};
+use crate::chart_refs::ChartRefs;
+use crate::order_intent::{Market, ParsedOrderIntent, Ticket, fmt_price, leg_line, resolve_with};
 use crate::theme::Theme;
 use crate::trade_bar::TradePane;
 use crate::workspace::PaneHandle;
@@ -182,7 +183,108 @@ pub fn market_for(
         .or_else(|| Some((lines_feed::front_month(product, None)?, Market::default())))
 }
 
-/// Resolve the typed order on the tab's market.
+/// Whether `a` and `b` are a micro and its mini (MES and ES, MNQ and NQ, M2K and RTY…): one
+/// micro unit, on the same price grid, so one's chart prices the other's orders.
+pub fn siblings(a: &Product, b: &Product) -> bool {
+    a.id != b.id
+        && a.price == b.price
+        && a.micro
+            .zip(b.micro)
+            .is_some_and(|(x, y)| x.micro == y.micro)
+}
+
+fn charts(
+    target: Option<&PaneHandle>,
+    panes: &[PaneHandle],
+) -> Vec<gpui::Entity<crate::chart_view::ChartView>> {
+    target
+        .into_iter()
+        .chain(panes.iter())
+        .filter_map(|h| match h {
+            PaneHandle::Chart(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The chart whose names an order's words may use, before its product is known: the target
+/// when it is a chart, else the tab's first chart (`ChartRefs::default()`: none).
+pub fn typing_refs(target: Option<&PaneHandle>, panes: &[PaneHandle], cx: &App) -> ChartRefs {
+    charts(target, panes)
+        .first()
+        .map(|c| c.read(cx).chart_refs())
+        .unwrap_or_default()
+}
+
+/// The prices named on the tab's chart of `product` (the target first), else on a chart of its
+/// micro or mini sibling on the same grid (`Some(contract)`: that chart's contract).
+pub fn refs_for(
+    product: &Product,
+    target: Option<&PaneHandle>,
+    panes: &[PaneHandle],
+    cx: &App,
+) -> (ChartRefs, Option<String>) {
+    let all = charts(target, panes);
+    if let Some(c) = all
+        .iter()
+        .find(|c| c.read(cx).trade_product().id == product.id)
+    {
+        return (c.read(cx).chart_refs(), None);
+    }
+    if let Some(c) = all
+        .iter()
+        .find(|c| siblings(c.read(cx).trade_product(), product))
+    {
+        let mut r = c.read(cx).chart_refs();
+        let from = r.contract.clone();
+        r.product = Some(product.clone());
+        return (r, from);
+    }
+    (ChartRefs::new(product.clone()), None)
+}
+
+/// `product`'s contract and market from a pane in the tab showing its micro or mini sibling on
+/// the same grid: the same delivery month, that pane's quote, and its contract's label.
+fn sibling_market(
+    product: &Product,
+    target: Option<&PaneHandle>,
+    panes: &[PaneHandle],
+    cx: &App,
+) -> Option<(ContractKey, Market, String)> {
+    target
+        .into_iter()
+        .chain(panes.iter())
+        .filter_map(|h| store_of(h, cx))
+        .find_map(|st| {
+            let d = st.try_read()?;
+            if !siblings(&d.product, product) {
+                return None;
+            }
+            let theirs = d.contract?;
+            let (y, m) = theirs.year_month()?;
+            // Only onto the product's own front month: a mini and its micro may expire on
+            // different days (CL and MCL), so a mapped month may already be gone.
+            let ours = lines_feed::front_month(product, None)?;
+            if ours.year_month() != Some((y, m)) {
+                return None;
+            }
+            let market = Market {
+                bid: d.book.best_bid().map(|b| b.0).or(d.bid),
+                ask: d.book.best_ask().map(|a| a.0).or(d.ask),
+                last: d.last_trade,
+            };
+            (market != Market::default()).then(|| {
+                (
+                    ContractKey::monthly(product.id, y, m),
+                    market,
+                    theirs.label(&d.product).as_str().to_owned(),
+                )
+            })
+        })
+}
+
+/// Resolve the typed order on the tab's market, prices named on the product's chart (or its
+/// micro or mini sibling's) read from it now.
 pub fn resolve_in(
     intent: &ParsedOrderIntent,
     target: Option<&PaneHandle>,
@@ -191,9 +293,47 @@ pub fn resolve_in(
 ) -> Result<Ticket, String> {
     let product = lines_feed::catalog::by_symbol(&intent.symbol)
         .ok_or_else(|| format!("unknown product \u{201c}{}\u{201d}", intent.symbol))?;
-    let (contract, market) = market_for(&product, target, panes, cx)
+    let (mut contract, mut market) = market_for(&product, target, panes, cx)
         .ok_or_else(|| format!("no contract for {}", product.symbol))?;
-    resolve(intent, &product, contract, market)
+    let mut quote_from = None;
+    if market == Market::default()
+        && let Some((k, m, from)) = sibling_market(&product, target, panes, cx)
+    {
+        (contract, market, quote_from) = (k, m, Some(from));
+    }
+    let (refs, refs_from) = refs_for(&product, target, panes, cx);
+    let mut t = resolve_with(intent, &product, contract, market, &refs)?;
+    let named = t.entry_ref.is_some() || t.stop_ref.is_some() || t.target_ref.is_some();
+    named_month_check(named, &refs, contract, &product)?;
+    t.quote_from = quote_from;
+    // Prices named on a sibling's chart say so, whether or not the quote came from it too.
+    t.refs_from = refs_from.filter(|_| named);
+    Ok(t)
+}
+
+/// A price named on a chart of another delivery month is off by the spread: refused. So is
+/// one named while the chart's contract can't be read (still loading, or its data busy): the
+/// month is never assumed.
+fn named_month_check(
+    named: bool,
+    refs: &ChartRefs,
+    contract: ContractKey,
+    product: &Product,
+) -> Result<(), String> {
+    if !named {
+        return Ok(());
+    }
+    let Some(chart) = refs.key else {
+        return Err("the chart's contract isn't ready yet: try again".into());
+    };
+    if chart.year_month() != contract.year_month() {
+        return Err(format!(
+            "the chart shows {}, the order is for {}: name prices on the order's own month",
+            refs.contract.as_deref().unwrap_or("another month"),
+            contract.label(product).as_str()
+        ));
+    }
+    Ok(())
 }
 
 /// The chart to stage on: the target itself when it is a chart; with a DOM as the target, the
@@ -526,17 +666,21 @@ pub fn card(
                 div()
                     .flex()
                     .flex_row()
+                    .items_start()
                     .gap_2()
                     .child(
                         div()
+                            .flex_none()
                             .px_1()
                             .rounded_sm()
                             .bg(t.warn)
                             .text_color(t.on_warn)
                             .font_weight(FontWeight::BOLD)
+                            .whitespace_nowrap()
                             .child("Not an order"),
                     )
-                    .child(div().text_color(t.text_main).child(e.clone())),
+                    // A long reason wraps inside the card.
+                    .child(div().min_w_0().text_color(t.text_main).child(e.clone())),
             );
             if typed.unclear && ai_on {
                 body = body.child(dim(match ai {
@@ -555,40 +699,85 @@ pub fn card(
     let buy = tk.side == Side::Buy;
     let side_color = if buy { t.up } else { t.down };
     let contract = tk.contract.label(&tk.product).as_str().to_owned();
+    // Where a named price came from: its own child, so a long name wraps onto a continuation
+    // line (it may break between words) while every price, size, tick count, amount and
+    // contract stays whole and on the card (`docs/design.md` §4).
+    let provenance = |r: String| {
+        div()
+            .min_w_0()
+            .font_family(crate::fonts::MONO)
+            .text_color(t.text_main)
+            .child(format!("({r})"))
+    };
     body = body.child(
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_x_2()
             .child(
                 div()
+                    .flex_none()
                     .font_family(crate::fonts::MONO)
                     .font_weight(FontWeight::BOLD)
                     .text_color(side_color)
                     .whitespace_nowrap()
                     .child(tk.headline()),
             )
-            .child(dim(contract)),
+            .when_some(tk.entry_ref.clone(), |d, r| d.child(provenance(r)))
+            .child(dim(contract).flex_none().whitespace_nowrap()),
     );
-    let line = |tag: &'static str, value: String| {
+    let line = |tag: &'static str, value: String, r: &Option<String>| {
         div()
             .flex()
             .flex_row()
             .gap_2()
             .child(
                 div()
+                    .flex_none()
                     .w(crate::zoom::ui(28.0))
                     .text_color(t.text_dim)
                     .child(tag),
             )
-            .child(mono(value))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_x_2()
+                    .child(mono(value).flex_none())
+                    .when_some(r.clone(), |d, r| d.child(provenance(r))),
+            )
     };
     if let Some(p) = tk.target {
-        body = body.child(line("TP", leg_line(tk, p, tk.target_ticks, mode)));
+        body = body.child(line(
+            "TP",
+            leg_line(tk, p, tk.target_ticks, mode),
+            &tk.target_ref,
+        ));
     }
     if let Some(p) = tk.stop {
-        body = body.child(line("SL", leg_line(tk, p, tk.stop_ticks, mode)));
+        body = body.child(line(
+            "SL",
+            leg_line(tk, p, tk.stop_ticks, mode),
+            &tk.stop_ref,
+        ));
+    }
+    match (&tk.quote_from, &tk.refs_from) {
+        (Some(q), Some(r)) if q == r => {
+            body = body.child(dim(format!("Quote and prices from {q}")));
+        }
+        (q, r) => {
+            if let Some(q) = q {
+                body = body.child(dim(format!("Quote from {q}")));
+            }
+            if let Some(r) = r {
+                body = body.child(dim(format!("Prices from the {r} chart")));
+            }
+        }
     }
     if tk.kind == OrderKind::Market
         && tk.has_legs()
@@ -681,7 +870,27 @@ mod tests {
         };
         let p = lines_feed::catalog::by_symbol("MES").unwrap();
         let k = ContractKey::monthly(p.id, 2026, Month::new(12).unwrap());
-        resolve(&i, &p, k, Market::default()).unwrap()
+        crate::order_intent::resolve(&i, &p, k, Market::default()).unwrap()
+    }
+
+    /// Regression (review round 1, PR 300): with the chart's contract unreadable (loading, or
+    /// its data busy), a named price skipped the month check. It fails closed now.
+    #[test]
+    fn a_named_price_needs_the_charts_month() {
+        let p = lines_feed::catalog::by_symbol("ES").unwrap();
+        let z26 = ContractKey::monthly(p.id, 2026, Month::new(12).unwrap());
+        let h27 = ContractKey::monthly(p.id, 2027, Month::new(3).unwrap());
+        let mut refs = ChartRefs::new(p.clone());
+        // Nothing named: no chart needed.
+        assert!(named_month_check(false, &refs, z26, &p).is_ok());
+        // Named, the chart's contract unknown: refused, never assumed.
+        let e = named_month_check(true, &refs, z26, &p).unwrap_err();
+        assert!(e.contains("isn't ready"), "{e}");
+        refs.key = Some(z26);
+        refs.contract = Some("ESZ26".into());
+        assert!(named_month_check(true, &refs, z26, &p).is_ok());
+        let e = named_month_check(true, &refs, h27, &p).unwrap_err();
+        assert!(e.contains("ESZ26") && e.contains("ESH27"), "{e}");
     }
 
     fn ctx(t: &Ticket, position: i64) -> crate::dom_trade::EntryCtx {
@@ -765,5 +974,24 @@ mod tests {
         assert_eq!(send_keys(false), ["Ctrl", "Enter"]);
         assert_eq!(send_keys(true), ["\u{2318}", "Enter"]);
         assert_eq!(stage_keys(false), ["Enter"]);
+    }
+
+    #[test]
+    fn micro_and_mini_share_a_chart() {
+        let by = |s: &str| lines_feed::catalog::by_symbol(s).unwrap();
+        for (a, b) in [
+            ("ES", "MES"),
+            ("NQ", "MNQ"),
+            ("YM", "MYM"),
+            ("RTY", "M2K"),
+            ("CL", "MCL"),
+            ("GC", "MGC"),
+        ] {
+            assert!(siblings(&by(a), &by(b)), "{a} {b}");
+            assert!(siblings(&by(b), &by(a)), "{b} {a}");
+        }
+        assert!(!siblings(&by("ES"), &by("ES")));
+        assert!(!siblings(&by("ES"), &by("NQ")));
+        assert!(!siblings(&by("MES"), &by("MNQ")));
     }
 }

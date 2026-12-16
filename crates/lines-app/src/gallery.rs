@@ -79,6 +79,19 @@ pub const TICKET_QUERY: &str =
 /// bracket's ticket (`voice_input::outcome`).
 const VOICE_TICKET: &str = "voice:set a limit order to buy ten m e s at seventy seven hundred with a ten point stop and take profit";
 
+/// The Commands menu pricing an order off the chart's VWAP (`crate::chart_refs`): a micro
+/// order on its mini's chart, the entry's provenance and the quote's source on the card.
+pub const INDICATOR_TICKET_QUERY: &str =
+    "palette:Buy 2 MES 2 points below VWAP with a 10 point bracket";
+
+fn indicator_ticket_args(theme: &str) -> Vec<String> {
+    let mut a = args(&format!(
+        "--layout trading --size 1400x800 --theme {theme} --vwap eth --prompt"
+    ));
+    a.push(INDICATOR_TICKET_QUERY.to_owned());
+    a
+}
+
 fn ticket_args(theme: &str) -> Vec<String> {
     let mut a = args(&format!(
         "--layout trading --size 1400x800 --theme {theme} --prompt"
@@ -256,6 +269,18 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
             false,
             end,
             ticket_args("light"),
+        ),
+        s(
+            "palette-order-indicator",
+            true,
+            end,
+            indicator_ticket_args("dark"),
+        ),
+        s(
+            "palette-order-indicator-light",
+            false,
+            end,
+            indicator_ticket_args("light"),
         ),
         s(
             "panel-palette-narrow",

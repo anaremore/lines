@@ -217,6 +217,21 @@ impl ChartDrawings {
         }
     }
 
+    /// Horizontal lines and rays that carry text, `(text, price)`: names for prices in the
+    /// Commands menu's order words (`crate::chart_refs`). None while drawings are hidden.
+    pub fn labelled_levels(&self) -> Vec<(String, lines_core::Price)> {
+        if self.hidden {
+            return Vec::new();
+        }
+        self.data
+            .lock()
+            .items()
+            .iter()
+            .filter(|d| matches!(d.tool, Tool::HLine | Tool::HRay) && !d.text.trim().is_empty())
+            .map(|d| (d.text.trim().to_owned(), d.a.price))
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn data(&self) -> &Arc<ProductDrawings> {
         &self.data

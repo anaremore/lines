@@ -1237,3 +1237,17 @@ fn a_vwap_level_takes_no_time() {
         .unwrap_err();
     assert_eq!(e, LevelError::BadTime);
 }
+
+/// A type's spoken names: none unless the source gives them, and kept through the other
+/// builders.
+#[test]
+fn spoken_names_are_opt_in_and_survive_the_builders() {
+    const HP: LevelType = LevelType::line("hp", "HP", "Lines", TypeStyle::OWN)
+        .spoken(&["hedge pressure", "weekly hedge pressure"])
+        .label_priority(LabelPriority::High);
+    assert_eq!(HP.spoken, ["hedge pressure", "weekly hedge pressure"]);
+    assert_eq!(HP.label_priority, LabelPriority::High);
+    let plain = LevelType::zone("demand", "Demand", "Zones", TypeStyle::OWN);
+    assert!(plain.spoken.is_empty());
+    assert!(plain.child_of("zones").spoken.is_empty());
+}

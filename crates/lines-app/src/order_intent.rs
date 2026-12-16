@@ -18,6 +18,7 @@ use lines_trading::{Money, OrderKind, Side};
 use serde::{Deserialize, Serialize};
 
 use crate::brackets::{BracketUnits, parse_amount};
+use crate::chart_refs::{ChartRefs, Found, Vocab};
 
 /// An order as words name it: every field a raw string, resolved only by [`resolve`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +178,13 @@ enum Tok {
     /// A distance with its unit: `10pt`, `40t`.
     Amount(String),
     At,
+    /// A price on the chart by name, with an offset: `vwap`, `overnight low - 4t`
+    /// ([`resolve_ref`]).
+    Ref(String),
 }
+
+/// The longest name read as one chart reference (`opening range high` is 3 words).
+const MAX_NAME_WORDS: usize = 7;
 
 fn is_number(s: &str) -> bool {
     let (int, frac) = s.split_once('.').unwrap_or((s, ""));
@@ -203,12 +210,18 @@ fn amount_text(n: &str, u: BracketUnits) -> String {
 /// separates words. A catalog symbol with `/`, `-` or `.` in it (`BTC/USD`, `BTC-PERP.KR`)
 /// stays one word, and a minus sign before a number stays on it (`-10`: refused, never read as
 /// `10`).
-fn tokens(text: &str, is_symbol: &dyn Fn(&str) -> bool) -> Vec<Tok> {
+fn tokens(text: &str, is_symbol: &dyn Fn(&str) -> bool, vocab: &Vocab) -> Vec<Tok> {
     let lower = text
         .to_lowercase()
-        .replace(['\u{2019}', '\u{2018}', '`'], "'");
+        .replace(['\u{2019}', '\u{2018}', '`'], "'")
+        .replace('\u{2212}', "-");
     let mut clean = String::with_capacity(lower.len() + 8);
     for raw in lower.split_whitespace() {
+        // A sign on its own is a word (`VWAP - 2pt`), never dropped as punctuation.
+        if raw == "-" || raw == "+" {
+            clean.push_str(if raw == "-" { " minus " } else { " plus " });
+            continue;
+        }
         let start = raw.len() - raw.trim_start_matches('(').len();
         let core = raw[start..].trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
         if core.contains(['/', '-', '.']) && !is_number(core) && is_symbol(core) {
@@ -227,6 +240,25 @@ fn tokens(text: &str, is_symbol: &dyn Fn(&str) -> bool) -> Vec<Tok> {
     let mut i = 0;
     while i < words.len() {
         let w = words[i];
+        if let Some(k) = name_at(&words, i, is_symbol, vocab) {
+            let name = crate::chart_refs::normalize(&words[i..i + k].join(" "), vocab.terms());
+            let mut j = i + k;
+            let mut offset = offset_after(&words, j);
+            if let Some((_, _, used)) = &offset {
+                j += used;
+            } else if let [.., Tok::Amount(a), Tok::Word(dir)] = out.as_slice()
+                && let Some(sign) = direction(dir)
+            {
+                offset = Some((sign, a.clone(), 0));
+                out.truncate(out.len() - 2);
+            }
+            out.push(Tok::Ref(match offset {
+                Some((sign, a, _)) => format!("{name} {sign} {a}"),
+                None => name,
+            }));
+            i = j;
+            continue;
+        }
         if w == "@" {
             out.push(Tok::At);
         } else if is_number(w) {
@@ -252,6 +284,82 @@ fn tokens(text: &str, is_symbol: &dyn Fn(&str) -> bool) -> Vec<Tok> {
     out
 }
 
+/// How many words from `i` name a price on the chart (the longest), if any. A name never
+/// starts with a grammar word or a product symbol, and never swallows the number of a
+/// distance (`vwap minus 2 points`: the name is `vwap`).
+fn name_at(
+    words: &[&str],
+    i: usize,
+    is_symbol: &dyn Fn(&str) -> bool,
+    vocab: &Vocab,
+) -> Option<usize> {
+    let w = words[i];
+    if w == "@" || is_symbol(w) {
+        return None;
+    }
+    // A grammar or filler word starts a name only as part of a longer one (`point of
+    // control`, `plus half risk interval`), never alone.
+    let min = if crate::chart_refs::is_grammar(w) || FILLER.contains(&w) {
+        2
+    } else {
+        1
+    };
+    let max = MAX_NAME_WORDS.min(words.len() - i);
+    (min..=max).rev().find(|&k| {
+        let last = words[i + k - 1];
+        let unit_next = words.get(i + k).is_some_and(|n| unit_of(n).is_some());
+        let numeric = is_number(last.trim_start_matches(['+', '-']))
+            || matches!(last, "one" | "two" | "three" | "four" | "five" | "half");
+        !(unit_next && numeric) && vocab.is_name(&words[i..i + k])
+    })
+}
+
+/// `above` / `over` (+) or `below` / `under` (−).
+fn direction(w: &str) -> Option<char> {
+    match w {
+        "above" | "over" => Some('+'),
+        "below" | "under" => Some('-'),
+        _ => None,
+    }
+}
+
+/// An offset after a name: `plus 2 points`, `- 4t`, `+2pt`, `below 2 ticks`. (sign, amount,
+/// words used).
+fn offset_after(words: &[&str], j: usize) -> Option<(char, String, usize)> {
+    let amount = |at: usize| -> Option<(String, usize)> {
+        let w = *words.get(at)?;
+        if is_number(w) {
+            let u = unit_of(words.get(at + 1)?)?;
+            return Some((amount_text(w, u), 2));
+        }
+        let split = w.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (n, u) = w.split_at(split);
+        (is_number(n) && unit_of(u).is_some())
+            .then(|| (amount_text(n, unit_of(u).unwrap_or_default()), 1))
+    };
+    let w = *words.get(j)?;
+    let sign = match w {
+        "plus" | "+" => Some('+'),
+        "minus" | "-" => Some('-'),
+        w => direction(w),
+    };
+    if let Some(s) = sign {
+        let (a, k) = amount(j + 1)?;
+        return Some((s, a, k + 1));
+    }
+    // `+2pt`, `-4t`, `-2 points`.
+    let s = w.chars().next().filter(|c| matches!(c, '+' | '-'))?;
+    let rest = &w[1..];
+    if is_number(rest) {
+        let u = unit_of(words.get(j + 1)?)?;
+        return Some((s, amount_text(rest, u), 2));
+    }
+    let split = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let (n, u) = rest.split_at(split);
+    (is_number(n) && unit_of(u).is_some())
+        .then(|| (s, amount_text(n, unit_of(u).unwrap_or_default()), 1))
+}
+
 /// One whitespace-free piece of the lowercased text into `clean`, punctuation as spaces.
 fn clean_word(word: &str, clean: &mut String) {
     let chars: Vec<char> = word.chars().collect();
@@ -266,6 +374,15 @@ fn clean_word(word: &str, clean: &mut String) {
                 && (i == 0 || !chars[i - 1].is_alphanumeric()) =>
             {
                 clean.push('-');
+            }
+            // A sign between a name and a number (`vwap-2pt`, `vwap+2pt`): a word of its own,
+            // never dropped.
+            '-' | '+'
+                if i > 0
+                    && chars[i - 1].is_alphabetic()
+                    && chars.get(i + 1).is_some_and(char::is_ascii_digit) =>
+            {
+                clean.push_str(if c == '-' { " minus " } else { " plus " });
             }
             ',' => {
                 let digit = |j: Option<&char>| j.is_some_and(|c| c.is_ascii_digit());
@@ -353,16 +470,22 @@ fn set(slot: &mut Option<String>, v: String, what: &str) -> Result<(), Halt> {
 
 /// The typed text as one order, or why not. Allocation is fine (once per keystroke); no
 /// floats, no lookups beyond the product catalog.
+#[cfg(test)]
 pub fn parse(text: &str) -> Reflex {
-    parse_with(text, catalog_symbol)
+    parse_with(text, catalog_symbol, &Vocab::new(None))
+}
+
+/// [`parse`] knowing the names on `refs`' chart too (its level labels and spoken terms).
+pub fn parse_on(text: &str, refs: &ChartRefs) -> Reflex {
+    parse_with(text, catalog_symbol, &Vocab::new(Some(refs)))
 }
 
 fn catalog_symbol(s: &str) -> bool {
     lines_feed::catalog::by_symbol(s).is_some()
 }
 
-fn parse_with(text: &str, is_symbol: impl Fn(&str) -> bool) -> Reflex {
-    let toks = tokens(text, &is_symbol);
+fn parse_with(text: &str, is_symbol: impl Fn(&str) -> bool, vocab: &Vocab) -> Reflex {
+    let toks = tokens(text, &is_symbol, vocab);
     // Order-like at all: a side, a size and a product.
     let has_side = toks
         .iter()
@@ -414,7 +537,7 @@ fn refusal_in(toks: &[Tok]) -> Option<String> {
 /// Whether `text` names a side (buy, sell, long, short): only such words are asked of a
 /// local model.
 pub fn mentions_side(text: &str) -> bool {
-    tokens(text, &catalog_symbol)
+    tokens(text, &catalog_symbol, &Vocab::new(None))
         .iter()
         .any(|t| matches!(t, Tok::Word(w) if side_of(w).is_some()))
 }
@@ -422,8 +545,16 @@ pub fn mentions_side(text: &str) -> bool {
 /// Why `text` can never be an order (a negation, a condition, a question, a second order),
 /// whether or not it reads as one: checked before a local model is asked, so no model ever
 /// turns such words into an order.
+#[cfg(test)]
 pub fn refusal(text: &str) -> Option<String> {
-    refusal_in(&tokens(text, &catalog_symbol))
+    refusal_in(&tokens(text, &catalog_symbol, &Vocab::new(None)))
+}
+
+/// [`refusal`] with the chart's names read first (`parse_on`'s order): a chart label or a
+/// drawing's name holding a refusal word ("not filled gap", "if broken") is a name there,
+/// so it doesn't keep the words from the model.
+pub fn refusal_on(text: &str, refs: &ChartRefs) -> Option<String> {
+    refusal_in(&tokens(text, &catalog_symbol, &Vocab::new(Some(refs))))
 }
 
 fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Halt> {
@@ -435,10 +566,14 @@ fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Halt> 
     };
     // A price after `at` / `@` / a kind word: `at 7700`, `@ 7700`, `limit at 7700`.
     let price_after = |j: usize| -> Option<(String, usize)> {
+        let value = |k: usize| match toks.get(k) {
+            Some(Tok::Ref(r)) => Some(r.clone()),
+            _ => num(k),
+        };
         match toks.get(j) {
-            Some(Tok::Num(n)) => Some((n.clone(), 1)),
-            Some(Tok::At) => num(j + 1).map(|n| (n, 2)),
-            Some(Tok::Word(w)) if w == "at" => num(j + 1).map(|n| (n, 2)),
+            Some(Tok::Num(n)) | Some(Tok::Ref(n)) => Some((n.clone(), 1)),
+            Some(Tok::At) => value(j + 1).map(|n| (n, 2)),
+            Some(Tok::Word(w)) if w == "at" => value(j + 1).map(|n| (n, 2)),
             _ => None,
         }
     };
@@ -532,7 +667,7 @@ fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Halt> 
                     i += 1;
                 }
                 let value = match toks.get(i) {
-                    Some(Tok::Num(n)) | Some(Tok::Amount(n)) => n.clone(),
+                    Some(Tok::Num(n)) | Some(Tok::Amount(n)) | Some(Tok::Ref(n)) => n.clone(),
                     _ => {
                         return Err(Halt::Unclear(
                             "a stop or target needs a price or a distance".into(),
@@ -581,6 +716,16 @@ fn walk(toks: &[Tok], is_symbol: &impl Fn(&str) -> bool) -> Result<Draft, Halt> 
                 return Err(Halt::Unclear(format!("unknown word \u{201c}{w}\u{201d}")));
             }
             Tok::At => return Err(Halt::Unclear("@ needs a price".into())),
+            // A name after the product with no price yet: the price (`buy 2 MES 2 points
+            // below VWAP`).
+            Tok::Ref(r) => {
+                if d.symbol.is_some() && d.entry.is_none() {
+                    d.entry = Some(r.clone());
+                    i += 1;
+                } else {
+                    return Err(Halt::Unclear(format!("what is {r}?")));
+                }
+            }
         }
     }
     Ok(d)
@@ -668,6 +813,16 @@ pub struct Ticket {
     /// Shown, never blocking: a limit that fills at once, a stop already through the market,
     /// no live quote.
     pub warnings: Vec<String>,
+    /// Where a price named on the chart came from, by its short label (`VWAP`, `HP`,
+    /// `VWAP − 2pt`, `upper DD`): the entry's, the stop's and the target's.
+    pub entry_ref: Option<String>,
+    pub stop_ref: Option<String>,
+    pub target_ref: Option<String>,
+    /// The quote came from another product's chart on the same grid (`ESZ26`: a micro order
+    /// from its mini's chart).
+    pub quote_from: Option<String>,
+    /// The prices named came from that sibling's chart (`ESZ26`), whether or not the quote did.
+    pub refs_from: Option<String>,
 }
 
 /// Price text (`7700`, `7,700.25`, `$68.50`) onto the product's tick grid, exactly. Off the
@@ -768,12 +923,126 @@ pub fn fmt_price(p: Price, product: &Product) -> String {
     product.price.format::<32>(p).as_str().to_owned()
 }
 
-/// Resolve `intent` on `product`'s `contract` against `market`.
+/// Whether `text` is a plain number (a price as typed), not a name.
+fn is_literal(text: &str) -> bool {
+    let t: String = text
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '$' | ',' | ' '))
+        .collect();
+    let body = t.strip_prefix(['-', '+']).unwrap_or(&t);
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Whether `text` is a distance (`10pt`, `40 ticks`).
+fn is_amount(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    let split = t.find(|c: char| !c.is_ascii_digit() && c != '.');
+    split
+        .map(|at| t.split_at(at))
+        .is_some_and(|(n, u)| !n.is_empty() && is_number(n) && unit_of(u.trim()).is_some())
+}
+
+/// A price named on the chart, with an optional offset (`vwap`, `overnight low - 4t`,
+/// `VWAP minus 2 points`, `2 points below VWAP`): its exact price and the short label that says
+/// where it came from (`VWAP − 2pt`). The name not on the chart: refused, never guessed.
+pub fn resolve_ref(
+    text: &str,
+    product: &Product,
+    refs: &ChartRefs,
+) -> Result<(Price, String), String> {
+    let lower = text.trim().to_lowercase().replace('\u{2212}', "-");
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    // The offset: at the end (`… - 4t`, `… minus 2 points`) or the start (`2 points below …`).
+    let mut base: &[&str] = &words;
+    let mut offset: Option<(char, String)> = None;
+    for k in (1..words.len()).rev() {
+        if let Some((s, a, used)) = offset_after(&words, k)
+            && k + used == words.len()
+        {
+            base = &words[..k];
+            offset = Some((s, a));
+            break;
+        }
+    }
+    if offset.is_none() {
+        let lead = match words.as_slice() {
+            [n, u, d, rest @ ..] if is_number(n) && unit_of(u).is_some() => {
+                direction(d).map(|s| (s, amount_text(n, unit_of(u).unwrap_or_default()), rest))
+            }
+            [a, d, rest @ ..] if is_amount(a) => direction(d).map(|s| (s, (*a).to_owned(), rest)),
+            _ => None,
+        };
+        if let Some((s, a, rest)) = lead {
+            base = rest;
+            offset = Some((s, a));
+        }
+    }
+    let phrase = base.join(" ");
+    if phrase.is_empty() {
+        return Err(format!("\u{201c}{}\u{201d} names no price", text.trim()));
+    }
+    let named = match refs.find(&phrase) {
+        Found::Price(n) => n,
+        Found::Refused(why) => return Err(why),
+        Found::None => {
+            let vocab = Vocab::new(Some(refs));
+            let n = crate::chart_refs::normalize(&phrase, vocab.terms());
+            return Err(match vocab.label_of(&n) {
+                Some(label) => format!("{label} isn't on the chart"),
+                None => format!(
+                    "\u{201c}{}\u{201d} is neither a price nor a level on the chart",
+                    phrase
+                ),
+            });
+        }
+    };
+    let Some((sign, amount)) = offset else {
+        return Ok((named.price, named.label));
+    };
+    let Leg::Ticks(n) = parse_leg(&amount, product)? else {
+        return Err(format!("{amount}: give the offset in points or ticks"));
+    };
+    let away = if sign == '+' { 1i128 } else { -1 };
+    let p = i128::from(named.price.0) + away * i128::from(n) * i128::from(product.price.tick);
+    let price = i64::try_from(p)
+        .ok()
+        .filter(|p| *p > 0)
+        .map(Price)
+        .ok_or_else(|| "the price must be above zero".to_owned())?;
+    Ok((
+        price,
+        format!(
+            "{} {} {amount}",
+            named.label,
+            if sign == '+' { '+' } else { '\u{2212}' }
+        ),
+    ))
+}
+
+/// Resolve `intent` on `product`'s `contract` against `market` (no chart: a name is refused).
 pub fn resolve(
     intent: &ParsedOrderIntent,
     product: &Product,
     contract: ContractKey,
     market: Market,
+) -> Result<Ticket, String> {
+    resolve_with(
+        intent,
+        product,
+        contract,
+        market,
+        &ChartRefs::new(product.clone()),
+    )
+}
+
+/// [`resolve`], prices named on the chart (`VWAP`, `upper DD - 2pt`) read from `refs`.
+pub fn resolve_with(
+    intent: &ParsedOrderIntent,
+    product: &Product,
+    contract: ContractKey,
+    market: Market,
+    refs: &ChartRefs,
 ) -> Result<Ticket, String> {
     let side = match intent.side.trim().to_lowercase().as_str() {
         "buy" | "long" => Side::Buy,
@@ -789,11 +1058,21 @@ pub fn resolve(
     if qty.0 <= 0 {
         return Err("size must be at least 1".into());
     }
+    let mut entry_ref = None;
     let entry = intent
         .entry_price
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .map(|s| parse_price(s, product))
+        .map(|s| {
+            if is_literal(s) {
+                parse_price(s, product)
+            } else {
+                resolve_ref(s, product, refs).map(|(p, l)| {
+                    entry_ref = Some(l);
+                    p
+                })
+            }
+        })
         .transpose()?;
     // Refused as soon as it is read: no arithmetic below ever sees a price at or under zero.
     if entry.is_some_and(|p| p.0 <= 0) {
@@ -813,17 +1092,30 @@ pub fn resolve(
             ));
         }
     };
-    let leg = |s: &Option<String>| {
+    let leg = |s: &Option<String>, named: &mut Option<String>| {
         s.as_deref()
             .filter(|s| !s.trim().is_empty())
-            .map(|s| parse_leg(s, product))
+            .map(|s| {
+                if is_literal(s) || is_amount(s) {
+                    parse_leg(s, product)
+                } else {
+                    resolve_ref(s, product, refs).map(|(p, l)| {
+                        *named = Some(l);
+                        Leg::At(p)
+                    })
+                }
+            })
             .transpose()
             .and_then(|l| match l {
                 Some(Leg::At(p)) if p.0 <= 0 => Err("a leg's price must be above zero".to_owned()),
                 l => Ok(l),
             })
     };
-    let (stop_leg, target_leg) = (leg(&intent.stop_leg)?, leg(&intent.target_leg)?);
+    let (mut stop_ref, mut target_ref) = (None, None);
+    let (stop_leg, target_leg) = (
+        leg(&intent.stop_leg, &mut stop_ref)?,
+        leg(&intent.target_leg, &mut target_ref)?,
+    );
     let touch = match side {
         Side::Buy => market.ask.or(market.last),
         Side::Sell => market.bid.or(market.last),
@@ -951,6 +1243,11 @@ pub fn resolve(
         stop_ticks: stop.and_then(ticks_from),
         target_ticks: target.and_then(ticks_from),
         warnings,
+        entry_ref,
+        stop_ref,
+        target_ref,
+        quote_from: None,
+        refs_from: None,
     })
 }
 
@@ -1541,6 +1838,27 @@ mod tests {
         assert!(e.contains("give its unit"), "{e}");
     }
 
+    /// Review round 1, PR 300: the check before the local model read the words without the
+    /// chart's names, so a drawing named with a refusal word kept an unclear sentence from
+    /// the model. With the chart's names, a name is a name; the words alone still refuse.
+    #[test]
+    fn the_refusal_before_the_model_reads_the_charts_names() {
+        use crate::chart_refs::{PriceRef, RefValue};
+        let mut refs = crate::chart_refs::tests::desk();
+        let mut d = PriceRef::new(
+            "Not filled gap",
+            "Drawings",
+            RefValue::Line(lines_core::Price(697_500)),
+            std::iter::empty(),
+        );
+        d.external = true;
+        refs.push(d);
+        let text = "buy MES at not filled gap";
+        assert!(refusal(text).is_some(), "without the chart: a negation");
+        assert_eq!(refusal_on(text, &refs), None, "with it: a name");
+        assert!(refusal_on("don't buy MES at VWAP", &refs).is_some());
+    }
+
     #[test]
     fn negative_numbers_are_refused_and_symbols_keep_their_punctuation() {
         for text in [
@@ -1571,6 +1889,214 @@ mod tests {
             assert_eq!(p.symbol, sym, "{text}");
             assert_eq!(p.qty, if text.starts_with("sell") { "2" } else { "1" });
         }
+    }
+
+    /// An order on the desk chart (`chart_refs::tests::desk`): parsed with its names and
+    /// resolved on it, the market at 6950.00 / 6950.25.
+    fn on_desk(text: &str) -> Result<Ticket, String> {
+        let refs = crate::chart_refs::tests::desk();
+        let p = mes();
+        match parse_on(text, &refs) {
+            Reflex::Parsed(i) => resolve_with(&i, &p, c(&p), q("6950.00", "6950.25"), &refs),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    fn legs(t: &Ticket) -> (Option<Price>, Option<Price>, Option<Price>) {
+        let entry = match t.kind {
+            OrderKind::Limit { price } | OrderKind::Stop { trigger: price } => Some(price),
+            _ => None,
+        };
+        (entry, t.stop, t.target)
+    }
+
+    #[test]
+    fn chart_names_price_the_entry_and_the_legs() {
+        let p = mes();
+        let x = |s: &str| Some(px(&p, s));
+        for text in [
+            "Buy 2 MES at VWAP with a 10 point stop and take profit",
+            "Buy 2 MES at volume weighted average price with a 10 point bracket",
+            "buy 2 mes @ the vwap 10pt bracket",
+        ] {
+            let t = on_desk(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(
+                legs(&t),
+                (x("6948.50"), x("6938.50"), x("6958.50")),
+                "{text}"
+            );
+            assert_eq!(t.entry_ref.as_deref(), Some("ETH VWAP"), "{text}");
+            assert_eq!(t.stop_ref, None);
+        }
+        let t = on_desk("Buy 2 MES at weekly hedge pressure stop 5pt target vwap").unwrap();
+        assert_eq!(legs(&t), (x("6935"), x("6930"), x("6948.50")));
+        assert_eq!(
+            (t.entry_ref.as_deref(), t.target_ref.as_deref()),
+            (Some("HP"), Some("ETH VWAP"))
+        );
+        let t = on_desk("Sell 2 MES at upper DD band stop 5pt target VWAP").unwrap();
+        assert_eq!(legs(&t), (x("7007.25"), x("7012.25"), x("6948.50")));
+        assert_eq!(t.entry_ref.as_deref(), Some("upper DD"));
+        for text in [
+            "Buy 2 MES at minus half risk interval stop at minus 1 risk interval target at plus 0.5 risk interval",
+            "Buy 2 MES at -0.5 RI stop at -1 RI target at +0.5 RI",
+            "buy 2 MES at \u{2212}0.5 RI stop \u{2212}1 RI target +0.5 RI",
+        ] {
+            let t = on_desk(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(legs(&t), (x("6930"), x("6915"), x("6960")), "{text}");
+            assert_eq!(t.target_ref.as_deref(), Some("+0.5 RI"), "{text}");
+        }
+        let t = on_desk(
+            "Buy 2 MES at prior day low stop 4 ticks below overnight low target point of control",
+        )
+        .unwrap();
+        assert_eq!(legs(&t), (x("6920"), x("6917"), x("6950")));
+        assert_eq!(t.stop_ref.as_deref(), Some("ONL \u{2212} 4t"));
+        assert_eq!(t.target_ref.as_deref(), Some("POC"));
+        let t =
+            on_desk("Buy 5 MES at 20 exponential moving average stop 8pt target value area high")
+                .unwrap();
+        assert_eq!(legs(&t), (x("6940"), x("6932"), x("6975")));
+        assert_eq!(t.entry_ref.as_deref(), Some("EMA 20"));
+        // The same words on ES parse alike (resolved on ES's own chart).
+        assert!(matches!(
+            parse_on("Buy 5 ES at 20 exponential moving average stop 8pt target value area high", &crate::chart_refs::tests::desk()),
+            Reflex::Parsed(ParsedOrderIntent { ref symbol, ref entry_price, .. }) if symbol == "ES" && entry_price.as_deref() == Some("20 exponential moving average")
+        ));
+    }
+
+    #[test]
+    fn offsets_from_a_name_in_points_or_ticks() {
+        let p = mes();
+        for (text, want, label) in [
+            (
+                "Buy 2 MES 2 points below VWAP with a 10 point bracket",
+                "6946.50",
+                "ETH VWAP \u{2212} 2pt",
+            ),
+            (
+                "buy 2 MES at VWAP - 2pt 10pt bracket",
+                "6946.50",
+                "ETH VWAP \u{2212} 2pt",
+            ),
+            (
+                "buy 2 MES at VWAP minus 2 points 10pt bracket",
+                "6946.50",
+                "ETH VWAP \u{2212} 2pt",
+            ),
+            (
+                "buy 2 MES at vwap \u{2212} 2pt",
+                "6946.50",
+                "ETH VWAP \u{2212} 2pt",
+            ),
+            ("sell 2 MES at VWAP + 2pt", "6950.50", "ETH VWAP + 2pt"),
+            (
+                "sell 2 MES at VWAP plus 8 ticks",
+                "6950.50",
+                "ETH VWAP + 8t",
+            ),
+            ("sell 2 MES 8 ticks above vwap", "6950.50", "ETH VWAP + 8t"),
+        ] {
+            let t = on_desk(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(legs(&t).0, Some(px(&p, want)), "{text}");
+            assert_eq!(t.entry_ref.as_deref(), Some(label), "{text}");
+        }
+        // A band is a name, not an offset: none enabled on this chart.
+        assert_eq!(
+            on_desk("buy 2 MES at vwap +1 sigma").unwrap_err(),
+            "+1\u{3c3} isn't on the chart"
+        );
+    }
+
+    #[test]
+    fn names_off_the_chart_stale_or_ambiguous_are_refused() {
+        for (text, why) in [
+            (
+                "buy 2 MES at DD",
+                "multiple DD levels on chart (upper 7007.25, lower 6895.00): say upper DD or lower DD",
+            ),
+            (
+                "buy 2 MES at monthly hedge pressure",
+                "MHP is stale on the chart",
+            ),
+            (
+                "buy 2 MES at 200 ema",
+                "EMA 200 doesn't have enough bars yet",
+            ),
+            (
+                "buy 2 MES at bull zone",
+                "Bull Zone is a zone: say top of Bull Zone or bottom of Bull Zone",
+            ),
+            ("buy 2 MES at RTH VWAP", "RTH VWAP isn't on the chart"),
+            ("buy 2 MES at 50 sma", "SMA 50 isn't on the chart"),
+        ] {
+            assert_eq!(on_desk(text).unwrap_err(), why, "{text}");
+        }
+        assert!(
+            on_desk("buy 2 MES at opening range high")
+                .unwrap_err()
+                .starts_with("ORH is partial")
+        );
+        // Off the chart entirely: the built-in names are still known.
+        let bare = crate::chart_refs::ChartRefs::new(mes());
+        let p = mes();
+        let Reflex::Parsed(i) = parse_on("buy 2 MES at point of control", &bare) else {
+            panic!("parses");
+        };
+        assert_eq!(
+            resolve_with(&i, &p, c(&p), q("6950", "6950.25"), &bare).unwrap_err(),
+            "POC isn't on the chart"
+        );
+        // A close word inside a name is not a refusal; on its own it still is.
+        assert!(matches!(
+            parse("buy 2 MES at prior day close"),
+            Reflex::Parsed(_)
+        ));
+        assert!(matches!(
+            parse("close and buy 2 MES at 7700"),
+            Reflex::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn literal_prices_stay_exact_beside_names() {
+        // A hand-typed off-grid price is refused (never snapped); a negative size or price
+        // too, even with names known.
+        for text in [
+            "buy 2 MES at 7007.24",
+            "buy 2 MES at -7700",
+            "buy -10 MES at vwap",
+        ] {
+            assert!(on_desk(text).is_err(), "{text}");
+        }
+        assert!(
+            on_desk("buy 2 MES at 7007.24")
+                .unwrap_err()
+                .contains("off the MES tick grid")
+        );
+        assert!(matches!(parse("buy 2 MES at -7700"), Reflex::Refused(_)));
+        assert!(matches!(parse("buy -10 MES"), Reflex::Refused(_)));
+        // A local model's answer names the level the same way.
+        let refs = crate::chart_refs::tests::desk();
+        let p = mes();
+        let ai = ParsedOrderIntent {
+            symbol: "MES".into(),
+            side: "buy".into(),
+            kind: "limit".into(),
+            qty: "1".into(),
+            entry_price: Some("VWAP - 2pt".into()),
+            stop_leg: Some("4t below overnight low".into()),
+            target_leg: Some("Point of Control".into()),
+        };
+        let t = resolve_with(&ai, &p, c(&p), q("6950", "6950.25"), &refs).unwrap();
+        assert_eq!(
+            legs(&t),
+            (
+                Some(px(&p, "6946.50")),
+                Some(px(&p, "6917")),
+                Some(px(&p, "6950"))
+            )
+        );
     }
 
     /// The reflex path is cheap: well under 0.1 ms a parse in an optimised build. Timing is

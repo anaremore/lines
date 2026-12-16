@@ -937,9 +937,29 @@ impl Studies {
 
     /// (Re)subscribe every shown study on `feed` (a new chart, or the chart switched symbol).
     /// A hidden study holds no engine node: it is neither computed nor drawn until shown.
+    /// Everything computed on the previous feed is dropped: until the new feed's values are
+    /// prepared, no study names a price (`price_refs`) from the old market.
     pub fn attach(&mut self, feed: FeedInfo) {
         self.feed = Some(feed);
         for s in &mut self.list {
+            s.columns.clear();
+            s.candles.clear();
+            s.extent = None;
+            s.newest = None;
+            s.approx = false;
+            s.newest_time = None;
+            s.newest_from = None;
+            s.newest_vwap = None;
+            s.end_tags = None;
+            s.off_scale = false;
+            s.vol = VolumeFrame::default();
+            s.ext = ExtFrame::default();
+            s.levels = Levels::default();
+            s.levels_key = None;
+            s.level_rows = [None; 9];
+            s.has_rth = false;
+            s.short = false;
+            s.error = None;
             let hidden = s.config.display().hidden;
             s.handle = if hidden {
                 None
@@ -2328,6 +2348,83 @@ impl Studies {
 
     /// The legend under the readout: one row per study (render time, not paint), on a
     /// `label_bg` box so lines and profile rows never run through the text.
+    /// Every shown study's prices by name (`crate::chart_refs`): each VWAP and its enabled
+    /// bands, each moving average, each session level. A hidden study names nothing; one
+    /// without a value yet (too few bars, a partial window) is named and refused.
+    pub fn price_refs(&self, product: &Product, out: &mut crate::chart_refs::ChartRefs) {
+        use crate::chart_refs::{self as cr, PriceRef, RefValue};
+        for s in &self.list {
+            if s.config.display().hidden {
+                continue;
+            }
+            match &s.config {
+                IndicatorConfig::Vwap { spec, .. } => {
+                    let (label, _) = cr::vwap_session(&spec.reset);
+                    let point = s.handle.as_ref().and_then(|h| {
+                        h.cell()
+                            .try_read()
+                            .and_then(|o| o.points.last().map(|p| (p.vwap, p.sd)))
+                    });
+                    let (vwap, sd) = match point {
+                        Some((v, sd)) => (Some(v), Some(sd)),
+                        None => (s.newest_vwap, None),
+                    };
+                    let value = |v: Option<f64>| match v.and_then(|v| cr::snap(v, product)) {
+                        Some(p) => RefValue::Line(p),
+                        None => RefValue::Refused(format!("{label} has no value yet")),
+                    };
+                    out.push(PriceRef::new(
+                        label,
+                        label,
+                        value(vwap),
+                        cr::vwap_names(&spec.reset),
+                    ));
+                    let pairs = (1..=3u8).filter(|k| spec.bands.has(*k)).count();
+                    for k in (1..=3u8).filter(|k| spec.bands.has(*k)) {
+                        for up in [true, false] {
+                            let sign = if up { 1.0 } else { -1.0 };
+                            let v = vwap.zip(sd).map(|(v, sd)| v + sign * f64::from(k) * sd);
+                            out.push(PriceRef::new(
+                                format!("{label} {}{k}\u{3c3}", if up { '+' } else { '\u{2212}' }),
+                                label,
+                                value(v),
+                                cr::band_names(&spec.reset, k, up, pairs == 1),
+                            ));
+                        }
+                    }
+                }
+                IndicatorConfig::Ma { spec, .. } => {
+                    let name = spec.name();
+                    let value = match s.newest_vwap.and_then(|v| cr::snap(v, product)) {
+                        Some(p) if !s.short => RefValue::Line(p),
+                        _ => RefValue::Refused(format!("{name} doesn't have enough bars yet")),
+                    };
+                    let names = cr::ma_names(spec.kind, spec.period());
+                    out.push(PriceRef::new(name.clone(), name, value, names));
+                }
+                IndicatorConfig::SessionLevels { .. } => {
+                    for l in s.levels.iter() {
+                        let label = l.kind.label(s.has_rth);
+                        let value = if l.partial {
+                            RefValue::Refused(format!(
+                                "{label} is partial: its window began before the chart's data"
+                            ))
+                        } else {
+                            RefValue::Line(l.price)
+                        };
+                        let mut names: Vec<String> = cr::session_names(l.kind)
+                            .iter()
+                            .map(|s| (*s).to_owned())
+                            .collect();
+                        names.push(l.kind.label(true).to_owned());
+                        out.push(PriceRef::new(label, "Session levels", value, names));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn legend(&self, theme: &Theme, product: &Product) -> Vec<(StudyRef, Div, bool)> {
         // Drawn on the chart and named here (sub-pane studies are titled in their sub-pane).
         let shown = |s: &&Study| {
@@ -3503,6 +3600,91 @@ mod tests {
             display: Default::default(),
             style: Default::default(),
         }
+    }
+
+    /// Regression (review round 1, PR 300): a chart switched to another market kept its old
+    /// studies' values, so an order by name priced off the previous product until (or, on a
+    /// chart that never paints, forever) the new feed's first frame. Re-attaching drops them.
+    #[test]
+    fn attaching_a_new_feed_drops_the_old_markets_prices() {
+        use crate::chart_refs::{ChartRefs, RefValue};
+        use lines_indicators::{MaKind, MaSource, MaSpec};
+        let es = lines_feed::catalog::by_symbol("ES").expect("ES");
+        let fp = Footprint::new(60_000, 10);
+        let none = crate::levels_layer::LevelsLayer::new(Default::default());
+        let start = lines_core::UtcMillis::parse_iso("2026-11-10T23:00:00Z")
+            .unwrap()
+            .0;
+        let base: Vec<lines_core::Bar> = (0..(41 * 60))
+            .map(|i: i64| lines_core::Bar {
+                time: lines_core::UtcMillis(start + i * 60_000),
+                open: lines_core::Price(600_000 + i % 97 * 25),
+                high: lines_core::Price(600_050 + i % 97 * 25),
+                low: lines_core::Price(599_950 + i % 97 * 25),
+                close: lines_core::Price(600_025 + i % 97 * 25),
+                volume: lines_core::Qty(1),
+            })
+            .collect();
+        let mut st = Studies::new(vec![
+            IndicatorConfig::Ma {
+                spec: MaSpec {
+                    kind: MaKind::Sma,
+                    length: 3,
+                    source: MaSource::Close,
+                },
+                color: 1,
+                display: Default::default(),
+                style: Default::default(),
+            },
+            IndicatorConfig::SessionLevels {
+                spec: Default::default(),
+                display: Default::default(),
+                style: Default::default(),
+            },
+        ]);
+        let info = |feed| FeedInfo {
+            feed,
+            product: es.id,
+            period_ms: 60_000,
+            max_bars: 10_000,
+        };
+        st.feed = Some(info(1));
+        let mut vp = viewport();
+        vp.price_lo = 599_000.0;
+        vp.price_hi = 603_000.0;
+        vp.right_index = 59.0;
+        let chart = &base[base.len() - 60..];
+        st.prepare(BarsView::fixed(chart, 60_000), &base, &fp, &none, &vp, 200);
+        let lines = |st: &Studies| {
+            let mut r = ChartRefs::new(es.clone());
+            st.price_refs(&es, &mut r);
+            let n = r.entries.len();
+            let priced = r
+                .entries
+                .iter()
+                .filter(|e| matches!(e.value, RefValue::Line(_)))
+                .count();
+            (n, priced)
+        };
+        let (n, priced) = lines(&st);
+        assert!(
+            n > 2 && priced == n,
+            "all priced on the first feed: {n} {priced}"
+        );
+        // The chart switches market: every name stays, none has a price until the new feed
+        // is prepared.
+        st.attach(info(2));
+        let (n2, priced) = lines(&st);
+        assert_eq!(priced, 0, "nothing priced from the old market");
+        assert!(n2 >= 1, "the average is still named (refused)");
+        assert!(st.list.iter().all(|s| s.newest_vwap.is_none()
+            && s.newest_time.is_none()
+            && s.columns.is_empty()
+            && s.levels_key.is_none()
+            && s.level_rows.iter().all(Option::is_none)));
+        // The new feed's first frame prices them again.
+        st.prepare(BarsView::fixed(chart, 60_000), &base, &fp, &none, &vp, 200);
+        assert_eq!(lines(&st), (n, n));
     }
 
     /// A moving average draws from the chart's own bars at each bar's value; hidden, it does

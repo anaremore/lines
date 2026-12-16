@@ -3916,6 +3916,8 @@ impl WindowView {
     /// The palette's query changed: read it as an order again (`order_intent::parse`), and
     /// ask the local model after a pause when the grammar didn't know a word.
     fn palette_retyped(&mut self, cx: &mut Context<Self>) {
+        // The names on the tab's chart (its studies and levels) are words of an order too.
+        let refs = self.palette_refs(cx);
         let Some(Prompt::Palette {
             query,
             order,
@@ -3937,7 +3939,7 @@ impl WindowView {
         *ai_gen = crate::palette_order::next_generation();
         *ai = Default::default();
         *error = None;
-        *order = match crate::order_intent::parse(query) {
+        *order = match crate::order_intent::parse_on(query, &refs) {
             Reflex::NotOrder => None,
             Reflex::Refused(why) => Some(Box::new(TypedOrder {
                 intent: Err(why),
@@ -3968,6 +3970,8 @@ impl WindowView {
     /// Ask the local model about the palette's words (`now`: Tab; else after the pause, if
     /// nothing was typed since). Only for words the grammar didn't refuse; never when off.
     fn palette_ask_ai(&mut self, now: bool, cx: &mut Context<Self>) {
+        let refs = self.palette_refs(cx);
+        let chart = refs.describe(crate::local_ai::MAX_CHART);
         let s = crate::picker_view::settings(cx);
         let Some(cfg) = crate::local_ai::config(
             s.local_ai,
@@ -3999,8 +4003,9 @@ impl WindowView {
         {
             return;
         }
-        // Words that can never be an order never reach the model.
-        if let Some(why) = crate::order_intent::refusal(query) {
+        // Words that can never be an order never reach the model (the chart's names read
+        // first, as the grammar read them: a name holding a refusal word is a name).
+        if let Some(why) = crate::order_intent::refusal_on(query, &refs) {
             *order = Some(Box::new(crate::palette_order::TypedOrder {
                 intent: Err(why),
                 from_ai: false,
@@ -4048,7 +4053,7 @@ impl WindowView {
             }
             let answer = cx
                 .background_executor()
-                .spawn(async move { crate::local_ai::ask(&cfg, &text) })
+                .spawn(async move { crate::local_ai::ask(&cfg, &text, &chart) })
                 .await;
             let _ = this.update(cx, |w, cx| {
                 let Some(Prompt::Palette {
@@ -4099,6 +4104,14 @@ impl WindowView {
             });
         })
         .detach();
+    }
+
+    /// The prices named on the chart the palette's words are typed against
+    /// (`palette_order::typing_refs`).
+    fn palette_refs(&self, cx: &App) -> crate::chart_refs::ChartRefs {
+        let (focused, panes) = self.tab_panes();
+        let target = crate::palette_order::target_pane(focused.as_ref(), &panes);
+        crate::palette_order::typing_refs(target.as_ref(), &panes, cx)
     }
 
     /// The tab's panes, the focused one first.
@@ -6288,6 +6301,22 @@ pub(crate) type DomSwitch = (
 /// Every DOM's trading switch, in every window (link groups span windows, decision 0016): a
 /// chart trades only through a linked DOM's. `own`: the window being updated, which can't be
 /// read through its handle (GPUI), with its tabs.
+/// Every open chart's named prices (`chart_refs`), in every window's tabs (read only: a hidden
+/// tab's chart does no paint work for it).
+pub(crate) fn all_chart_refs(cx: &App) -> Vec<crate::chart_refs::ChartRefs> {
+    let mut out = Vec::new();
+    for w in &cx.global::<Workspace>().windows {
+        if let Ok(wv) = w.read(cx) {
+            for h in wv.tabs.iter().flat_map(|t| t.handles()) {
+                if let PaneHandle::Chart(c) = h {
+                    out.push(c.read(cx).chart_refs());
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn dom_switches(cx: &App, own: Option<(gpui::WindowId, &[Tab])>) -> Vec<DomSwitch> {
     use crate::trade_bar::TradePane;
     let doms_of = |tabs: &[Tab]| -> Vec<Entity<crate::dom_view::DomView>> {
@@ -7489,8 +7518,14 @@ pub fn start_agent_watch(cx: &mut App) {
                 if tick.is_multiple_of(5) && !cx.global::<Workspace>().windows.is_empty() {
                     let doc = snapshot(cx);
                     let summary = summarize_workspace_doc(&doc);
+                    let charts: Vec<_> = all_chart_refs(cx)
+                        .iter()
+                        .filter_map(crate::agent::chart_indicators)
+                        .take(lines_agent::MAX_CHARTS)
+                        .collect();
                     if let Some(rt) = cx.try_global::<crate::agent::AgentRuntime>() {
                         rt.update_workspace_summary(summary);
+                        rt.update_chart_indicators(charts);
                     }
                 }
                 true
