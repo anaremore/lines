@@ -31,6 +31,9 @@ Before calling UI work done, say which of these applied:
 - cargo may not be on PATH: `~/.cargo/bin/cargo.exe`.
 - Never create temp, worktree, screenshot, log, or build-target directories in `Z:\` or `Z:\Projects\`. Put all temporary Lines-related files under `D:\lines-tmp\` (`target/`, `wt/`, `shots/`, `logs/`, `scratch/`).
 - Build with `CARGO_TARGET_DIR=D:\lines-tmp\target\<branch>` (C: is small), one per worktree.
+- When your branch's PR is merged (`gh pr view <n> --json state` says `MERGED`) and nothing is building,
+  delete its build folders under `D:\lines-tmp\target\`, including any extra ones you made for it.
+  They reach 40-75 GB each. Delete only your own branch's; other threads may be using theirs.
 - `git submodule update --init` once per checkout (cqg-proto needs `third_party/cqg-webapi`).
 - Several threads build at once here: no wall-clock speed assertions outside `#[ignore]` perf tests.
 
