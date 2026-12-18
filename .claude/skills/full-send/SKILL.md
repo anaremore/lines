@@ -14,7 +14,7 @@ description: Take one change from task to merged PR unattended. Only when the ow
 
 ## Steps
 1. `git fetch origin`, then a new worktree branch off `origin/main`;
-   `CARGO_TARGET_DIR=Z:\cargo-target\<branch>`.
+   `CARGO_TARGET_DIR=D:\lines-tmp\target\<branch>`.
 2. Implement. A Sonnet subagent (Agent tool, `model: "sonnet"`) may do mechanical sub-steps
    (string sweeps, test scaffolding, doc updates). Review its diff yourself.
 3. Run the CLAUDE.md gate (every step that applies).
