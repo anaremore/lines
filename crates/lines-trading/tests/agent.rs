@@ -19,9 +19,14 @@ fn es_contract() -> ContractKey {
 }
 
 fn es_setup() -> (TradingCore, AccountId, ContractKey, UtcMillis) {
+    es_setup_with_fee(Money::ZERO)
+}
+
+fn es_setup_with_fee(fee: Money) -> (TradingCore, AccountId, ContractKey, UtcMillis) {
     let mut broker = PaperBroker::new(PaperConfig {
         latency_ms: 0,
         check_sessions: false,
+        default_fee: fee,
         ..PaperConfig::default()
     });
     let acct = AccountId::new("paper-1");
@@ -817,5 +822,102 @@ fn a_person_closing_the_account_closes_the_agents_lot() {
         assert!(stopped(&core), "person short {person_short}");
         let left = if person_short == 0 { -1 } else { 0 };
         assert_eq!(core.position(&acct, contract), left);
+    }
+}
+
+/// A person short 1 and the agent long 1 from 6000: the account is flat.
+fn offset() -> (TradingCore, AccountId, ContractKey, UtcMillis) {
+    let (mut core, acct, contract, t0) = es_setup();
+    allow_es(&mut core, t0);
+    for (source, side) in [(Source::Dom, Side::Sell), (AGENT, Side::Buy)] {
+        send(
+            &mut core,
+            t0,
+            source,
+            market_order(&acct, contract, side, 1),
+        );
+        assert!(last_ok(&mut core));
+    }
+    assert_eq!(core.position(&acct, contract), 0);
+    (core, acct, contract, t0)
+}
+
+/// A person adding to their own opposite position closes nothing of the agent's.
+#[test]
+fn a_person_adding_on_the_other_side_keeps_the_agents_loss() {
+    let (mut core, acct, contract, t0) = offset();
+    let sell = market_order(&acct, contract, Side::Sell, 1);
+    send(&mut core, t0, Source::Dom, sell);
+    assert!(last_ok(&mut core));
+    let t = UtcMillis(t0.0 + 1_000);
+    trade_at(&mut core, t, contract, 598_800);
+    send(&mut core, t, AGENT, buy_limit(&acct, contract, 1, 598_000));
+    assert!(last_err(&mut core).message.contains("daily loss"), "-$600");
+    let stop = Command::StopAgent {
+        id: None,
+        flatten: true,
+    };
+    send(&mut core, t, Source::Dom, stop);
+    assert_eq!(core.position(&acct, contract), -1, "the person's short");
+}
+
+/// A paper reset neither erases the agent's loss nor leaves it a position.
+#[test]
+fn a_reset_settles_what_the_agent_still_has() {
+    let (mut core, acct, contract, t0) = offset();
+    let t = UtcMillis(t0.0 + 1_000);
+    trade_at(&mut core, t, contract, 598_800);
+    let reset = Command::ResetPaper {
+        account: acct.clone(),
+        clear_journal: false,
+    };
+    send(&mut core, t, Source::Dom, reset);
+    let events = core.drain();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, lines_trading::Event::AccountReset { .. })),
+        "{events:?}"
+    );
+    // Back at the agent's entry: only a realised loss still shows.
+    let t = UtcMillis(t0.0 + 2_000);
+    trade_at(&mut core, t, contract, 600_000);
+    let buy = market_order(&acct, contract, Side::Buy, 1);
+    send(&mut core, t, Source::Dom, buy);
+    assert!(last_ok(&mut core));
+    send(&mut core, t, AGENT, buy_limit(&acct, contract, 1, 598_000));
+    assert!(last_err(&mut core).message.contains("daily loss"));
+    let stop = Command::StopAgent {
+        id: None,
+        flatten: true,
+    };
+    send(&mut core, t, Source::Dom, stop);
+    assert_eq!(core.position(&acct, contract), 1, "the person's");
+}
+
+/// The agent pays its entry's fee and its share of a person's reversal: $500 + $2 + half of $4.
+#[test]
+fn the_agent_pays_its_share_of_a_closing_fee() {
+    for (limit, trips) in [(504, true), (505, false)] {
+        let (mut core, acct, contract, t0) = es_setup_with_fee(Money::whole(2));
+        let limits = AgentLimits {
+            allowed_products: vec![catalog::ES],
+            max_daily_loss: Money::whole(limit),
+            ..AgentLimits::default()
+        };
+        send(
+            &mut core,
+            t0,
+            Source::Dom,
+            Command::SetAgentLimits { limits },
+        );
+        let buy = market_order(&acct, contract, Side::Buy, 1);
+        send(&mut core, t0, AGENT, buy);
+        assert!(last_ok(&mut core));
+        let t = UtcMillis(t0.0 + 1_000);
+        trade_at(&mut core, t, contract, 599_000);
+        let sell = market_order(&acct, contract, Side::Sell, 2);
+        send(&mut core, t, Source::Dom, sell);
+        assert_eq!(stopped(&core), trips, "limit ${limit}");
     }
 }

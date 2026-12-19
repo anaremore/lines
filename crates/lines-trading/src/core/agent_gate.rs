@@ -147,6 +147,31 @@ fn check_legs_against(b: &BracketSpec, mark: Price) -> Result<(), Reject> {
     Ok(())
 }
 
+/// What someone else's signed `fill` closes of the agent's signed `mine`, the account holding
+/// `before` (the net of the agent's lots and everyone else's): how much is closed, and how much
+/// of it by the fill's own quantity (for its fee).
+///
+/// - A fill that grows the account, or opens it from flat, closes nothing.
+/// - One that shrinks it closes the others' lots first, then the agent's.
+/// - One that takes it to flat, or through it, closes all the agent has.
+fn others_fill_closes(mine: i64, before: i64, fill: i64) -> (i64, i64) {
+    let closes = |held: i64, fill: i64| {
+        if held.signum() == -fill.signum() {
+            held.abs().min(fill.abs())
+        } else {
+            0
+        }
+    };
+    let off = closes(before, fill);
+    if off == 0 {
+        return (0, 0);
+    }
+    let left = fill.abs() - closes(before - mine, fill);
+    let hit = closes(mine, fill.signum() * left);
+    let closed = if off == before.abs() { mine.abs() } else { hit };
+    (closed, hit)
+}
+
 impl TradingCore {
     /// Current fail-closed agent limits.
     pub fn agent_limits(&self) -> &AgentLimits {
@@ -469,9 +494,8 @@ impl TradingCore {
     ///
     /// The agent keeps its own book, apart from everyone else's lots on the account. Its orders
     /// (a bracket's exits too) fill into it whole. Any other fill, a Flatten's (its own
-    /// included), a person's or a rule's, closes the others' lots first, then the agent's, at
-    /// the fill's price and with its share of the fee; one that leaves the account flat (`after`
-    /// is 0) closes all the agent has. So a loss counts whoever closes it.
+    /// included), a person's or a rule's, closes what [`others_fill_closes`] says, at the fill's
+    /// price and with its share of the fee. So a loss counts whoever closes it.
     pub(super) fn agent_on_fill(
         &mut self,
         order: &crate::order::Order,
@@ -497,17 +521,7 @@ impl TradingCore {
             realised += spec.money(pos.apply_fill(order.side, price, qty), 1) - fee;
         } else {
             let (mine, fill) = (pos.qty(), order.side.sign() * qty.0);
-            let others = after - fill - mine;
-            let closes = |held: i64, fill: i64| {
-                if held.signum() == -fill.signum() {
-                    held.abs().min(fill.abs())
-                } else {
-                    0
-                }
-            };
-            let left = fill.abs() - closes(others, fill);
-            let hit = closes(mine, fill.signum() * left);
-            let closed = if after == 0 { mine.abs() } else { hit };
+            let (closed, hit) = others_fill_closes(mine, after - fill, fill);
             if closed > 0 {
                 let side = if mine > 0 { Side::Sell } else { Side::Buy };
                 realised += spec.money(pos.apply_fill(side, price, Qty(closed)), 1);
@@ -528,6 +542,25 @@ impl TradingCore {
             );
             self.trip_stop_agent(now, reason, false);
         }
+    }
+
+    /// A paper reset takes the account's positions away with no fill: what the agent still has
+    /// there (only beside a person's equal opposite lots, the account being flat) is realised at
+    /// the mark, so a reset never erases its loss or leaves it a position.
+    pub(super) fn agent_settle(&mut self, now: UtcMillis, account: &AccountId) {
+        self.agent_roll_day(now);
+        let (marks, specs) = (&self.marks, &self.specs);
+        let mut realised = Money::ZERO;
+        self.agent.positions.retain(|(a, k), pos| {
+            if a != account {
+                return true;
+            }
+            if let (Some(mark), Some(spec)) = (marks.get(k).and_then(|m| m.price()), specs.get(k)) {
+                realised += spec.money(pos.unrealised(mark), 1);
+            }
+            false
+        });
+        self.agent.realised_today += realised;
     }
 
     /// Roll the daily PnL on a UTC day change.
@@ -597,5 +630,35 @@ impl TradingCore {
             }
         }
         cancelled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::others_fill_closes;
+
+    #[test]
+    fn someone_elses_fill_closes_the_agents_lots_only_with_the_accounts() {
+        for (mine, before, fill, want, why) in [
+            (1, 1, -1, (1, 1), "the agent alone, closed"),
+            (2, 2, -1, (1, 1), "the agent alone, reduced"),
+            (1, 1, -2, (1, 1), "reversed"),
+            (1, 1, 1, (0, 0), "added beside it"),
+            (1, 3, -1, (0, 0), "theirs first"),
+            (1, 3, -2, (0, 0), "theirs exactly"),
+            (1, 3, -3, (1, 1), "theirs, then the agent's"),
+            (1, 0, -1, (0, 0), "opened from an offset flat"),
+            (1, 0, 1, (0, 0), "their offset bought back"),
+            (1, -1, -1, (0, 0), "their short grown"),
+            (1, -2, 1, (0, 0), "their short reduced"),
+            (1, -1, 1, (1, 0), "flat by closing theirs: all of it"),
+            (1, -1, 2, (1, 0), "through flat"),
+            (3, 2, -1, (1, 1), "the agent reduced, their short kept"),
+            (3, 2, -2, (3, 2), "flat beside their short"),
+        ] {
+            assert_eq!(others_fill_closes(mine, before, fill), want, "{why}");
+            let mirrored = others_fill_closes(-mine, -before, -fill);
+            assert_eq!(mirrored, want, "{why}, mirrored");
+        }
     }
 }

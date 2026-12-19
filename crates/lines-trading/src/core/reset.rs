@@ -141,6 +141,8 @@ impl TradingCore {
             );
             return;
         }
+        self.agent_settle(now, account);
+        let a = self.accounts.get(account).expect("checked");
         let contracts: Vec<_> = a.positions.keys().copied().collect();
         // The day so far (the account is flat: all realised), for the daily-loss guardrail.
         let day_so_far = a.balance - a.tracker.day_open_balance;
