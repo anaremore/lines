@@ -14,7 +14,7 @@ use crate::broker::Origin;
 use crate::command::{BracketSpec, Command, Envelope, OrderSpec, Reject, RejectCode, Source};
 use crate::extension::AccountKind;
 use crate::position::Position;
-use crate::types::{AccountId, ContractSpec, Money, OrderId, OrderKind, Side};
+use crate::types::{AccountId, Money, OrderId, OrderKind, Side};
 
 const RATE_WINDOW_MS: i64 = 60_000;
 
@@ -30,7 +30,8 @@ pub(super) struct AgentGateState {
     /// Orders placed by `Source::Agent` (used to attribute fills/PnL and cancel on `StopAgent`).
     pub(super) orders: HashSet<OrderId>,
     /// What agent orders opened and nothing has closed yet (exact lots), per account and
-    /// contract: never more than the account holds ([`TradingCore::agent_on_fill`]).
+    /// contract ([`TradingCore::agent_on_fill`]). Beside a person's opposite lots it can differ
+    /// in size and side from the account's own position, which is the net of both.
     pub(super) positions: HashMap<(AccountId, ContractKey), Position>,
     /// Realised PnL (net of fees) on those positions for `day`, whoever closed them.
     pub(super) realised_today: Money,
@@ -466,15 +467,14 @@ impl TradingCore {
     /// Count a fill toward the agent's daily PnL, and auto-trip `StopAgent` if `max_daily_loss`
     /// is breached (decision 0040 §4).
     ///
-    /// The agent keeps its own book. Its orders (a bracket's exits too) fill into it. Any other
-    /// fill, a Flatten's (its own included), a person's or a rule's, closes what the agent holds
-    /// beyond the `after` the account has left, at that fill's price and with its share of the
-    /// fee: otherwise a loss taken by Flatten would never count, and a position already closed
-    /// would stay on the book.
+    /// The agent keeps its own book, apart from everyone else's lots on the account. Its orders
+    /// (a bracket's exits too) fill into it whole. Any other fill, a Flatten's (its own
+    /// included), a person's or a rule's, closes the others' lots first, then the agent's, at
+    /// the fill's price and with its share of the fee; one that leaves the account flat (`after`
+    /// is 0) closes all the agent has. So a loss counts whoever closes it.
     pub(super) fn agent_on_fill(
         &mut self,
         order: &crate::order::Order,
-        spec: &ContractSpec,
         price: Price,
         qty: Qty,
         fee: Money,
@@ -488,24 +488,30 @@ impl TradingCore {
             return;
         }
         self.agent_roll_day(now);
+        let Some(spec) = self.specs.get(&order.contract) else {
+            return;
+        };
         let pos = self.agent.positions.entry(key.clone()).or_default();
         let mut realised = Money::ZERO;
         if owned {
             realised += spec.money(pos.apply_fill(order.side, price, qty), 1) - fee;
-        }
-        let mine = pos.qty();
-        let left = if mine.signum() == after.signum() {
-            mine.abs().min(after.abs())
         } else {
-            0
-        };
-        let closed = mine.abs() - left;
-        if closed > 0 {
-            let side = if mine > 0 { Side::Sell } else { Side::Buy };
-            realised += spec.money(pos.apply_fill(side, price, Qty(closed)), 1);
-            if !owned {
-                let share = closed.min(qty.0);
-                realised -= Money(fee.0 * share as i128 / qty.0.max(1) as i128);
+            let (mine, fill) = (pos.qty(), order.side.sign() * qty.0);
+            let others = after - fill - mine;
+            let closes = |held: i64, fill: i64| {
+                if held.signum() == -fill.signum() {
+                    held.abs().min(fill.abs())
+                } else {
+                    0
+                }
+            };
+            let left = fill.abs() - closes(others, fill);
+            let hit = closes(mine, fill.signum() * left);
+            let closed = if after == 0 { mine.abs() } else { hit };
+            if closed > 0 {
+                let side = if mine > 0 { Side::Sell } else { Side::Buy };
+                realised += spec.money(pos.apply_fill(side, price, Qty(closed)), 1);
+                realised -= Money(fee.0 * hit as i128 / qty.0.max(1) as i128);
             }
         }
         if pos.is_flat() {
@@ -570,8 +576,15 @@ impl TradingCore {
             cancelled.push(order);
         }
         if flatten {
-            let positions: Vec<(AccountId, ContractKey)> =
-                self.agent.positions.keys().cloned().collect();
+            // Only where the account is on the agent's side: against a person's larger opposite
+            // position, a Flatten would close theirs.
+            let positions: Vec<(AccountId, ContractKey)> = self
+                .agent
+                .positions
+                .iter()
+                .filter(|((a, k), p)| self.position(a, *k).signum() == p.qty().signum())
+                .map(|(k, _)| k.clone())
+                .collect();
             for (account, contract) in positions {
                 let _ = self.submit_internal(
                     now,

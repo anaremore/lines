@@ -742,3 +742,80 @@ fn open_pnl_uses_each_accounts_own_entry() {
     );
     assert!(last_err(&mut core).message.contains("daily loss"));
 }
+
+/// Against a person's larger short: the agent's round trip counts as its own, so $300 lost on
+/// one and $300 down on the next is past the limit.
+#[test]
+fn an_agents_trades_against_a_persons_position_count() {
+    let (mut core, acct, contract, t0) = es_setup();
+    allow_es(&mut core, t0);
+    let sell_two = market_order(&acct, contract, Side::Sell, 2);
+    send(&mut core, t0, Source::Dom, sell_two);
+    assert!(last_ok(&mut core));
+    for (i, (price, side)) in [
+        (600_000, Side::Buy),
+        (599_400, Side::Sell),
+        (600_000, Side::Buy),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = UtcMillis(t0.0 + i as i64 * 1_000);
+        trade_at(&mut core, t, contract, price);
+        send(&mut core, t, AGENT, market_order(&acct, contract, side, 1));
+        assert!(last_ok(&mut core), "{side:?} at {price}");
+        assert!(!stopped(&core));
+    }
+    let t = UtcMillis(t0.0 + 5_000);
+    trade_at(&mut core, t, contract, 599_400);
+    send(&mut core, t, AGENT, buy_limit(&acct, contract, 1, 598_000));
+    assert!(last_err(&mut core).message.contains("daily loss"));
+    assert_eq!(core.position(&acct, contract), -1);
+}
+
+#[test]
+fn stopping_an_agent_never_flattens_a_person_on_the_other_side() {
+    let (mut core, acct, contract, t0) = es_setup();
+    allow_es(&mut core, t0);
+    for (source, side, qty) in [(Source::Dom, Side::Sell, 2), (AGENT, Side::Buy, 1)] {
+        send(
+            &mut core,
+            t0,
+            source,
+            market_order(&acct, contract, side, qty),
+        );
+        assert!(last_ok(&mut core));
+    }
+    let stop = Command::StopAgent {
+        id: None,
+        flatten: true,
+    };
+    send(&mut core, t0, Source::Dom, stop);
+    assert_eq!(core.position(&acct, contract), -1);
+}
+
+/// A person's order that flattens or reverses the account closes the agent's lot with it.
+#[test]
+fn a_person_closing_the_account_closes_the_agents_lot() {
+    // The person's lots before, then what they send once the agent's lot is $600 down.
+    let reverse = |a: &AccountId, k| market_order(a, k, Side::Sell, 2);
+    for (person_short, close) in [(0, reverse as fn(&AccountId, _) -> _), (2, flatten)] {
+        let (mut core, acct, contract, t0) = es_setup();
+        allow_es(&mut core, t0);
+        if person_short > 0 {
+            let sell = market_order(&acct, contract, Side::Sell, person_short);
+            send(&mut core, t0, Source::Dom, sell);
+            assert!(last_ok(&mut core));
+        }
+        let buy = market_order(&acct, contract, Side::Buy, 1);
+        send(&mut core, t0, AGENT, buy);
+        assert!(last_ok(&mut core));
+        let t = UtcMillis(t0.0 + 1_000);
+        trade_at(&mut core, t, contract, 598_800);
+        assert!(!stopped(&core));
+        send(&mut core, t, Source::Dom, close(&acct, contract));
+        assert!(stopped(&core), "person short {person_short}");
+        let left = if person_short == 0 { -1 } else { 0 };
+        assert_eq!(core.position(&acct, contract), left);
+    }
+}

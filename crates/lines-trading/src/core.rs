@@ -2672,7 +2672,7 @@ impl TradingCore {
                     acct.positions.remove(&o.contract);
                 }
                 self.strategy_fill(&o, price, qty, fee, at);
-                self.agent_on_fill(&o, &spec, price, qty, fee, after, at);
+                self.agent_on_fill(&o, price, qty, fee, after, at);
                 let acct = self.accounts.get_mut(&o.account)?;
                 // Guardrails: round trips, losing streaks (a fill's P&L net of its fee).
                 if let Some((date, end)) = day {
