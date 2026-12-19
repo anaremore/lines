@@ -1203,6 +1203,13 @@ pub fn staged_takes_key(staged: bool, key: &str, plain: bool, typing: bool) -> b
     staged && plain && !typing && matches!(key, "enter" | "escape")
 }
 
+/// Whether a key the staged order takes ([`staged_takes_key`]) places it: a fresh Enter only.
+/// One still held from the press that staged it (the Commands menu's, a menu row's) does
+/// nothing: placing takes a second press.
+pub fn staged_places(key: &str, held: bool) -> bool {
+    key == "enter" && !held
+}
+
 /// The one command Place sends, or why not (shown as a flash, nothing sent):
 /// - the chart's contract, size or account changed since staging: [`CHART_CHANGED`];
 /// - the entry would now fill or trigger at once: [`STAGED_CROSSES`];
@@ -3309,6 +3316,16 @@ mod tests {
             );
         }
         assert!(!staged_takes_key(true, "a", true, false));
+    }
+
+    /// The Enter that staged an order, still held, repeats into the chart: it never places it.
+    /// The repeat is still the staged order's key, so nothing else acts on it.
+    #[test]
+    fn a_held_enter_never_places_a_staged_order() {
+        assert!(staged_takes_key(true, "enter", true, false));
+        assert!(!staged_places("enter", true));
+        assert!(staged_places("enter", false), "a second press places");
+        assert!(!staged_places("escape", false), "Esc discards");
     }
 
     #[test]

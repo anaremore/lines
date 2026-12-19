@@ -874,6 +874,120 @@ pub fn contract_now(store: &ChartStore) -> Option<ContractKey> {
     store.try_read().and_then(|d| d.contract)
 }
 
+/// Flatten or Cancel all as pressed: for the account (or group) and the contract the pane
+/// showed. The feed holding the store never drops one: the press waits for the lock without
+/// blocking the UI ([`press_exit`]) and is sent for the contract read then, and only while that is
+/// still the one pressed on.
+#[derive(Clone, Debug)]
+struct ExitPress {
+    flatten: bool,
+    /// The pane's account or group ([`PaneTrade::switch_id`]).
+    who: AccountId,
+    account: AccountId,
+    contract: ContractKey,
+}
+
+/// What a pressed exit does now ([`ExitPress::step`]).
+#[derive(Debug, PartialEq)]
+enum ExitStep {
+    Send(TradeCommand),
+    /// The feed holds the store: try again in [`EXIT_RETRY`].
+    Wait,
+    Refuse(&'static str),
+}
+
+const EXIT_RETRY: Duration = Duration::from_millis(10);
+/// Tries after the press (a quarter second) before saying [`EXIT_BUSY`]: the feed holds the
+/// store for far less at a time.
+const EXIT_TRIES: u32 = 25;
+const EXIT_BUSY: &str = "market data busy; press again";
+const EXIT_MOVED: &str = "the account or contract changed; press again";
+
+impl ExitPress {
+    fn new(flatten: bool, pt: &PaneTrade, store: &ChartStore) -> Result<ExitPress, &'static str> {
+        let (Some(who), Some(account)) = (pt.switch_id(), pt.account.clone()) else {
+            return Err("no account");
+        };
+        Ok(ExitPress {
+            flatten,
+            who,
+            account,
+            contract: contract_of(store).ok_or("contract unknown: can't trade it")?,
+        })
+    }
+
+    fn step(&self, pt: &PaneTrade, store: &ChartStore) -> ExitStep {
+        if pt.switch_id().as_ref() != Some(&self.who) || pt.account.as_ref() != Some(&self.account)
+        {
+            return ExitStep::Refuse(EXIT_MOVED);
+        }
+        let Some(now) = store.try_read().map(|d| d.contract) else {
+            return ExitStep::Wait;
+        };
+        if now != Some(self.contract) {
+            return ExitStep::Refuse(EXIT_MOVED);
+        }
+        let (account, contract) = (self.account.clone(), now);
+        ExitStep::Send(if self.flatten {
+            TradeCommand::Flatten { account, contract }
+        } else {
+            TradeCommand::CancelAll { account, contract }
+        })
+    }
+}
+
+/// Send a pressed exit, or say why not. `true`: the store is busy, so neither yet.
+fn try_exit<V: TradePane>(
+    v: &mut V,
+    press: &ExitPress,
+    source: Source,
+    issued: Instant,
+    cx: &mut Context<V>,
+) -> bool {
+    match press.step(v.trade_ref(), v.trade_store()) {
+        // On a group: every member's (`for_pane`).
+        ExitStep::Send(c) => {
+            send(v, source, issued, c, cx);
+        }
+        ExitStep::Refuse(why) => v.trade().flash(why),
+        ExitStep::Wait => return true,
+    }
+    cx.notify();
+    false
+}
+
+/// Flatten or Cancel all, sent now, or as soon as the feed lets go of the store.
+fn press_exit<V: TradePane>(
+    v: &mut V,
+    flatten: bool,
+    source: Source,
+    issued: Instant,
+    cx: &mut Context<V>,
+) {
+    let press = match ExitPress::new(flatten, v.trade_ref(), v.trade_store()) {
+        Ok(p) => p,
+        Err(why) => return v.trade().flash(why),
+    };
+    if !try_exit(v, &press, source, issued, cx) {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        for _ in 0..EXIT_TRIES {
+            cx.background_executor().timer(EXIT_RETRY).await;
+            match this.update(cx, |v, cx| try_exit(v, &press, source, issued, cx)) {
+                Ok(true) => {}
+                // Sent or refused, or the pane is gone.
+                Ok(false) | Err(_) => return,
+            }
+        }
+        let _ = this.update(cx, |v, cx| {
+            v.trade().flash(EXIT_BUSY);
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 /// Why dragging order `o` to `to` is refused before anything is sent, as a rejected drag
 /// shows it ("5812.25: a sell stop must stay below the market"): a stop moved across the
 /// inside market of the pane's store (`dom_trade::stop_move_refusal`), or the market data
@@ -1318,24 +1432,9 @@ fn run_with<V: TradePane>(
         }
         TradeCmd::Flatten | TradeCmd::CancelAll => {
             // Never gated by arming, risk or rules: only by having something to act on.
-            if let Some(w) = why {
-                v.trade().flash(w);
-            } else if let (Some(account), Some(contract)) =
-                (v.trade_ref().account.clone(), contract_now(v.trade_store()))
-            {
-                let c = if cmd == TradeCmd::Flatten {
-                    TradeCommand::Flatten {
-                        account,
-                        contract: Some(contract),
-                    }
-                } else {
-                    TradeCommand::CancelAll {
-                        account,
-                        contract: Some(contract),
-                    }
-                };
-                // On a group: every member's (`for_pane`).
-                send(v, source, issued, c, cx);
+            match why {
+                Some(w) => v.trade().flash(w),
+                None => press_exit(v, cmd == TradeCmd::Flatten, source, issued, cx),
             }
         }
         TradeCmd::NextAccount => {
@@ -9495,6 +9594,268 @@ mod tests {
             TradeCmd::ToggleArm,
         ] {
             assert!(press_acts(cmd, 2), "{cmd:?}");
+        }
+    }
+}
+
+/// Flatten and Cancel all with the feed holding the pane's store.
+#[cfg(test)]
+mod exit_tests {
+    use lines_core::Month;
+    use lines_feed::catalog;
+
+    use super::*;
+
+    fn es(month: u8) -> ContractKey {
+        ContractKey::monthly(catalog::ES, 2026, Month::new(month).unwrap())
+    }
+
+    fn store(contract: Option<ContractKey>) -> Arc<ChartStore> {
+        let s = ChartStore::new(
+            catalog::get(catalog::ES).unwrap(),
+            contract,
+            lines_core::Capabilities::default(),
+            "test",
+            60_000,
+            100,
+        );
+        s.contract();
+        s.into()
+    }
+
+    fn pane_trade() -> PaneTrade {
+        let mut pt = PaneTrade::with(None, None);
+        pt.account = Some(AccountId::new("paper"));
+        pt
+    }
+
+    #[test]
+    fn an_exit_pressed_while_the_store_is_busy_waits_for_its_contract() {
+        let (s, mut pt) = (store(Some(es(12))), pane_trade());
+        let feed = s.read();
+        let flatten = ExitPress::new(true, &pt, &s).expect("the contract it shows");
+        let cancel = ExitPress::new(false, &pt, &s).expect("the contract it shows");
+        assert_eq!(flatten.step(&pt, &s), ExitStep::Wait);
+        assert_eq!(cancel.step(&pt, &s), ExitStep::Wait);
+        drop(feed);
+        let (account, contract) = (AccountId::new("paper"), Some(es(12)));
+        assert_eq!(
+            flatten.step(&pt, &s),
+            ExitStep::Send(TradeCommand::Flatten {
+                account: account.clone(),
+                contract
+            })
+        );
+        assert_eq!(
+            cancel.step(&pt, &s),
+            ExitStep::Send(TradeCommand::CancelAll { account, contract })
+        );
+        // Another account, or the group it is in, while it waited: never the new one's.
+        pt.account = Some(AccountId::new("other"));
+        assert_eq!(flatten.step(&pt, &s), ExitStep::Refuse(EXIT_MOVED));
+        pt.account = Some(AccountId::new("paper"));
+        pt.group = Some(("both".into(), vec![AccountId::new("paper")]));
+        assert_eq!(flatten.step(&pt, &s), ExitStep::Refuse(EXIT_MOVED));
+    }
+
+    /// A roll (or a symbol change) while it waited: neither the old contract nor the new one.
+    #[test]
+    fn an_exit_is_refused_once_its_contract_is_gone() {
+        let (s, pt) = (store(Some(es(12))), pane_trade());
+        let press = ExitPress::new(true, &pt, &s).unwrap();
+        s.update(|d| d.contract = Some(es(9)));
+        assert_eq!(press.step(&pt, &s), ExitStep::Refuse(EXIT_MOVED));
+    }
+
+    #[test]
+    fn an_exit_with_nothing_to_act_on_says_why() {
+        let mut pt = pane_trade();
+        assert_eq!(
+            ExitPress::new(true, &pt, &store(None)).unwrap_err(),
+            "contract unknown: can't trade it"
+        );
+        pt.account = None;
+        assert_eq!(
+            ExitPress::new(true, &pt, &store(Some(es(12)))).unwrap_err(),
+            "no account"
+        );
+    }
+
+    /// The whole path, from the command to the paper core.
+    #[cfg(feature = "screenshot")]
+    mod live {
+        use gpui::{AppContext, Entity, TestAppContext};
+        use lines_core::{Price, UtcMillis};
+        use lines_feed::registry::FeedRegistry;
+        use lines_feed::{FeedConfig, Source as FeedSource};
+        use lines_trading::{AccountConfig, MarketInput, Side};
+
+        use super::*;
+        use crate::trading::TradingSetup;
+
+        struct Pane {
+            pt: PaneTrade,
+            store: Arc<ChartStore>,
+            product: Product,
+            focus: gpui::FocusHandle,
+        }
+
+        impl TradePane for Pane {
+            fn trade(&mut self) -> &mut PaneTrade {
+                &mut self.pt
+            }
+            fn trade_ref(&self) -> &PaneTrade {
+                &self.pt
+            }
+            fn trade_store(&self) -> &Arc<ChartStore> {
+                &self.store
+            }
+            fn keys_free(&self) -> bool {
+                true
+            }
+            fn resize_drawn(&self, _: lines_trading::OrderId) -> bool {
+                false
+            }
+            fn send_resize(
+                &mut self,
+                _: lines_trading::OrderId,
+                _: crate::order_resize::SizeStep,
+                _: bool,
+                _: &mut Context<Self>,
+            ) {
+            }
+            fn trade_product(&self) -> &Product {
+                &self.product
+            }
+            fn trade_focus(&self) -> &gpui::FocusHandle {
+                &self.focus
+            }
+            fn shows_size(&self) -> bool {
+                false
+            }
+            fn trade_unavailable(&self) -> bool {
+                false
+            }
+        }
+
+        /// The book and a print, `ms` after a Tuesday afternoon.
+        fn market(t: &Trading, ms: i64) {
+            let start = UtcMillis::parse_iso("2026-11-10T15:00:00Z").unwrap();
+            let book = |side, price| MarketInput::Book {
+                side,
+                price: Price(price),
+                qty: Qty(50),
+            };
+            t.handle().market(
+                es(12),
+                vec![
+                    MarketInput::BookClear,
+                    book(lines_core::Side::Bid, 599_975),
+                    book(lines_core::Side::Ask, 600_000),
+                    MarketInput::Trade {
+                        time: UtcMillis(start.0 + ms),
+                        price: Price(600_000),
+                        qty: Qty(1),
+                    },
+                ],
+            );
+            t.settle();
+        }
+
+        fn position(cx: &TestAppContext) -> i64 {
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                let s = t.cache.read();
+                s.position(&AccountId::new("paper"), es(12))
+                    .map_or(0, |p| p.qty)
+            })
+        }
+
+        /// A pane long 2 ES on the paper account.
+        fn long_two(cx: &mut TestAppContext) -> Entity<Pane> {
+            let mut setup = TradingSetup::manual();
+            setup.accounts = Some(vec![AccountConfig::paper("paper", 50_000)]);
+            let base = FeedConfig::new(FeedSource::Replay {
+                path: "unused.lfr".into(),
+                speed: 0.0,
+                stop_at: None,
+            });
+            let t = Trading::start(setup, FeedRegistry::new(), base);
+            market(&t, 0);
+            t.submit(
+                Source::Dom,
+                Instant::now(),
+                TradeCommand::PlaceOrder(lines_trading::OrderSpec {
+                    account: AccountId::new("paper"),
+                    contract: es(12),
+                    side: Side::Buy,
+                    qty: Qty(2),
+                    kind: lines_trading::OrderKind::Market,
+                }),
+            );
+            t.settle();
+            market(&t, 1_000);
+            cx.update(|cx| {
+                cx.set_global(crate::picker_view::AppSettings::ephemeral());
+                cx.set_global(t);
+            });
+            assert_eq!(position(cx), 2, "long to start with");
+            cx.new(|cx| Pane {
+                pt: pane_trade(),
+                store: store(Some(es(12))),
+                product: catalog::get(catalog::ES).unwrap(),
+                focus: cx.focus_handle(),
+            })
+        }
+
+        fn flatten(p: &Entity<Pane>, cx: &mut TestAppContext) {
+            p.update(cx, |v, cx| {
+                run_key(v, TradeCmd::Flatten, Instant::now(), cx)
+            });
+            cx.run_until_parked();
+        }
+
+        fn settle(ms: i64, cx: &mut TestAppContext) {
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                t.settle();
+                market(t, ms);
+            });
+        }
+
+        #[gpui::test]
+        fn a_flatten_pressed_while_the_feed_writes_still_flattens(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            let store = p.read_with(cx, |v, _| v.store.clone());
+            let feed = store.read();
+            flatten(&p, cx);
+            settle(2_000, cx);
+            assert_eq!(position(cx), 2, "waiting for the lock");
+            drop(feed);
+            cx.executor().advance_clock(EXIT_RETRY);
+            cx.run_until_parked();
+            settle(3_000, cx);
+            assert_eq!(position(cx), 0, "sent once the feed let go");
+            assert!(p.read_with(cx, |v, _| v.pt.local_flash.is_none()));
+        }
+
+        #[gpui::test]
+        fn a_flatten_that_never_gets_the_store_says_so(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            let store = p.read_with(cx, |v, _| v.store.clone());
+            let feed = store.read();
+            flatten(&p, cx);
+            for _ in 0..EXIT_TRIES {
+                cx.executor().advance_clock(EXIT_RETRY);
+                cx.run_until_parked();
+            }
+            let said = p.read_with(cx, |v, _| v.pt.local_flash().map(str::to_owned));
+            assert_eq!(said.as_deref(), Some(EXIT_BUSY));
+            drop(feed);
+            cx.executor().advance_clock(EXIT_RETRY * EXIT_TRIES);
+            cx.run_until_parked();
+            settle(2_000, cx);
+            assert_eq!(position(cx), 2, "and never goes out later");
         }
     }
 }

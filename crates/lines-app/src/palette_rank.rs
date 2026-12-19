@@ -68,14 +68,16 @@ impl PaletteHistory {
 }
 
 /// Commands that send or cancel orders, arm trading, start or stop strategies (Stop flattens),
-/// restart the app, or close a pane (no way back): never remembered, so never ranked up by use
-/// or recalled with ↑, however often they ran.
+/// steer the trade copier (Match leader sends market orders, Resume lets copies go), restart the
+/// app, or close a pane (no way back): never remembered, so never ranked up by use or recalled
+/// with ↑, however often they ran.
 pub fn never_boosted(c: Command) -> bool {
     use crate::commands::StrategyCmd as S;
     matches!(
         c,
         Command::Trade(_)
             | Command::Strategy(S::StopAll | S::StopAllKeep | S::Start | S::Stop)
+            | Command::Copy(_)
             | Command::ChainOneClick
             | Command::ClosePane
             | Command::CloseOtherTabs
@@ -299,13 +301,16 @@ mod tests {
     /// history. Every such command in the palette, run 50 times each.
     #[test]
     fn trading_commands_are_never_boosted() {
-        use crate::commands::StrategyCmd as S;
+        use crate::commands::{CopyCmd, StrategyCmd as S};
         let risky = [
             C::Trade(TradeCmd::Flatten),
             C::Strategy(S::StopAll),
             C::Strategy(S::StopAllKeep),
             C::Strategy(S::Start),
             C::Strategy(S::Stop),
+            C::Copy(CopyCmd::Pause),
+            C::Copy(CopyCmd::Resume),
+            C::Copy(CopyCmd::MatchLeader),
             C::ChainOneClick,
             C::RestartToUpdate,
             C::RollBackUpdate,

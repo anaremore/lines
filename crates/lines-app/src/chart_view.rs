@@ -2640,9 +2640,9 @@ impl ChartView {
             || self.ct.strip_pick.is_some();
         let plain = !(m.control || m.alt || m.platform || m.shift);
         if crate::chart_trade::staged_takes_key(self.ct.staged.is_some(), &k.key, plain, typing) {
-            if k.key == "enter" {
+            if crate::chart_trade::staged_places(&k.key, ev.is_held) {
                 self.place_staged(cx);
-            } else {
+            } else if k.key == "escape" {
                 self.ct.discard("");
             }
             cx.stop_propagation();
