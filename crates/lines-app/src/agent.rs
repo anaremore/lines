@@ -836,18 +836,31 @@ fn store_showing(
         .cloned()
 }
 
-/// The one contract `want` (a contract's label, or a product's symbol) means: among those the
-/// account has something on (`held`), else those open feeds show (`open`). None or several is
-/// an error: the caller must never widen it to every contract.
+/// The contract whose label ([`fmt_contract`]) is `label`, among those the account has something
+/// on (`held`) or open feeds show (`open`). Never by a product's symbol, except where that is
+/// the label itself (shares, spot).
+fn labelled(label: &str, held: &[ContractKey], open: &[ContractKey]) -> Option<ContractKey> {
+    held.iter()
+        .chain(open)
+        .copied()
+        .find(|c| fmt_contract(*c).eq_ignore_ascii_case(label))
+}
+
+/// The one contract `want` means: the one it labels exactly (`SPY` is the shares, never an
+/// option on them), else the product's one contract among those the account has something on
+/// (`held`), else among those open feeds show (`open`). None or several is an error: the caller
+/// must never widen it to every contract.
 fn one_contract(
     want: &str,
     held: &[ContractKey],
     open: &[ContractKey],
 ) -> Result<ContractKey, String> {
     let want = want.trim();
+    if let Some(c) = labelled(want, held, open) {
+        return Ok(c);
+    }
     let is = |c: &ContractKey| {
-        fmt_contract(*c).eq_ignore_ascii_case(want)
-            || catalog::get(c.product).is_some_and(|p| p.symbol.eq_ignore_ascii_case(want))
+        catalog::get(c.product).is_some_and(|p| p.symbol.eq_ignore_ascii_case(want))
     };
     for among in [held, open] {
         let mut found: Vec<ContractKey> = Vec::new();
@@ -875,12 +888,31 @@ fn one_contract(
 }
 
 impl AppActionProvider {
-    /// What a cancel or flatten acts on: every contract only when no symbol was given.
+    /// What a requested cancel or flatten would act on: every contract only when no symbol was
+    /// given.
     fn scope(&self, account: &str, symbol: Option<&str>) -> Result<Option<ContractKey>, String> {
         let Some(want) = symbol else {
             return Ok(None);
         };
-        let held: Vec<ContractKey> = {
+        let (held, open) = self.contracts(account);
+        one_contract(want, &held, &open).map(Some)
+    }
+
+    /// What an approved one acts on: exactly the contract its card named, whatever the account
+    /// came to hold meanwhile, or every contract only when the card named none.
+    fn approved(&self, account: &str, symbol: Option<&str>) -> Result<Option<ContractKey>, String> {
+        let Some(label) = symbol else {
+            return Ok(None);
+        };
+        let (held, open) = self.contracts(account);
+        labelled(label, &held, &open)
+            .map(Some)
+            .ok_or_else(|| format!("nothing left on {label}; nothing was sent"))
+    }
+
+    /// The contracts `account` has a position or order on, and those open feeds show.
+    fn contracts(&self, account: &str) -> (Vec<ContractKey>, Vec<ContractKey>) {
+        let held = {
             let state = self.cache.read();
             let positions = state
                 .all_positions()
@@ -893,13 +925,13 @@ impl AppActionProvider {
                 .map(|o| o.contract);
             positions.chain(orders).collect()
         };
-        let open: Vec<ContractKey> = self
+        let open = self
             .feeds
             .stores()
             .iter()
             .filter_map(|s| s.read().contract)
             .collect();
-        one_contract(want, &held, &open).map(Some)
+        (held, open)
     }
 
     fn find_store(&self, symbol: &str) -> Option<Arc<lines_feed::store::ChartStore>> {
@@ -1332,7 +1364,7 @@ impl ActionProvider for AppActionProvider {
             }
             ActionProposal::CancelAll { account, symbol } => {
                 let _ = self.verify_paper_account(account)?;
-                let contract = self.scope(account, symbol.as_deref())?;
+                let contract = self.approved(account, symbol.as_deref())?;
                 let cmd_id = self.trading_handle.submit(
                     TradeSource::Agent(AgentId(1)),
                     TradeCommand::CancelAll {
@@ -1347,7 +1379,7 @@ impl ActionProvider for AppActionProvider {
             }
             ActionProposal::Flatten { account, symbol } => {
                 let _ = self.verify_paper_account(account)?;
-                let contract = self.scope(account, symbol.as_deref())?;
+                let contract = self.approved(account, symbol.as_deref())?;
                 let cmd_id = self.trading_handle.submit(
                     TradeSource::Agent(AgentId(1)),
                     TradeCommand::Flatten {
@@ -2148,9 +2180,41 @@ mod tests {
         let e = one_contract("ES", &[mar, dec], &[]).unwrap_err();
         assert!(e.contains("ESH27, ESZ26"), "{e}");
         assert_eq!(one_contract("ESZ26", &[mar, dec], &[]), Ok(dec));
+        // An exact label first: shares and the options on them are one product.
+        let shares = ContractKey::equity(catalog::SPY);
+        let option = ContractKey::option(
+            catalog::SPY,
+            lines_core::CivilDate::new(2026, 12, 18).unwrap(),
+            Price(45_000),
+            lines_core::Right::Call,
+        );
+        assert_eq!(one_contract("SPY", &[option, shares], &[]), Ok(shares));
+        assert_eq!(one_contract("SPY", &[option], &[shares]), Ok(shares));
+        assert_eq!(one_contract("SPY", &[option], &[]), Ok(option));
         for none in ["NQ", "", "NOPE"] {
             assert!(one_contract(none, &[dec], &[mar]).is_err(), "{none:?}");
         }
+    }
+
+    /// What an approved label acts on: an approved "Flatten SPY" is the shares, so with only an
+    /// option on them left by then it is nothing.
+    #[test]
+    fn an_approved_label_never_widens_to_its_product() {
+        let shares = ContractKey::equity(catalog::SPY);
+        let option = ContractKey::option(
+            catalog::SPY,
+            lines_core::CivilDate::new(2026, 12, 18).unwrap(),
+            Price(45_050),
+            lines_core::Right::Put,
+        );
+        let dec = monthly(catalog::ES, 2026, 12);
+        assert_eq!(labelled("SPY", &[option, shares], &[]), Some(shares));
+        assert_eq!(labelled("SPY", &[option], &[shares]), Some(shares));
+        assert_eq!(labelled("SPY", &[option], &[]), None);
+        let put = fmt_contract(option);
+        assert_eq!(labelled(&put, &[shares, option], &[]), Some(option));
+        assert_eq!(labelled("ES", &[dec], &[]), None);
+        assert_eq!(labelled("ESZ26", &[dec], &[]), Some(dec));
     }
 
     /// Against the paper core, long ES and NQ with no feed open: a flatten names its contract
@@ -2237,6 +2301,40 @@ mod tests {
             assert!(actions.prepare_action(bad.clone()).is_err());
             assert!(actions.execute_action(&bad).is_err());
         }
+        // A resting order on each: a cancel for CL's one contract, held only as an order,
+        // leaves the others working.
+        let cl = monthly(catalog::CL, 2027, 1);
+        for contract in [es, cl] {
+            t.submit(
+                TradeSource::Dom,
+                std::time::Instant::now(),
+                TradeCommand::PlaceOrder(OrderSpec {
+                    account: AccountId::new("paper"),
+                    contract,
+                    side: Side::Buy,
+                    qty: Qty(1),
+                    kind: OrderKind::Limit {
+                        price: Price(5_000),
+                    },
+                }),
+            );
+        }
+        t.settle();
+        let resting = || -> Vec<ContractKey> {
+            let s = t.cache.read();
+            s.all_open_orders().map(|o| o.contract).collect()
+        };
+        let both = resting();
+        assert!(both.contains(&es) && both.contains(&cl), "{both:?}");
+        let (card, summary) = actions.prepare_action(cancel(Some("CL"))).unwrap();
+        assert!(
+            summary.starts_with("Cancel all CLF27 orders on "),
+            "{summary}"
+        );
+        actions.execute_action(&card).unwrap();
+        t.settle();
+        market(1_500);
+        assert_eq!(resting(), [es]);
         t.settle();
         market(2_000);
         assert_eq!((held(es), held(nq)), (1, 1), "a refusal sends nothing");
