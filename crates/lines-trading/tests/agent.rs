@@ -555,3 +555,190 @@ fn agent_market_bracket_legs_must_sit_on_the_protective_side_of_the_live_mark() 
         "a protective market bracket is accepted"
     );
 }
+
+fn market_order(acct: &AccountId, contract: ContractKey, side: Side, qty: i64) -> Command {
+    Command::PlaceOrder(OrderSpec {
+        account: acct.clone(),
+        contract,
+        side,
+        qty: Qty(qty),
+        kind: OrderKind::Market,
+    })
+}
+
+fn trade_at(core: &mut TradingCore, t: UtcMillis, contract: ContractKey, price: i64) {
+    core.market(
+        t,
+        contract,
+        &[MarketInput::Trade {
+            time: t,
+            price: Price(price),
+            qty: Qty(10),
+        }],
+    );
+}
+
+fn flatten(acct: &AccountId, contract: ContractKey) -> Command {
+    Command::Flatten {
+        account: acct.clone(),
+        contract: Some(contract),
+    }
+}
+
+fn stopped(core: &TradingCore) -> bool {
+    matches!(core.agent_state(), AgentState::Stopped { .. })
+}
+
+const AGENT: Source = Source::Agent(AgentId(1));
+
+/// Closing with Flatten counts like closing with an order, whoever flattens: a loss of $300
+/// twice passes the $500 limit, though neither does alone.
+#[test]
+fn a_loss_closed_by_flatten_counts_toward_the_daily_limit() {
+    for closer in [AGENT, Source::Dom, Source::Rule] {
+        let (mut core, acct, contract, t0) = es_setup();
+        allow_es(&mut core, t0);
+        for round in 0..2 {
+            let t = UtcMillis(t0.0 + round * 10_000);
+            trade_at(&mut core, t, contract, 600_000);
+            assert!(!stopped(&core), "{closer:?}: before round {round}");
+            let buy = market_order(&acct, contract, Side::Buy, 1);
+            send(&mut core, t, AGENT, buy);
+            assert!(last_ok(&mut core), "{closer:?}: round {round}");
+            let t = UtcMillis(t.0 + 1_000);
+            trade_at(&mut core, t, contract, 599_400);
+            send(&mut core, t, closer, flatten(&acct, contract));
+            let _ = core.drain();
+            // Back at the entry: a position still on the books would read as no loss.
+            let t = UtcMillis(t.0 + 1_000);
+            trade_at(&mut core, t, contract, 600_000);
+        }
+        assert!(stopped(&core), "{closer:?}: -$600 closed by Flatten");
+    }
+}
+
+/// A closed position leaves nothing behind: a later StopAgent with flatten doesn't touch what
+/// a person opened on the contract since.
+#[test]
+fn stop_agent_never_flattens_a_position_the_agent_already_closed() {
+    let (mut core, acct, contract, t0) = es_setup();
+    allow_es(&mut core, t0);
+    let buy = || market_order(&acct, contract, Side::Buy, 1);
+    send(&mut core, t0, AGENT, buy());
+    assert!(last_ok(&mut core));
+    send(&mut core, t0, AGENT, flatten(&acct, contract));
+    let _ = core.drain();
+    send(&mut core, t0, Source::Dom, buy());
+    assert!(last_ok(&mut core));
+    assert_eq!(core.position(&acct, contract), 1);
+    let stop = Command::StopAgent {
+        id: None,
+        flatten: true,
+    };
+    send(&mut core, t0, Source::Dom, stop);
+    assert_eq!(core.position(&acct, contract), 1, "the person's");
+}
+
+/// A person's position on the same contract: the agent answers for its own lot only, and a
+/// person reducing first takes their own.
+#[test]
+fn a_persons_lots_are_not_the_agents() {
+    let (mut core, acct, contract, t0) = es_setup();
+    allow_es(&mut core, t0);
+    let send_market = |core: &mut TradingCore, t, source, side| {
+        send(core, t, source, market_order(&acct, contract, side, 1));
+        assert!(last_ok(core), "{source:?} {side:?}");
+    };
+    // The person is long from 6000, the agent from 5991.
+    send_market(&mut core, t0, Source::Dom, Side::Buy);
+    let t1 = UtcMillis(t0.0 + 1_000);
+    trade_at(&mut core, t1, contract, 599_100);
+    send_market(&mut core, t1, AGENT, Side::Buy);
+    // The person sells one, $600 down on it: the agent still holds its own.
+    let t2 = UtcMillis(t0.0 + 2_000);
+    trade_at(&mut core, t2, contract, 598_800);
+    send_market(&mut core, t2, Source::Dom, Side::Sell);
+    assert!(!stopped(&core), "the person's loss isn't the agent's");
+    // The agent's own lot: 10.1 points down is past $500.
+    let t3 = UtcMillis(t0.0 + 3_000);
+    trade_at(&mut core, t3, contract, 598_075);
+    send(&mut core, t3, Source::Dom, flatten(&acct, contract));
+    assert!(stopped(&core), "the agent's lot lost over $500");
+}
+
+/// A bracket's stop closes the agent's entry: its loss counts too.
+#[test]
+fn a_loss_closed_by_a_bracket_stop_counts() {
+    let (mut core, acct, contract, t0) = es_setup();
+    allow_es(&mut core, t0);
+    let cmd = market_bracket(&acct, contract, Side::Buy, Some(598_900), None);
+    send(&mut core, t0, AGENT, cmd);
+    assert!(last_ok(&mut core));
+    let t1 = UtcMillis(t0.0 + 1_000);
+    trade_at(&mut core, t1, contract, 598_900);
+    let t2 = UtcMillis(t0.0 + 2_000);
+    trade_at(&mut core, t2, contract, 598_900);
+    assert_eq!(core.position(&acct, contract), 0, "stopped out");
+    assert!(stopped(&core), "-$550");
+}
+
+/// The same contract on two accounts: each position is valued from its own entry.
+#[test]
+fn open_pnl_uses_each_accounts_own_entry() {
+    let mut broker = PaperBroker::new(PaperConfig {
+        latency_ms: 0,
+        check_sessions: false,
+        ..PaperConfig::default()
+    });
+    let accts = ["paper-1", "paper-2"].map(AccountId::new);
+    for a in &accts {
+        broker.open_account(a.clone(), Money::whole(50_000));
+    }
+    let mut core = TradingCore::new(Box::new(broker));
+    for a in &accts {
+        core.add_account(AccountConfig::paper(&a.0, 50_000), None);
+    }
+    let contract = es_contract();
+    let t0 = UtcMillis(1_760_000_000_000);
+    allow_es(&mut core, t0);
+    // Long from 6000 on one, from 5980 on the other.
+    for (i, (a, price)) in accts.iter().zip([600_000, 598_000]).enumerate() {
+        let t = UtcMillis(t0.0 + i as i64 * 1_000);
+        trade_at(&mut core, t, contract, price);
+        // The first is $1,000 down when the second buys: a wide limit until both are open.
+        let limits = AgentLimits {
+            allowed_products: vec![catalog::ES],
+            max_daily_loss: Money::whole(5_000),
+            ..AgentLimits::default()
+        };
+        send(
+            &mut core,
+            t,
+            Source::Dom,
+            Command::SetAgentLimits { limits },
+        );
+        send(&mut core, t, AGENT, market_order(a, contract, Side::Buy, 1));
+        assert!(last_ok(&mut core));
+    }
+    allow_es(&mut core, t0);
+    // At 5990: -$500 and +$500.
+    let t = UtcMillis(t0.0 + 5_000);
+    trade_at(&mut core, t, contract, 599_000);
+    send(
+        &mut core,
+        t,
+        AGENT,
+        buy_limit(&accts[0], contract, 1, 598_000),
+    );
+    assert!(last_ok(&mut core), "flat overall");
+    // At 5984: -$800 and +$200.
+    let t = UtcMillis(t0.0 + 6_000);
+    trade_at(&mut core, t, contract, 598_400);
+    send(
+        &mut core,
+        t,
+        AGENT,
+        buy_limit(&accts[1], contract, 1, 598_000),
+    );
+    assert!(last_err(&mut core).message.contains("daily loss"));
+}
