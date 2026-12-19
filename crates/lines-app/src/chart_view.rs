@@ -2640,9 +2640,9 @@ impl ChartView {
             || self.ct.strip_pick.is_some();
         let plain = !(m.control || m.alt || m.platform || m.shift);
         if crate::chart_trade::staged_takes_key(self.ct.staged.is_some(), &k.key, plain, typing) {
-            if k.key == "enter" {
+            if crate::chart_trade::staged_places(&k.key, ev.is_held) {
                 self.place_staged(cx);
-            } else {
+            } else if k.key == "escape" {
                 self.ct.discard("");
             }
             cx.stop_propagation();
@@ -12857,6 +12857,62 @@ mod symbol_studies_tests {
             s.indicators.push(add);
             c.set_study_set(s);
         });
+    }
+
+    /// Through the chart's own key handler: an Enter still held from the press that staged an
+    /// order never tries to place it; a fresh one does (here refused: the chart isn't linked).
+    #[gpui::test]
+    fn a_held_enter_leaves_the_staged_order_alone(cx: &mut TestAppContext) {
+        use crate::chart_trade::{LINK_TO_TRADE, MenuOrder, Offer, Staged};
+        let _serial = serial();
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let c = chart(catalog::ES, cx);
+        let cx = cx.add_empty_window();
+        let es = lines_core::ContractKey::monthly(
+            catalog::ES,
+            2026,
+            lines_core::Month::new(12).unwrap(),
+        );
+        let enter = |held: bool, cx: &mut gpui::VisualTestContext| {
+            let ev = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                is_held: held,
+                prefer_character_input: false,
+            };
+            cx.update(|window, app| {
+                c.update(app, |c, cx| {
+                    c.on_key_down(&ev, window, cx);
+                    (
+                        c.ct.staged.is_some(),
+                        c.trade.local_flash().map(str::to_owned),
+                    )
+                })
+            })
+        };
+        cx.update(|_, app| {
+            c.update(app, |c, _| {
+                c.common.link = None;
+                c.ct.staged = Some(Staged {
+                    order: MenuOrder {
+                        side: lines_trading::Side::Buy,
+                        stop: false,
+                        price: lines_core::Price(600_000),
+                    },
+                    offer: Offer {
+                        contract: es,
+                        qty: lines_core::Qty(1),
+                        bracket: None,
+                        account: 0,
+                    },
+                    stop: None,
+                    target: None,
+                    bracketable: true,
+                    own_qty: false,
+                });
+            })
+        });
+        assert_eq!(enter(true, cx), (true, None), "held: nothing tried");
+        assert_eq!(enter(false, cx), (true, Some(LINK_TO_TRADE.to_owned())));
     }
 
     /// Studies from the command line on a product that has a set: that chart keeps them as
