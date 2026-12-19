@@ -664,7 +664,7 @@ fn a_persons_lots_are_not_the_agents() {
     trade_at(&mut core, t2, contract, 598_800);
     send_market(&mut core, t2, Source::Dom, Side::Sell);
     assert!(!stopped(&core), "the person's loss isn't the agent's");
-    // The agent's own lot: 10.1 points down is past $500.
+    // The agent's own lot: 10.25 points down is past $500.
     let t3 = UtcMillis(t0.0 + 3_000);
     trade_at(&mut core, t3, contract, 598_075);
     send(&mut core, t3, Source::Dom, flatten(&acct, contract));
@@ -919,5 +919,43 @@ fn the_agent_pays_its_share_of_a_closing_fee() {
         let sell = market_order(&acct, contract, Side::Sell, 2);
         send(&mut core, t, Source::Dom, sell);
         assert_eq!(stopped(&core), trips, "limit ${limit}");
+    }
+}
+
+/// The kill switch with flatten closes what the agent holds, alone or beside a person's
+/// smaller opposite position.
+#[test]
+fn stop_agent_flattens_the_agents_own_position() {
+    for (person_short, agent_long) in [(0, 1), (1, 3)] {
+        let (mut core, acct, contract, t0) = es_setup();
+        let limits = AgentLimits {
+            allowed_products: vec![catalog::ES],
+            max_order_qty: 3,
+            max_position: 3,
+            max_notional: Money::whole(5_000_000),
+            ..AgentLimits::default()
+        };
+        send(
+            &mut core,
+            t0,
+            Source::Dom,
+            Command::SetAgentLimits { limits },
+        );
+        if person_short > 0 {
+            let sell = market_order(&acct, contract, Side::Sell, person_short);
+            send(&mut core, t0, Source::Dom, sell);
+            assert!(last_ok(&mut core));
+        }
+        let buy = market_order(&acct, contract, Side::Buy, agent_long);
+        send(&mut core, t0, AGENT, buy);
+        assert!(last_ok(&mut core));
+        assert_eq!(core.position(&acct, contract), agent_long - person_short);
+        let stop = Command::StopAgent {
+            id: None,
+            flatten: true,
+        };
+        send(&mut core, t0, Source::Dom, stop);
+        assert!(stopped(&core));
+        assert_eq!(core.position(&acct, contract), 0, "agent long {agent_long}");
     }
 }
