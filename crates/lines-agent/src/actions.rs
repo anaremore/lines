@@ -81,10 +81,13 @@ pub enum ActionProposal {
         account: String,
         order_id: u64,
     },
+    /// `symbol`: one contract's orders (as asked, then its exact label once prepared); `None`:
+    /// every contract's.
     CancelAll {
         account: String,
         symbol: Option<String>,
     },
+    /// `symbol` as in `CancelAll`.
     Flatten {
         account: String,
         symbol: Option<String>,
@@ -205,8 +208,10 @@ pub trait ActionProvider: Send + Sync {
     fn prepare_place_order(&self, args: &StageOrderArgs)
     -> Result<(OrderProposal, String), String>;
 
-    /// Validate a cancel/flatten request before showing the approval card.
-    fn prepare_action(&self, proposal: &ActionProposal) -> Result<String, String>;
+    /// Validate a cancel/flatten request before showing the approval card: the action to approve
+    /// and execute, a symbol in it replaced by the one contract it means, and its summary. A
+    /// symbol that means no contract, or several, is an error, never every contract.
+    fn prepare_action(&self, proposal: ActionProposal) -> Result<(ActionProposal, String), String>;
 
     /// Execute an already-approved action (re-checking price drift for `PlaceOrder`) via
     /// `Source::Agent` into `TradingCore`.
@@ -230,7 +235,10 @@ impl ActionProvider for ReadOnlyActionProvider {
     ) -> Result<(OrderProposal, String), String> {
         Err("agent paper trading is disabled".into())
     }
-    fn prepare_action(&self, _proposal: &ActionProposal) -> Result<String, String> {
+    fn prepare_action(
+        &self,
+        _proposal: ActionProposal,
+    ) -> Result<(ActionProposal, String), String> {
         Err("agent paper trading is disabled".into())
     }
     fn execute_action(&self, _proposal: &ActionProposal) -> Result<Value, String> {

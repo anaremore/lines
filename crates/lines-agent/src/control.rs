@@ -391,7 +391,7 @@ impl ControlLayer {
                         "required": ["account"],
                         "properties": {
                             "account": { "type": "string" },
-                            "symbol": { "type": "string", "description": "Optional symbol filter." }
+                            "symbol": { "type": "string", "description": "Only this contract (\"ESZ26\") or product (\"ES\", when it means one contract). Omit it to act on every contract of the account." }
                         },
                         "additionalProperties": false
                     }),
@@ -406,7 +406,7 @@ impl ControlLayer {
                         "required": ["account"],
                         "properties": {
                             "account": { "type": "string" },
-                            "symbol": { "type": "string", "description": "Optional symbol filter." }
+                            "symbol": { "type": "string", "description": "Only this contract (\"ESZ26\") or product (\"ES\", when it means one contract). Omit it to act on every contract of the account." }
                         },
                         "additionalProperties": false
                     }),
@@ -561,8 +561,8 @@ impl ControlLayer {
                     );
                 };
                 let prop = ActionProposal::CancelOrder { account, order_id };
-                match self.actions.prepare_action(&prop) {
-                    Ok(sum) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
+                match self.actions.prepare_action(prop) {
+                    Ok((prop, sum)) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
                     Err(e) => return tool_err(id, &e),
                 }
             }
@@ -571,10 +571,13 @@ impl ControlLayer {
                     Ok(a) => a.to_owned(),
                     Err(e) => return Response::err(id, ERR_INVALID_PARAMS, e),
                 };
-                let symbol = opt_str(&args, "symbol").map(str::to_owned);
+                let symbol = match symbol_filter(&args) {
+                    Ok(s) => s,
+                    Err(e) => return Response::err(id, ERR_INVALID_PARAMS, e),
+                };
                 let prop = ActionProposal::CancelAll { account, symbol };
-                match self.actions.prepare_action(&prop) {
-                    Ok(sum) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
+                match self.actions.prepare_action(prop) {
+                    Ok((prop, sum)) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
                     Err(e) => return tool_err(id, &e),
                 }
             }
@@ -583,10 +586,13 @@ impl ControlLayer {
                     Ok(a) => a.to_owned(),
                     Err(e) => return Response::err(id, ERR_INVALID_PARAMS, e),
                 };
-                let symbol = opt_str(&args, "symbol").map(str::to_owned);
+                let symbol = match symbol_filter(&args) {
+                    Ok(s) => s,
+                    Err(e) => return Response::err(id, ERR_INVALID_PARAMS, e),
+                };
                 let prop = ActionProposal::Flatten { account, symbol };
-                match self.actions.prepare_action(&prop) {
-                    Ok(sum) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
+                match self.actions.prepare_action(prop) {
+                    Ok((prop, sum)) => (prop, sum, Duration::from_secs(DEFAULT_ORDER_TTL_SECS)),
                     Err(e) => return tool_err(id, &e),
                 }
             }
@@ -879,6 +885,17 @@ fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// A cancel/flatten's `symbol`: absent (or null) is every contract, so a blank or non-text one
+/// is refused, never read as absent.
+fn symbol_filter(args: &Map<String, Value>) -> Result<Option<String>, String> {
+    match args.get("symbol") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => opt_str(args, "symbol")
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| "'symbol' must be a non-empty string, or omitted".to_owned()),
+    }
+}
+
 fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     opt_str(args, key).ok_or_else(|| format!("missing required string argument '{key}'"))
 }
@@ -996,6 +1013,17 @@ fn parse_cents(raw: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_malformed_symbol_filter_is_never_every_contract() {
+        let read = |v: Value| symbol_filter(v.as_object().unwrap());
+        assert_eq!(read(json!({})), Ok(None));
+        assert_eq!(read(json!({ "symbol": null })), Ok(None));
+        assert_eq!(read(json!({ "symbol": " ES " })), Ok(Some("ES".into())));
+        for bad in [json!(""), json!("  "), json!(5), json!(["ES"])] {
+            assert!(read(json!({ "symbol": bad })).is_err(), "{bad}");
+        }
+    }
     use crate::state::{
         AccountSummary, BarItem, BarsSnapshot, BookLevel, FillSummary, OrderSummary, PaneSummary,
         PositionSummary, QuoteSnapshot, StrategySummary, WorkspaceSummary,

@@ -821,9 +821,119 @@ struct AppActionProvider {
     feeds: FeedRegistry,
     trading_handle: TradingHandle,
     allowed_products: Arc<RwLock<Vec<ProductId>>>,
+    /// Positions and orders, for what a cancel or flatten's symbol means.
+    cache: Arc<TradeCache>,
+}
+
+/// The open feed whose contract is `label` ([`fmt_contract`]).
+fn store_showing(
+    stores: &[Arc<lines_feed::store::ChartStore>],
+    label: &str,
+) -> Option<Arc<lines_feed::store::ChartStore>> {
+    stores
+        .iter()
+        .find(|s| s.read().contract.is_some_and(|c| fmt_contract(c) == label))
+        .cloned()
+}
+
+/// The contract whose label ([`fmt_contract`]) is `label`, among those the account has something
+/// on (`held`) or open feeds show (`open`). Never by a product's symbol, except where that is
+/// the label itself (shares, spot).
+fn labelled(label: &str, held: &[ContractKey], open: &[ContractKey]) -> Option<ContractKey> {
+    held.iter()
+        .chain(open)
+        .copied()
+        .find(|c| fmt_contract(*c).eq_ignore_ascii_case(label))
+}
+
+/// The one contract `want` means: the one it labels exactly (`SPY` is the shares, never an
+/// option on them), else the product's one contract among those the account has something on
+/// (`held`), else among those open feeds show (`open`). None or several is an error: the caller
+/// must never widen it to every contract.
+fn one_contract(
+    want: &str,
+    held: &[ContractKey],
+    open: &[ContractKey],
+) -> Result<ContractKey, String> {
+    let want = want.trim();
+    if let Some(c) = labelled(want, held, open) {
+        return Ok(c);
+    }
+    let is = |c: &ContractKey| {
+        catalog::get(c.product).is_some_and(|p| p.symbol.eq_ignore_ascii_case(want))
+    };
+    for among in [held, open] {
+        let mut found: Vec<ContractKey> = Vec::new();
+        for c in among.iter().copied().filter(is) {
+            if !found.contains(&c) {
+                found.push(c);
+            }
+        }
+        match found[..] {
+            [] => {}
+            [c] => return Ok(c),
+            _ => {
+                let mut names: Vec<_> = found.into_iter().map(fmt_contract).collect();
+                names.sort();
+                return Err(format!(
+                    "'{want}' means more than one contract here ({}): name one",
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "no position, order or open feed for '{want}' on this account; nothing was sent"
+    ))
 }
 
 impl AppActionProvider {
+    /// What a requested cancel or flatten would act on: every contract only when no symbol was
+    /// given.
+    fn scope(&self, account: &str, symbol: Option<&str>) -> Result<Option<ContractKey>, String> {
+        let Some(want) = symbol else {
+            return Ok(None);
+        };
+        let (held, open) = self.contracts(account);
+        one_contract(want, &held, &open).map(Some)
+    }
+
+    /// What an approved one acts on: exactly the contract its card named, whatever the account
+    /// came to hold meanwhile, or every contract only when the card named none.
+    fn approved(&self, account: &str, symbol: Option<&str>) -> Result<Option<ContractKey>, String> {
+        let Some(label) = symbol else {
+            return Ok(None);
+        };
+        let (held, open) = self.contracts(account);
+        labelled(label, &held, &open)
+            .map(Some)
+            .ok_or_else(|| format!("nothing left on {label}; nothing was sent"))
+    }
+
+    /// The contracts `account` has a position or order on, and those open feeds show.
+    fn contracts(&self, account: &str) -> (Vec<ContractKey>, Vec<ContractKey>) {
+        let held = {
+            let state = self.cache.read();
+            let positions = state
+                .all_positions()
+                .filter(|p| p.account.0 == account)
+                .map(|p| p.contract);
+            let orders = state
+                .all_open_orders()
+                .chain(state.all_unresolved_orders())
+                .filter(|o| o.account.0 == account)
+                .map(|o| o.contract);
+            positions.chain(orders).collect()
+        };
+        let open = self
+            .feeds
+            .stores()
+            .iter()
+            .filter_map(|s| s.read().contract)
+            .collect();
+        (held, open)
+    }
+
     fn find_store(&self, symbol: &str) -> Option<Arc<lines_feed::store::ChartStore>> {
         let want = symbol.trim();
         if want.is_empty() {
@@ -927,6 +1037,13 @@ fn order_command(
     let contract = data
         .contract
         .ok_or_else(|| format!("feed for '{}' has no resolved contract", p.symbol))?;
+    let shown = fmt_contract(contract);
+    if shown != p.contract {
+        return Err(format!(
+            "the order was approved for {}, but its feed now shows {shown}; order aborted",
+            p.contract
+        ));
+    }
     let now_px = ref_price_of(data)
         .map(|px| prod.price.scale.to_f64(px))
         .ok_or_else(|| format!("feed for '{}' has no price", p.symbol))?;
@@ -1151,54 +1268,55 @@ impl ActionProvider for AppActionProvider {
         Ok((proposal, summary))
     }
 
-    fn prepare_action(&self, proposal: &ActionProposal) -> Result<String, String> {
-        match proposal {
-            ActionProposal::PlaceOrder(p) => Ok(format!(
-                "{} {} {}{}{} [{}]",
-                p.side.to_uppercase(),
-                p.qty,
-                p.contract,
-                p.stop_loss
-                    .as_deref()
-                    .map(|v| format!(" · SL {v}"))
-                    .unwrap_or_default(),
-                p.take_profit
-                    .as_deref()
-                    .map(|v| format!(" · TP {v}"))
-                    .unwrap_or_default(),
-                p.account_badge
-            )),
+    fn prepare_action(&self, proposal: ActionProposal) -> Result<(ActionProposal, String), String> {
+        Ok(match proposal {
+            ActionProposal::PlaceOrder(p) => {
+                let leg = |name: &str, v: &Option<String>| {
+                    v.as_deref()
+                        .map(|v| format!(" · {name} {v}"))
+                        .unwrap_or_default()
+                };
+                let summary = format!(
+                    "{} {} {}{}{} [{}]",
+                    p.side.to_uppercase(),
+                    p.qty,
+                    p.contract,
+                    leg("SL", &p.stop_loss),
+                    leg("TP", &p.take_profit),
+                    p.account_badge
+                );
+                (ActionProposal::PlaceOrder(p), summary)
+            }
             ActionProposal::CancelOrder { account, order_id } => {
-                let acct = self.verify_paper_account(account)?;
-                Ok(format!(
-                    "Cancel order #{order_id} on {} [{}]",
-                    acct.name, acct.badge
-                ))
+                let acct = self.verify_paper_account(&account)?;
+                let summary = format!("Cancel order #{order_id} on {} [{}]", acct.name, acct.badge);
+                (ActionProposal::CancelOrder { account, order_id }, summary)
             }
             ActionProposal::CancelAll { account, symbol } => {
-                let acct = self.verify_paper_account(account)?;
-                match symbol {
-                    Some(s) => Ok(format!(
-                        "Cancel all {s} orders on {} [{}]",
-                        acct.name, acct.badge
-                    )),
-                    None => Ok(format!(
-                        "Cancel ALL open orders on {} [{}]",
-                        acct.name, acct.badge
-                    )),
-                }
+                let acct = self.verify_paper_account(&account)?;
+                let symbol = self.scope(&account, symbol.as_deref())?.map(fmt_contract);
+                let what = match &symbol {
+                    Some(s) => format!("Cancel all {s} orders"),
+                    None => "Cancel ALL open orders".to_owned(),
+                };
+                (
+                    ActionProposal::CancelAll { account, symbol },
+                    format!("{what} on {} [{}]", acct.name, acct.badge),
+                )
             }
             ActionProposal::Flatten { account, symbol } => {
-                let acct = self.verify_paper_account(account)?;
-                match symbol {
-                    Some(s) => Ok(format!("Flatten {s} on {} [{}]", acct.name, acct.badge)),
-                    None => Ok(format!(
-                        "Flatten ALL positions on {} [{}]",
-                        acct.name, acct.badge
-                    )),
-                }
+                let acct = self.verify_paper_account(&account)?;
+                let symbol = self.scope(&account, symbol.as_deref())?.map(fmt_contract);
+                let what = match &symbol {
+                    Some(s) => format!("Flatten {s}"),
+                    None => "Flatten ALL positions".to_owned(),
+                };
+                (
+                    ActionProposal::Flatten { account, symbol },
+                    format!("{what} on {} [{}]", acct.name, acct.badge),
+                )
             }
-        }
+        })
     }
 
     fn execute_action(&self, proposal: &ActionProposal) -> Result<serde_json::Value, String> {
@@ -1208,9 +1326,11 @@ impl ActionProvider for AppActionProvider {
         match proposal {
             ActionProposal::PlaceOrder(p) => {
                 let _ = self.verify_paper_account(&p.account)?;
-                let store = self
-                    .find_store(&p.symbol)
-                    .ok_or_else(|| format!("feed for '{}' is no longer active", p.symbol))?;
+                // The contract on the card, never just its product: another month may be open,
+                // or the feed may have rolled.
+                let store = store_showing(&self.feeds.stores(), &p.contract).ok_or_else(|| {
+                    format!("no open feed shows {} any more; order aborted", p.contract)
+                })?;
                 let command = order_command(p, &store.read())?;
                 let cmd_id = self
                     .trading_handle
@@ -1244,10 +1364,7 @@ impl ActionProvider for AppActionProvider {
             }
             ActionProposal::CancelAll { account, symbol } => {
                 let _ = self.verify_paper_account(account)?;
-                let contract = symbol
-                    .as_deref()
-                    .and_then(|s| self.find_store(s))
-                    .and_then(|st| st.read().contract);
+                let contract = self.approved(account, symbol.as_deref())?;
                 let cmd_id = self.trading_handle.submit(
                     TradeSource::Agent(AgentId(1)),
                     TradeCommand::CancelAll {
@@ -1262,10 +1379,7 @@ impl ActionProvider for AppActionProvider {
             }
             ActionProposal::Flatten { account, symbol } => {
                 let _ = self.verify_paper_account(account)?;
-                let contract = symbol
-                    .as_deref()
-                    .and_then(|s| self.find_store(s))
-                    .and_then(|st| st.read().contract);
+                let contract = self.approved(account, symbol.as_deref())?;
                 let cmd_id = self.trading_handle.submit(
                     TradeSource::Agent(AgentId(1)),
                     TradeCommand::Flatten {
@@ -1346,6 +1460,7 @@ impl AgentRuntime {
             feeds,
             trading_handle: trading_handle.clone(),
             allowed_products: allowed_products.clone(),
+            cache: trading.cache.clone(),
         });
         let order_gate = Arc::new(OrderApprovalGate::require_approval());
         let audit = crate::data_dir::root()
@@ -2014,6 +2129,234 @@ mod tests {
         // No quote at all: the legs can't be checked.
         let empty = es_data(None, None, None);
         assert!(order_command(&market_proposal("buy", Some("5999.00"), None), &empty).is_err());
+    }
+
+    fn monthly(p: ProductId, year: u16, month: u8) -> ContractKey {
+        ContractKey::monthly(p, year, lines_core::Month::new(month).unwrap())
+    }
+
+    /// An order approved for one month never goes to another: not to another open feed of the
+    /// product, nor to what its own feed rolled to.
+    #[test]
+    fn an_approved_order_only_goes_to_the_contract_on_its_card() {
+        let store = |c| {
+            Arc::new(lines_feed::store::ChartStore::new(
+                catalog::get(catalog::ES).unwrap(),
+                Some(c),
+                lines_core::Capabilities::default(),
+                "test",
+                60_000,
+                100,
+            ))
+        };
+        let (dec, mar) = (
+            monthly(catalog::ES, 2026, 12),
+            monthly(catalog::ES, 2027, 3),
+        );
+        let stores = [store(dec), store(mar)];
+        let found = store_showing(&stores, "ESH27").expect("the March feed");
+        assert!(Arc::ptr_eq(&found, &stores[1]));
+        assert!(store_showing(&stores[..1], "ESH27").is_none());
+
+        let mut rolled = es_data(Some(600_000), None, None);
+        rolled.contract = Some(mar);
+        let p = market_proposal("buy", None, None);
+        let e = order_command(&p, &rolled).unwrap_err();
+        assert!(e.contains("ESZ26") && e.contains("ESH27"), "{e}");
+        assert!(order_command(&p, &es_data(Some(600_000), None, None)).is_ok());
+    }
+
+    #[test]
+    fn a_symbol_means_one_contract_or_nothing() {
+        let (dec, mar) = (
+            monthly(catalog::ES, 2026, 12),
+            monthly(catalog::ES, 2027, 3),
+        );
+        let nq = monthly(catalog::NQ, 2026, 12);
+        // What the account has comes before what a feed shows (a feed that rolled on).
+        assert_eq!(one_contract("es", &[dec, dec, nq], &[mar]), Ok(dec));
+        assert_eq!(one_contract("ESH27", &[dec], &[mar]), Ok(mar));
+        assert_eq!(one_contract("NQ", &[], &[nq]), Ok(nq));
+        let e = one_contract("ES", &[mar, dec], &[]).unwrap_err();
+        assert!(e.contains("ESH27, ESZ26"), "{e}");
+        assert_eq!(one_contract("ESZ26", &[mar, dec], &[]), Ok(dec));
+        // An exact label first: shares and the options on them are one product.
+        let shares = ContractKey::equity(catalog::SPY);
+        let option = ContractKey::option(
+            catalog::SPY,
+            lines_core::CivilDate::new(2026, 12, 18).unwrap(),
+            Price(45_000),
+            lines_core::Right::Call,
+        );
+        assert_eq!(one_contract("SPY", &[option, shares], &[]), Ok(shares));
+        assert_eq!(one_contract("SPY", &[option], &[shares]), Ok(shares));
+        assert_eq!(one_contract("SPY", &[option], &[]), Ok(option));
+        for none in ["NQ", "", "NOPE"] {
+            assert!(one_contract(none, &[dec], &[mar]).is_err(), "{none:?}");
+        }
+    }
+
+    /// What an approved label acts on: an approved "Flatten SPY" is the shares, so with only an
+    /// option on them left by then it is nothing.
+    #[test]
+    fn an_approved_label_never_widens_to_its_product() {
+        let shares = ContractKey::equity(catalog::SPY);
+        let option = ContractKey::option(
+            catalog::SPY,
+            lines_core::CivilDate::new(2026, 12, 18).unwrap(),
+            Price(45_050),
+            lines_core::Right::Put,
+        );
+        let dec = monthly(catalog::ES, 2026, 12);
+        assert_eq!(labelled("SPY", &[option, shares], &[]), Some(shares));
+        assert_eq!(labelled("SPY", &[option], &[shares]), Some(shares));
+        assert_eq!(labelled("SPY", &[option], &[]), None);
+        let put = fmt_contract(option);
+        assert_eq!(labelled(&put, &[shares, option], &[]), Some(option));
+        assert_eq!(labelled("ES", &[dec], &[]), None);
+        assert_eq!(labelled("ESZ26", &[dec], &[]), Some(dec));
+    }
+
+    /// Against the paper core, long ES and NQ with no feed open: a flatten names its contract
+    /// on the card and closes that one alone; an unknown symbol is refused, at both steps.
+    #[test]
+    fn a_flatten_for_a_symbol_never_touches_another_contract() {
+        use lines_core::{Qty, UtcMillis};
+        use lines_trading::{AccountConfig, MarketInput};
+        let (es, nq) = (
+            monthly(catalog::ES, 2026, 12),
+            monthly(catalog::NQ, 2026, 12),
+        );
+        let mut setup = crate::trading::TradingSetup::manual();
+        setup.accounts = Some(vec![AccountConfig::paper("paper", 500_000)]);
+        let base = lines_feed::FeedConfig::new(lines_feed::Source::Replay {
+            path: "unused.lfr".into(),
+            speed: 0.0,
+            stop_at: None,
+        });
+        let t = Trading::start(setup, FeedRegistry::new(), base);
+        let t0 = UtcMillis::parse_iso("2026-11-10T15:00:00Z").unwrap().0;
+        let market = |ms: i64| {
+            for c in [es, nq] {
+                let book = |side, price| MarketInput::Book {
+                    side,
+                    price: Price(price),
+                    qty: Qty(50),
+                };
+                t.handle().market(
+                    c,
+                    vec![
+                        MarketInput::BookClear,
+                        book(BookSide::Bid, 599_975),
+                        book(BookSide::Ask, 600_000),
+                        MarketInput::Trade {
+                            time: UtcMillis(t0 + ms),
+                            price: Price(600_000),
+                            qty: Qty(1),
+                        },
+                    ],
+                );
+            }
+            t.settle();
+        };
+        let held = |c| {
+            let s = t.cache.read();
+            s.position(&AccountId::new("paper"), c).map_or(0, |p| p.qty)
+        };
+        market(0);
+        for contract in [es, nq] {
+            t.submit(
+                TradeSource::Dom,
+                std::time::Instant::now(),
+                TradeCommand::PlaceOrder(OrderSpec {
+                    account: AccountId::new("paper"),
+                    contract,
+                    side: Side::Buy,
+                    qty: Qty(1),
+                    kind: OrderKind::Market,
+                }),
+            );
+        }
+        t.settle();
+        market(1_000);
+        assert_eq!((held(es), held(nq)), (1, 1), "long both to start with");
+
+        let actions = AppActionProvider {
+            paper_acting: Arc::new(AtomicBool::new(true)),
+            accounts: t.account_list(),
+            feeds: FeedRegistry::new(),
+            trading_handle: t.handle().clone(),
+            allowed_products: Arc::new(RwLock::new(Vec::new())),
+            cache: t.cache.clone(),
+        };
+        let flatten = |symbol: Option<&str>| ActionProposal::Flatten {
+            account: "paper".into(),
+            symbol: symbol.map(Into::into),
+        };
+        let cancel = |symbol: Option<&str>| ActionProposal::CancelAll {
+            account: "paper".into(),
+            symbol: symbol.map(Into::into),
+        };
+        for bad in [flatten(Some("CL")), cancel(Some("CL"))] {
+            assert!(actions.prepare_action(bad.clone()).is_err());
+            assert!(actions.execute_action(&bad).is_err());
+        }
+        // A resting order on each: a cancel for CL's one contract, held only as an order,
+        // leaves the others working.
+        let cl = monthly(catalog::CL, 2027, 1);
+        for contract in [es, cl] {
+            t.submit(
+                TradeSource::Dom,
+                std::time::Instant::now(),
+                TradeCommand::PlaceOrder(OrderSpec {
+                    account: AccountId::new("paper"),
+                    contract,
+                    side: Side::Buy,
+                    qty: Qty(1),
+                    kind: OrderKind::Limit {
+                        price: Price(5_000),
+                    },
+                }),
+            );
+        }
+        t.settle();
+        let resting = || -> Vec<ContractKey> {
+            let s = t.cache.read();
+            s.all_open_orders().map(|o| o.contract).collect()
+        };
+        let both = resting();
+        assert!(both.contains(&es) && both.contains(&cl), "{both:?}");
+        let (card, summary) = actions.prepare_action(cancel(Some("CL"))).unwrap();
+        assert!(
+            summary.starts_with("Cancel all CLF27 orders on "),
+            "{summary}"
+        );
+        actions.execute_action(&card).unwrap();
+        t.settle();
+        market(1_500);
+        assert_eq!(resting(), [es]);
+        t.settle();
+        market(2_000);
+        assert_eq!((held(es), held(nq)), (1, 1), "a refusal sends nothing");
+
+        let (card, summary) = actions.prepare_action(flatten(Some("nq"))).unwrap();
+        assert_eq!(card, flatten(Some("NQZ26")));
+        assert!(summary.starts_with("Flatten NQZ26 on "), "{summary}");
+        actions.execute_action(&card).unwrap();
+        t.settle();
+        market(3_000);
+        assert_eq!((held(es), held(nq)), (1, 0));
+
+        // No symbol is still the whole account, and says so.
+        let (card, summary) = actions.prepare_action(flatten(None)).unwrap();
+        assert!(
+            summary.starts_with("Flatten ALL positions on "),
+            "{summary}"
+        );
+        actions.execute_action(&card).unwrap();
+        t.settle();
+        market(4_000);
+        assert_eq!((held(es), held(nq)), (0, 0));
     }
 
     #[test]
