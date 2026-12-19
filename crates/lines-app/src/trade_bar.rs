@@ -971,16 +971,16 @@ fn press_exit<V: TradePane>(
     if !try_exit(v, &press, source, issued, cx) {
         return;
     }
-    cx.spawn(async move |this, cx| {
+    // Holds the pane itself, not weakly: closing it right after the press never drops the exit.
+    let pane = cx.entity();
+    cx.spawn(async move |_, cx| {
         for _ in 0..EXIT_TRIES {
             cx.background_executor().timer(EXIT_RETRY).await;
-            match this.update(cx, |v, cx| try_exit(v, &press, source, issued, cx)) {
-                Ok(true) => {}
-                // Sent or refused, or the pane is gone.
-                Ok(false) | Err(_) => return,
+            if !pane.update(cx, |v, cx| try_exit(v, &press, source, issued, cx)) {
+                return;
             }
         }
-        let _ = this.update(cx, |v, cx| {
+        pane.update(cx, |v, cx| {
             v.trade().flash(EXIT_BUSY);
             cx.notify();
         });
@@ -9837,6 +9837,21 @@ mod exit_tests {
             settle(3_000, cx);
             assert_eq!(position(cx), 0, "sent once the feed let go");
             assert!(p.read_with(cx, |v, _| v.pt.local_flash.is_none()));
+        }
+
+        #[gpui::test]
+        fn closing_the_pane_never_drops_a_waiting_flatten(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            let store = p.read_with(cx, |v, _| v.store.clone());
+            let feed = store.read();
+            flatten(&p, cx);
+            drop(p);
+            cx.run_until_parked();
+            drop(feed);
+            cx.executor().advance_clock(EXIT_RETRY);
+            cx.run_until_parked();
+            settle(2_000, cx);
+            assert_eq!(position(cx), 0);
         }
 
         #[gpui::test]

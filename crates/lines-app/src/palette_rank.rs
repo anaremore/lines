@@ -8,8 +8,8 @@
 //!   settings key and value, so a renamed or reordered command starts again at 0, never takes
 //!   another's count) and the last [`QUERIES`] queries, newest first.
 //! - **Commands that trade, or can't be taken back, are never boosted** ([`never_boosted`]:
-//!   every `Command::Trade`, the strategies' Start, Stop and Stop all, the chain's One-click,
-//!   the update's restart and roll-back, Close pane): they aren't remembered at all (no count,
+//!   every `Command::Trade`, the strategies' Start, Stop and Stop all, the trade copier's,
+//!   the chain's One-click, the update's restart and roll-back, Close pane): they aren't remembered at all (no count,
 //!   no query), so running one often never puts it at the top of an empty palette, and ↑ never
 //!   recalls the query that ran it, where a habitual Enter would run it again.
 //! - **Stable:** the order depends only on the query and the history snapshot taken when the
