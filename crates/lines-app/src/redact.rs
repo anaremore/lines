@@ -5,9 +5,8 @@
 //! purpose; this is the second line of defence:
 //! - JSON (settings, workspaces): the value of any key that names a secret or an identity
 //!   (password, token, API key, account, user, email, …) is replaced, whatever its type;
-//!   maps keyed by account (`guardrails`, `bracket_presets`, `prop_rules`, `max_order_qty`)
-//!   get their keys
-//!   replaced too, and every other key is redacted as text.
+//!   maps keyed by account (`guardrails`, `bracket_presets`, `prop_rules`,
+//!   `max_order_qty`) get their keys replaced too, and every other key is redacted as text.
 //! - Text (logs): `key=value` and `key: value` for those keys (an `Authorization` header to
 //!   the end of its line), e-mail addresses, long token-like strings and the user's name in
 //!   home-folder paths are replaced.

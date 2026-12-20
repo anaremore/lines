@@ -1466,7 +1466,10 @@ impl AgentRuntime {
             cache: trading.cache.clone(),
         });
         let order_gate = Arc::new(OrderApprovalGate::require_approval());
-        let audit = crate::data_dir::root()
+        // Unit tests never write the user's data folder.
+        let audit = (!cfg!(test))
+            .then(crate::data_dir::root)
+            .flatten()
             .and_then(|dir| AuditLog::open(default_audit_path(&dir)).ok())
             .map(Arc::new)
             .unwrap_or_else(|| Arc::new(AuditLog::noop()));
