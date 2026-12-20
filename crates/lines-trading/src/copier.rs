@@ -197,18 +197,28 @@ struct InFlight {
     leader_order: Option<OrderId>,
 }
 
-/// A leader fill made outside Lines whose position hasn't moved yet.
+/// Leader fills made outside Lines whose position hasn't all come yet.
 #[derive(Clone, Debug)]
 struct Outside {
-    /// The leader's position when the fill came (the broker's snapshot moves it, maybe
-    /// later than position events still showing this one).
-    qty: i64,
+    /// Where they leave the leader's position (the broker's snapshots move it there, maybe
+    /// in steps, maybe later than position events still showing the old one).
+    expected: i64,
+    /// The newest one's time.
     at: UtcMillis,
 }
 
-/// How long an outside fill waits for the leader's position to move from what it was at the
-/// fill, and how long a move with no fill waiting counts as the snapshot of a fill still to
-/// come (the app rebuilds a venue's positions every 500 ms).
+/// A leader's position move with no fill waiting: maybe the snapshot of an outside fill still
+/// to come.
+#[derive(Clone, Debug)]
+struct Unexplained {
+    /// The position before the first such move.
+    from: i64,
+    at: UtcMillis,
+}
+
+/// How long outside fills wait for the leader's position to reach where they leave it, and how
+/// long a move with no fill waiting counts as the snapshot of one still to come (the app
+/// rebuilds a venue's positions every 500 ms).
 pub const EXTERNAL_FILL_WAIT_MS: i64 = 10_000;
 
 /// The copier (module docs).
@@ -237,7 +247,7 @@ pub struct CopierEngine {
     outside: BTreeMap<(AccountId, ContractKey), Outside>,
     /// Leader (account, contract)s whose position moved with no fill waiting, and when (a
     /// snapshot that came before its outside fill).
-    unexplained: BTreeMap<(AccountId, ContractKey), UtcMillis>,
+    unexplained: BTreeMap<(AccountId, ContractKey), Unexplained>,
     next_origin: u64,
     in_flight: BTreeMap<OriginId, InFlight>,
     /// Mirror places in flight whose group changed so they can't be followed: canceled when
@@ -450,19 +460,7 @@ impl CopierEngine {
                     if f.order != crate::core::EXTERNAL_ORDER {
                         self.filled.insert(key, f.order);
                     } else {
-                        // No position change comes with it: the broker's snapshot brings it,
-                        // before or after. One that moved the position just before is this
-                        // fill's (or part of it): sync now. Either way, sync again when the
-                        // position moves from what it is now.
-                        let qty = self.positions.get(&key).copied().unwrap_or(0);
-                        let came = self
-                            .unexplained
-                            .remove(&key)
-                            .is_some_and(|t| now.0.saturating_sub(t.0) < EXTERNAL_FILL_WAIT_MS);
-                        self.outside.insert(key, Outside { qty, at: now });
-                        if came {
-                            self.leader_moved(&f.account, f.contract, None);
-                        }
+                        self.outside_fill(now, key, f.side.sign() * f.qty.0);
                     }
                 }
             }
@@ -476,28 +474,44 @@ impl CopierEngine {
                 self.loaded.insert(p.account.clone());
                 self.positions.insert(key.clone(), p.qty);
                 let lines = self.filled.remove(&key);
-                let outside = match self.outside.get_mut(&key) {
-                    // A Lines order's fill moved it: the outside fill still waits, from here.
-                    Some(o) if lines.is_some() => {
-                        o.qty = p.qty;
-                        false
+                let moved = was.is_some_and(|q| q != p.qty);
+                let mut outside = false;
+                if self
+                    .outside
+                    .get(&key)
+                    .is_some_and(|o| now.0.saturating_sub(o.at.0) >= EXTERNAL_FILL_WAIT_MS)
+                {
+                    // Waited long enough: an old wait never syncs a later, unrelated move.
+                    self.outside.remove(&key);
+                }
+                if let Some(o) = self.outside.get_mut(&key) {
+                    if lines.is_some() {
+                        // A Lines order's fill moved it: the outside fills still wait, shifted.
+                        o.expected += p.qty - was.unwrap_or(0);
+                    } else {
+                        // A snapshot carrying (some of) them: sync on each move.
+                        outside = moved;
                     }
-                    Some(o) if o.qty != p.qty => {
+                    if p.qty == o.expected {
                         self.outside.remove(&key);
-                        true
                     }
-                    Some(o) => {
-                        if now.0.saturating_sub(o.at.0) >= EXTERNAL_FILL_WAIT_MS {
-                            self.outside.remove(&key);
-                        }
-                        false
-                    }
-                    None => false,
-                };
+                }
                 if lines.is_some() || outside {
                     self.leader_moved(&p.account, p.contract, lines);
-                } else if was.is_some_and(|q| q != p.qty) && self.is_leader(&p.account) {
-                    self.unexplained.insert(key, now);
+                } else if moved && self.is_leader(&p.account) && !self.outside.contains_key(&key) {
+                    let fresh = self
+                        .unexplained
+                        .get(&key)
+                        .is_some_and(|u| now.0.saturating_sub(u.at.0) < EXTERNAL_FILL_WAIT_MS);
+                    if !fresh {
+                        self.unexplained.insert(
+                            key,
+                            Unexplained {
+                                from: was.unwrap_or(0),
+                                at: now,
+                            },
+                        );
+                    }
                 }
                 self.settle(&p.account);
             }
@@ -755,6 +769,35 @@ impl CopierEngine {
     }
 
     // ---- internals ----------------------------------------------------------------------
+
+    /// A leader fill made outside Lines (signed `delta`): no position change comes with it,
+    /// the broker's snapshots bring it, before or after. Followers sync on each move the
+    /// snapshots make until the position reaches where the fills leave it, never on a position
+    /// not moved yet (a drifted follower would be sent a round trip the leader never made).
+    fn outside_fill(&mut self, now: UtcMillis, key: (AccountId, ContractKey), delta: i64) {
+        let pos = self.positions.get(&key).copied().unwrap_or(0);
+        let fresh = |at: UtcMillis| now.0.saturating_sub(at.0) < EXTERNAL_FILL_WAIT_MS;
+        let base = match self.outside.get(&key) {
+            Some(o) if fresh(o.at) => o.expected,
+            _ => match self.unexplained.remove(&key) {
+                // Moves with no fill waiting came just before: this fill's snapshot.
+                Some(u) if fresh(u.at) => u.from,
+                _ => pos,
+            },
+        };
+        let expected = base + delta;
+        // What the snapshots already moved is synced now.
+        let came = pos != base && self.outside.get(&key).is_none_or(|o| !fresh(o.at));
+        if pos == expected {
+            self.outside.remove(&key);
+        } else {
+            self.outside
+                .insert(key.clone(), Outside { expected, at: now });
+        }
+        if came {
+            self.leader_moved(&key.0, key.1, None);
+        }
+    }
 
     fn is_leader(&self, account: &AccountId) -> bool {
         self.groups

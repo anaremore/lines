@@ -339,16 +339,19 @@ pub(crate) fn match_label(
                 Drift::Exact(n) => Some((
                     n,
                     lines_feed::catalog::get(x.follower.product).map_or("", |p| p.symbol),
+                    // The drift shown points the other way (or reads none): narrow keeps the
+                    // signed figure, so the press is never misread as the drift's direction.
+                    !matches!(x.view.drift, Drift::Exact(d) if d.signum() == n.signum()),
                 )),
                 _ => None,
             })
     });
+    let sign = |x: i64| if x > 0 { "+" } else { "\u{2212}" };
     match acting {
-        Some((x, sym)) if !narrow => format!(
-            "Match leader ({}{} {sym} MKT)",
-            if x > 0 { "+" } else { "\u{2212}" },
-            x.unsigned_abs()
-        ),
+        Some((x, sym, _)) if !narrow => {
+            format!("Match leader ({}{} {sym} MKT)", sign(x), x.unsigned_abs())
+        }
+        Some((x, _, true)) => format!("Match leader ({}{})", sign(x), x.unsigned_abs()),
         _ => "Match leader".to_owned(),
     }
 }
@@ -1873,7 +1876,13 @@ mod tests {
             match_label(Some(&v), Some(&c), false),
             "Match leader (\u{2212}1 ES MKT)"
         );
-        assert_eq!(match_label(Some(&v), Some(&c), true), "Match leader");
+        assert_eq!(
+            match_label(Some(&v), Some(&c), true),
+            "Match leader (\u{2212}1)",
+            "narrow keeps a figure pointing the other way"
+        );
+        let same = drifting(Drift::Exact(2), false);
+        assert_eq!(match_label(Some(&same), Some(&c), true), "Match leader");
         let mut v = drifting(Drift::Exact(0), false);
         v.drift[0].matched = Drift::Exact(2);
         assert_eq!(match_target(Some(&v)), Ok(es()));

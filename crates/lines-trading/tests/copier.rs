@@ -500,6 +500,47 @@ fn an_outside_fill_never_syncs_to_the_old_position() {
     );
 }
 
+/// A close in two outside fills whose snapshots come in steps (1, then 0): the followers
+/// follow each step and end flat.
+#[test]
+fn an_outside_close_in_parts_is_copied_to_the_end() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    let (now, date) = (r.now(), r.date);
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 1, now));
+    r.engine.on_event(
+        UtcMillis(now.0 + 1),
+        date,
+        &outside_fill(Side::Sell, 1, now),
+    );
+    r.engine
+        .on_event(UtcMillis(now.0 + 300), date, &leader_position(1));
+    r.engine
+        .on_event(UtcMillis(now.0 + 800), date, &leader_position(0));
+    r.pump();
+    r.wait();
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 0));
+}
+
+/// An outside wait that ran out never syncs a later move: fills that net to zero, then a
+/// move a minute later sends nothing on their account.
+#[test]
+fn an_old_outside_wait_never_syncs_a_later_move() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    let (now, date) = (r.now(), r.date);
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 1, now));
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Buy, 1, now));
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 1, now));
+    r.engine
+        .on_event(UtcMillis(now.0 + 60_000), date, &leader_position(0));
+    assert!(r.engine.take_actions().is_empty());
+}
+
 /// A Lines fill between an outside fill and its snapshot doesn't drop the outside one's wait:
 /// leader 2, outside sell 1, a Lines sell 1 (position 1), then the snapshot (0).
 #[test]
