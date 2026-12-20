@@ -321,7 +321,8 @@ impl ReadProvider for AppReadProvider {
                 contract: fmt_contract(pos.contract),
                 qty: fmt_qty(lines_core::Qty(pos.qty), prod.as_ref()),
                 avg_price: pos.avg_price.map(price),
-                unrealised_pnl: Some(fmt_money(pos.unrealised)),
+                // Before any price the core's open P&L is a placeholder zero: none, as the mark.
+                unrealised_pnl: pos.marked_at.map(|_| fmt_money(pos.unrealised)),
                 realised_pnl: None,
                 mark_price,
             });
@@ -1524,8 +1525,8 @@ impl AgentRuntime {
     }
 
     /// The oldest connection waiting for the user, its access as it is now: Agent paper
-    /// trading can be turned on or off while the card is open, and approving grants what is
-    /// in force then.
+    /// trading can be turned on or off while the card is open (and later: the acting tools
+    /// follow the setting, each order behind its own card).
     pub fn pending_approval(&self) -> Option<PendingConnection> {
         self.gate.current_pending().map(|mut p| {
             p.scope = lines_agent::access_scope(self.paper_acting.load(Ordering::Relaxed));
@@ -2528,8 +2529,8 @@ mod tests {
     #[test]
     fn a_broker_sim_account_is_refused_for_agent_actions() {
         let (t, _) = paper_with_es_at_6000();
+        // Marked paper by mistake, a venue's account is still refused: the venue decides.
         let mut sim = AccountInfo::paper(AccountId::new("SIM-FAKE-1"), "Sim".into(), None);
-        sim.paper = false;
         sim.venue = Some(0);
         sim.badge = "SIM";
         t.account_list()
@@ -2550,7 +2551,8 @@ mod tests {
         };
         let err = actions.prepare_action(on("SIM-FAKE-1")).unwrap_err();
         assert!(err.contains("paper accounts only"), "{err}");
-        assert!(actions.execute_action(&on("SIM-FAKE-1")).is_err());
+        let err = actions.execute_action(&on("SIM-FAKE-1")).unwrap_err();
+        assert!(err.contains("paper accounts only"), "{err}");
         // Paper still passes the account check.
         assert!(actions.prepare_action(on("paper")).is_ok());
     }
