@@ -1369,7 +1369,8 @@ fn working_group() -> AccountGroup {
 /// position the leader never had.
 #[test]
 fn a_group_change_cancels_the_mirrors_it_leaves() {
-    let changes: [(&str, fn(&mut AccountGroup)); 5] = [
+    type Change = (&'static str, fn(&mut AccountGroup));
+    let changes: [Change; 5] = [
         ("renamed", |g| g.name = "Copy 2".into()),
         ("fills", |g| g.copy = Some(CopyMode::Fills)),
         ("removed", |g| g.members = vec![id("l"), id("g")]),
