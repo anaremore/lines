@@ -28,7 +28,9 @@ pub use actions::{
     MAX_ORDER_TTL_SECS, MIN_ORDER_TTL_SECS, OrderApprovalGate, OrderProposal, PendingAction,
     ReadOnlyActionProvider, StageOrderArgs,
 };
-pub use approval::{APPROVAL_TIMEOUT, ApprovalOutcome, ConnectionGate, PendingConnection};
+pub use approval::{
+    APPROVAL_TIMEOUT, ApprovalOutcome, ConnectionGate, PendingConnection, access_scope,
+};
 pub use audit::{AuditLog, AuditRecord, default_audit_path};
 pub use bridge::{BridgeConfig, run_stdio_bridge};
 pub use control::{AppMeta, ClientKind, ControlLayer, Scope, ToolDef, Untrusted};

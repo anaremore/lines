@@ -294,22 +294,36 @@ impl ReadProvider for AppReadProvider {
                 break;
             }
             let prod = catalog::get(pos.contract.product);
-            let avg_price = pos.avg_price.map(|p| match &prod {
+            let price = |p: f64| match &prod {
                 Some(pr) => pr
                     .price
                     .format::<32>(Price(p.round() as i64))
                     .as_str()
                     .to_owned(),
                 None => format!("{p:.4}"),
-            });
+            };
+            // The mark is read back from the core's open P&L (as the Positions pane's Last),
+            // only once a price was seen.
+            let mark_price = pos
+                .marked_at
+                .and_then(|_| {
+                    crate::positions::last_price(
+                        prod.as_ref()?,
+                        pos.contract,
+                        pos.qty,
+                        pos.avg_price,
+                        pos.unrealised,
+                    )
+                })
+                .map(price);
             out.push(PositionSummary {
                 account: pos.account.0.clone(),
                 contract: fmt_contract(pos.contract),
                 qty: fmt_qty(lines_core::Qty(pos.qty), prod.as_ref()),
-                avg_price,
+                avg_price: pos.avg_price.map(price),
                 unrealised_pnl: Some(fmt_money(pos.unrealised)),
-                realised_pnl: fmt_money(Money::ZERO),
-                mark_price: pos.marked_at.map(|t| format!("{}ms", t.0)),
+                realised_pnl: None,
+                mark_price,
             });
         }
         (out, truncated)
@@ -810,9 +824,9 @@ fn what_if_summary(
     }
 }
 
-/// Thread-safe, GPUI-free M2 paper/sim action provider (decision 0040).
+/// Thread-safe, GPUI-free M2 paper action provider (decision 0040).
 ///
-/// Validates proposals, enforces paper/sim-only accounts and price-drift checks, and submits
+/// Validates proposals, enforces paper-only accounts and price-drift checks, and submits
 /// commands to `TradingHandle` tagged with `Source::Agent(AgentId(1))` where `TradingCore`'s
 /// fail-closed `AgentLimits` enforce independently.
 struct AppActionProvider {
@@ -960,9 +974,14 @@ impl AppActionProvider {
             .find(|a| a.id.0 == account_id)
             .cloned()
             .ok_or_else(|| format!("unknown account '{account_id}'"))?;
-        if !acct.paper && acct.badge != "SIM" {
+        // Lines' own paper accounts only. A broker's Sim account trades through its venue's
+        // core, which this provider doesn't reach; routing agent orders to a broker (Sim
+        // included) is the owner's call, so it is refused here, never sent to the paper core
+        // where it would fail after reporting "submitted".
+        if !acct.paper || acct.venue.is_some() {
             return Err(format!(
-                "account '{account_id}' ({}) is not paper/sim; live agent acting is disabled in M2",
+                "account '{account_id}' ({}) is not a Lines paper account; agents act on paper \
+                 accounts only",
                 acct.badge
             ));
         }
@@ -1463,7 +1482,10 @@ impl AgentRuntime {
             cache: trading.cache.clone(),
         });
         let order_gate = Arc::new(OrderApprovalGate::require_approval());
-        let audit = crate::data_dir::root()
+        // Unit tests never write the user's data folder.
+        let audit = (!cfg!(test))
+            .then(crate::data_dir::root)
+            .flatten()
             .and_then(|dir| AuditLog::open(default_audit_path(&dir)).ok())
             .map(Arc::new)
             .unwrap_or_else(|| Arc::new(AuditLog::noop()));
@@ -1501,8 +1523,14 @@ impl AgentRuntime {
         self.gate.active_clients()
     }
 
+    /// The oldest connection waiting for the user, its access as it is now: Agent paper
+    /// trading can be turned on or off while the card is open, and approving grants what is
+    /// in force then.
     pub fn pending_approval(&self) -> Option<PendingConnection> {
-        self.gate.current_pending()
+        self.gate.current_pending().map(|mut p| {
+            p.scope = lines_agent::access_scope(self.paper_acting.load(Ordering::Relaxed));
+            p
+        })
     }
 
     pub fn decide_approval(&self, id: u64, allow: bool) -> bool {
@@ -2412,5 +2440,157 @@ mod tests {
         assert!(c.indicators[1].unavailable.is_some());
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains("HP"), "{json}");
+    }
+
+    /// One paper account and ES's book at 6000.00, on a manual clock.
+    fn paper_with_es_at_6000() -> (Trading, ContractKey) {
+        use lines_core::{Qty, UtcMillis};
+        use lines_trading::{AccountConfig, MarketInput};
+        let es = monthly(catalog::ES, 2026, 12);
+        let mut setup = crate::trading::TradingSetup::manual();
+        setup.accounts = Some(vec![AccountConfig::paper("paper", 500_000)]);
+        let base = lines_feed::FeedConfig::new(lines_feed::Source::Replay {
+            path: "unused.lfr".into(),
+            speed: 0.0,
+            stop_at: None,
+        });
+        let t = Trading::start(setup, FeedRegistry::new(), base);
+        let t0 = UtcMillis::parse_iso("2026-11-10T15:00:00Z").unwrap().0;
+        let book = |side, price| MarketInput::Book {
+            side,
+            price: Price(price),
+            qty: Qty(50),
+        };
+        t.handle().market(
+            es,
+            vec![
+                MarketInput::BookClear,
+                book(BookSide::Bid, 599_975),
+                book(BookSide::Ask, 600_000),
+                MarketInput::Trade {
+                    time: UtcMillis(t0),
+                    price: Price(600_000),
+                    qty: Qty(1),
+                },
+            ],
+        );
+        t.settle();
+        (t, es)
+    }
+
+    /// `get_positions` gives the price the open P&L was taken at, not a timestamp, and no
+    /// made-up realised P&L.
+    #[test]
+    fn positions_report_their_mark_price() {
+        use lines_core::{Qty, UtcMillis};
+        use lines_trading::MarketInput;
+        let (t, es) = paper_with_es_at_6000();
+        t.submit(
+            TradeSource::Dom,
+            std::time::Instant::now(),
+            TradeCommand::PlaceOrder(OrderSpec {
+                account: AccountId::new("paper"),
+                contract: es,
+                side: Side::Buy,
+                qty: Qty(1),
+                kind: OrderKind::Market,
+            }),
+        );
+        t.settle();
+        // The market moves up 2 points: the mark follows.
+        let t1 = UtcMillis::parse_iso("2026-11-10T15:00:05Z").unwrap().0;
+        t.handle().market(
+            es,
+            vec![MarketInput::Trade {
+                time: UtcMillis(t1),
+                price: Price(600_200),
+                qty: Qty(1),
+            }],
+        );
+        t.settle();
+        let reader = AppReadProvider::new(
+            t.account_list(),
+            t.cache.clone(),
+            FeedRegistry::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(RwLock::new(WorkspaceSummary::default())),
+        );
+        let (positions, _) = reader.positions(Some("paper"), 10);
+        assert_eq!(positions.len(), 1, "{positions:?}");
+        let p = &positions[0];
+        assert_eq!(p.mark_price.as_deref(), Some("6002.00"), "{p:?}");
+        assert_eq!(p.realised_pnl, None);
+        assert_eq!(p.unrealised_pnl.as_deref(), Some("100.00"), "{p:?}");
+    }
+
+    /// Agents act on Lines' paper accounts only: a broker's Sim account is refused at the
+    /// card, never sent to the paper core (which doesn't hold it).
+    #[test]
+    fn a_broker_sim_account_is_refused_for_agent_actions() {
+        let (t, _) = paper_with_es_at_6000();
+        let mut sim = AccountInfo::paper(AccountId::new("SIM-FAKE-1"), "Sim".into(), None);
+        sim.paper = false;
+        sim.venue = Some(0);
+        sim.badge = "SIM";
+        t.account_list()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sim);
+        let actions = AppActionProvider {
+            paper_acting: Arc::new(AtomicBool::new(true)),
+            accounts: t.account_list(),
+            feeds: FeedRegistry::new(),
+            trading_handle: t.handle().clone(),
+            allowed_products: Arc::new(RwLock::new(Vec::new())),
+            cache: t.cache.clone(),
+        };
+        let on = |account: &str| ActionProposal::Flatten {
+            account: account.into(),
+            symbol: None,
+        };
+        let err = actions.prepare_action(on("SIM-FAKE-1")).unwrap_err();
+        assert!(err.contains("paper accounts only"), "{err}");
+        assert!(actions.execute_action(&on("SIM-FAKE-1")).is_err());
+        // Paper still passes the account check.
+        assert!(actions.prepare_action(on("paper")).is_ok());
+    }
+
+    /// The connection card's Access line is what an approval grants now: Agent paper trading
+    /// turned on or off while the card is open changes it.
+    #[test]
+    fn the_connection_card_says_what_approving_grants_now() {
+        let (t, _) = paper_with_es_at_6000();
+        let agent = AgentRuntime::new(&t, FeedRegistry::new(), None, None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let gate = agent.gate.clone();
+            let waiting = tokio::spawn(async move {
+                gate.request(
+                    &PeerInfo { pid: Some(5) },
+                    std::time::Duration::from_secs(60),
+                )
+                .await
+            });
+            tokio::task::yield_now().await;
+            let scope = || {
+                agent
+                    .pending_approval()
+                    .expect("a pending connection")
+                    .scope
+            };
+            assert_eq!(scope(), lines_agent::access_scope(false));
+            agent.set_paper_acting(true);
+            assert_eq!(scope(), lines_agent::access_scope(true));
+            assert_ne!(
+                lines_agent::access_scope(true),
+                lines_agent::access_scope(false)
+            );
+            agent.set_paper_acting(false);
+            assert_eq!(scope(), lines_agent::access_scope(false));
+            waiting.abort();
+        });
     }
 }
