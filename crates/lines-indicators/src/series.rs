@@ -122,7 +122,7 @@ impl DeltaSums {
             std::cmp::Ordering::Less => (0, v),
             std::cmp::Ordering::Equal => (0, 0),
         };
-        let d = buy - sell;
+        let d = buy.saturating_sub(sell);
         DeltaSums {
             buy,
             sell,

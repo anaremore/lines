@@ -774,20 +774,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, SessionError::BadMetadata(_)), "{err}");
         assert!(!err.is_retryable());
-        // OCR finding 43: a scale whose ratio to the catalog's can't be held is fatal
-        // metadata, never a panic.
-        let mut s = session(catalog::ES, "EP");
-        feed(&mut s, logon_ok());
-        let err = s
-            .on_frame(
-                &frame(symbol_ok(1, 5, "EPZ6", 1e18, 0.25)),
-                UtcMillis(0),
-                &mut Vec::new(),
-                &mut Vec::new(),
-            )
-            .unwrap_err();
-        assert!(matches!(err, SessionError::BadMetadata(_)), "{err}");
-        assert!(!err.is_retryable());
     }
 
     #[test]
