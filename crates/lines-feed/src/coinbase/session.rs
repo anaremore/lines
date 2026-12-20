@@ -13,8 +13,8 @@
 //! 2. **Trades** (`/products/{id}/trades`, newest first, paged back with `after=`) until they
 //!    reach `cutoff`. They rebuild the forming bar exactly, delivered as a closed snapshot:
 //!    with `t_n` the newest REST trade time, the bars (one per bucket: paging can end after
-//!    the next bar began) hold every REST trade in `[cutoff, t_n)` and `as_of = t_n - 1 ms` (REST holds *every* trade up to its newest, so
-//!    the snapshot is closed; trades sharing `t_n` may still be arriving and are sent as
+//!    the next bar began) hold every REST trade in `[cutoff, t_n)` and `as_of = t_n - 1 ms`
+//!    (REST holds *every* trade up to its newest, so the snapshot is closed; trades sharing `t_n` may still be arriving and are sent as
 //!    trades). As a snapshot it replaces whatever the store had for that bar, so a reconnect
 //!    inside the same minute never counts the bar's earlier trades twice.
 //! 3. **Websocket** matches stream from subscription. REST and websocket trades overlap; they
@@ -80,6 +80,15 @@ fn valid_trades(trades: Vec<RestTrade>) -> (Vec<RestTrade>, u64) {
         .collect();
     let bad = (n - ok.len()) as u64;
     (ok, bad)
+}
+
+/// Trades missing from `from` to `to`, at least 1 ms wide: Coinbase repeats timestamps, and a
+/// zero-width gap would be ignored (VWAP, the store's coverage).
+fn missing(from: UtcMillis, to: UtcMillis) -> MarketEvent {
+    MarketEvent::HistoryGap {
+        from,
+        to: to.max(UtcMillis(from.0.saturating_add(1))),
+    }
 }
 
 /// Trade ids `lo..=hi` that neither REST nor the websocket delivered.
@@ -376,10 +385,7 @@ impl CoinbaseSession {
         if hi - lo >= MAX_HOLE {
             tracing::warn!("trades {lo}..={hi}: too many to fetch; reporting a gap");
             match span.1 {
-                Some(to) => events.push(MarketEvent::HistoryGap {
-                    from: when,
-                    to: to.max(when),
-                }),
+                Some(to) => events.push(missing(when, to)),
                 None => self.open_gap = Some(self.open_gap.map_or(when, |g| g.min(when))),
             }
             return;
@@ -467,12 +473,13 @@ impl CoinbaseSession {
                 ) {
                     (Some(time), Some(price), Some(qty)) => {
                         self.last_ws_time = time;
-                        // A hole too wide to fetch ends at this trade.
+                        // A hole too wide to fetch ends at this trade, and so does a hole a
+                        // heartbeat revealed (its gap, if it's never filled, ends here).
                         if let Some(from) = self.open_gap.take() {
-                            events.push(MarketEvent::HistoryGap {
-                                from,
-                                to: time.max(from),
-                            });
+                            events.push(missing(from, time));
+                        }
+                        for h in self.holes.iter_mut().filter(|h| h.until.is_none()) {
+                            h.until = Some(time);
                         }
                         events.push(MarketEvent::Trade {
                             time,
@@ -713,7 +720,7 @@ impl CoinbaseSession {
         Ok(())
     }
 
-    /// The forming bar from REST trades, as a closed snapshot (module docs, step 2). Trades at
+    /// The forming bar (and any bar begun while paging) from REST trades, as a closed snapshot (module docs, step 2). Trades at
     /// the newest REST millisecond follow as trades, minus those the websocket already sent.
     fn emit_forming_bar(&mut self, events: &mut Vec<MarketEvent>) {
         let mut trades = std::mem::take(&mut self.forming);
@@ -825,13 +832,11 @@ impl CoinbaseSession {
                 h.lo,
                 h.hi
             );
+            // A split hole's pieces keep its whole span: a piece's own ends aren't known.
             match h.until {
-                // At least 1 ms wide: a zero-width gap would be ignored (VWAP, coverage).
-                Some(to) => events.push(MarketEvent::HistoryGap {
-                    from: h.when,
-                    to: to.max(UtcMillis(h.when.0.saturating_add(1))),
-                }),
-                // Its end is the next trade (or the connection's end), as for a wide hole.
+                Some(to) => events.push(missing(h.when, to)),
+                // No trade since the heartbeat that revealed it: its end is the next trade
+                // (or the connection's end), as for a wide hole.
                 None => {
                     self.open_gap = Some(self.open_gap.map_or(h.when, |g| g.min(h.when)));
                 }
@@ -867,10 +872,7 @@ impl ProviderSession for CoinbaseSession {
     /// connection's end.
     fn on_end(&mut self, now: UtcMillis, events: &mut Vec<MarketEvent>) {
         if let Some(from) = self.open_gap.take() {
-            events.push(MarketEvent::HistoryGap {
-                from,
-                to: now.max(from),
-            });
+            events.push(missing(from, now));
         }
     }
 
@@ -1368,7 +1370,35 @@ mod tests {
         let t = iso("2026-11-06T14:05:31Z");
         assert_eq!(gaps, [(t, UtcMillis(t.0 + 1))]);
 
-        // A heartbeat's hole has no known end: the gap runs to the next trade.
+        // A heartbeat's hole ends at the next trade, even one that comes while it's retried.
+        let mut s = live();
+        feed(
+            &mut s,
+            Frame::text(r#"{"type":"heartbeat","last_trade_id":101}"#),
+        );
+        let ev = text(
+            &mut s,
+            r#"{"type":"match","trade_id":102,"size":"1","price":"1","time":"2026-11-06T14:05:40Z"}"#,
+        );
+        assert!(matches!(ev[..], [MarketEvent::Trade { .. }]), "{ev:?}");
+        let mut gaps = Vec::new();
+        for _ in 0..2 * MAX_FILL_ATTEMPTS {
+            if s.queue.is_empty() && s.keepalive(UtcMillis(0)).is_none() {
+                break;
+            }
+            let f = reply(&s, "[]");
+            gaps.extend(feed(&mut s, f).0.into_iter().filter_map(|e| match e {
+                MarketEvent::HistoryGap { from, to } => Some((from, to)),
+                _ => None,
+            }));
+        }
+        assert_eq!(
+            gaps,
+            [(iso("2026-11-06T14:05:31Z"), iso("2026-11-06T14:05:40Z"))]
+        );
+        assert!(s.holes.is_empty() && s.open_gap.is_none());
+
+        // With no trade yet when it dies: the gap runs to the next trade.
         let mut s = live();
         feed(
             &mut s,
@@ -1389,13 +1419,15 @@ mod tests {
         assert!(s.holes.is_empty());
         let ev = text(
             &mut s,
-            r#"{"type":"match","trade_id":102,"size":"1","price":"1","time":"2026-11-06T14:05:40Z"}"#,
+            r#"{"type":"match","trade_id":102,"size":"1","price":"1","time":"2026-11-06T14:05:31Z"}"#,
         );
+        // In the same millisecond as the trade before it: still 1 ms wide.
+        let t = iso("2026-11-06T14:05:31Z");
         assert_eq!(
             ev[0],
             MarketEvent::HistoryGap {
-                from: iso("2026-11-06T14:05:31Z"),
-                to: iso("2026-11-06T14:05:40Z"),
+                from: t,
+                to: UtcMillis(t.0 + 1),
             }
         );
     }
