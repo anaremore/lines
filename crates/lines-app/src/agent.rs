@@ -2524,6 +2524,39 @@ mod tests {
         assert_eq!(p.unrealised_pnl.as_deref(), Some("100.00"), "{p:?}");
     }
 
+    /// Before a trade prices the position there is no mark and no open P&L (the core's is a
+    /// placeholder zero then), never "0.00".
+    #[test]
+    fn an_unpriced_position_reports_no_pnl() {
+        let es = monthly(catalog::ES, 2026, 12);
+        let pos = lines_trading::PositionView {
+            account: AccountId::new("paper"),
+            contract: es,
+            qty: 1,
+            avg_price: Some(600_000.0),
+            unrealised: Money::ZERO,
+            marked_at: None,
+        };
+        let cache = Arc::new(TradeCache::for_test(vec![lines_trading::Event::Position(
+            pos,
+        )]));
+        let reader = AppReadProvider::new(
+            Arc::new(RwLock::new(Vec::new())),
+            cache,
+            FeedRegistry::new(),
+            Arc::new(RwLock::new(None)),
+            Arc::new(RwLock::new(WorkspaceSummary::default())),
+        );
+        let (positions, _) = reader.positions(Some("paper"), 10);
+        assert_eq!(positions.len(), 1, "{positions:?}");
+        let p = &positions[0];
+        assert_eq!(p.avg_price.as_deref(), Some("6000.00"));
+        assert_eq!(
+            (p.mark_price.as_deref(), p.unrealised_pnl.as_deref()),
+            (None, None)
+        );
+    }
+
     /// Agents act on Lines' paper accounts only: a broker's Sim account is refused at the
     /// card, never sent to the paper core (which doesn't hold it).
     #[test]
@@ -2533,10 +2566,14 @@ mod tests {
         let mut sim = AccountInfo::paper(AccountId::new("SIM-FAKE-1"), "Sim".into(), None);
         sim.venue = Some(0);
         sim.badge = "SIM";
+        // A broker's Sim account as venues list it (the old exemption let it through).
+        let mut sim2 = sim.clone();
+        sim2.id = AccountId::new("SIM-FAKE-2");
+        sim2.paper = false;
         t.account_list()
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .push(sim);
+            .extend([sim, sim2]);
         let actions = AppActionProvider {
             paper_acting: Arc::new(AtomicBool::new(true)),
             accounts: t.account_list(),
@@ -2549,8 +2586,10 @@ mod tests {
             account: account.into(),
             symbol: None,
         };
-        let err = actions.prepare_action(on("SIM-FAKE-1")).unwrap_err();
-        assert!(err.contains("paper accounts only"), "{err}");
+        for id in ["SIM-FAKE-1", "SIM-FAKE-2"] {
+            let err = actions.prepare_action(on(id)).unwrap_err();
+            assert!(err.contains("paper accounts only"), "{err}");
+        }
         let err = actions.execute_action(&on("SIM-FAKE-1")).unwrap_err();
         assert!(err.contains("paper accounts only"), "{err}");
         // Paper still passes the account check.
