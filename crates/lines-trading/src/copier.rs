@@ -496,6 +496,10 @@ impl CopierEngine {
                         self.outside.remove(&key);
                     }
                 }
+                if lines.is_some() {
+                    // Explained: an earlier move with no fill isn't an outside fill's base now.
+                    self.unexplained.remove(&key);
+                }
                 if lines.is_some() || outside {
                     self.leader_moved(&p.account, p.contract, lines);
                 } else if moved && self.is_leader(&p.account) && !self.outside.contains_key(&key) {

@@ -541,6 +541,40 @@ fn an_old_outside_wait_never_syncs_a_later_move() {
     assert!(r.engine.take_actions().is_empty());
 }
 
+/// A move with no fill waiting, then a Lines fill explaining it: a later outside fill waits
+/// from the position now, not the move's old start (leader 2, snapshot 1, Lines fill, outside
+/// sell 1, its snapshot 0: followers end flat).
+#[test]
+fn a_lines_fill_explains_an_earlier_move() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    let (now, date) = (r.now(), r.date);
+    // A move seen first with no fill (a snapshot), then a Lines fill's own events.
+    r.engine.on_event(now, date, &leader_position(1));
+    r.engine.on_event(
+        now,
+        date,
+        &Event::Fill(FillEvent {
+            order: OrderId(999),
+            ..match outside_fill(Side::Sell, 1, now) {
+                Event::Fill(f) => f,
+                _ => unreachable!(),
+            }
+        }),
+    );
+    r.engine.on_event(now, date, &leader_position(1));
+    r.engine.on_event(
+        UtcMillis(now.0 + 1),
+        date,
+        &outside_fill(Side::Sell, 1, now),
+    );
+    r.engine
+        .on_event(UtcMillis(now.0 + 500), date, &leader_position(0));
+    r.pump();
+    r.wait();
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 0));
+}
+
 /// A Lines fill between an outside fill and its snapshot doesn't drop the outside one's wait:
 /// leader 2, outside sell 1, a Lines sell 1 (position 1), then the snapshot (0).
 #[test]
