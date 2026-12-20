@@ -95,6 +95,9 @@ pub struct ContractDrift {
     /// The follower's (after its product map).
     pub follower: ContractKey,
     pub view: DriftView,
+    /// What Match leader would send there: the drift at the size in force now (`view`'s is
+    /// at the open copies' locked size).
+    pub matched: Drift,
     /// The size the follower's open copies there were made at (a tier's lock).
     pub locked: Option<MemberSize>,
     /// Copies working or unanswered there: Match leader waits.
@@ -619,6 +622,10 @@ impl Host {
                     leader: c,
                     follower,
                     view,
+                    matched: self
+                        .engine
+                        .match_drift(&g.name, f, c)
+                        .unwrap_or(Drift::Unknown),
                     locked: self.engine.locked_size(&g.name, f, c),
                     busy: self.engine.copies_working(&g.name, f, c),
                 })

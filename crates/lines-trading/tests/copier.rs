@@ -17,8 +17,9 @@ use lines_trading::group::{
 use lines_trading::rules::{DrawdownMode, RulePreset, TrailingDrawdown};
 use lines_trading::{
     AccountConfig, AccountId, Broker, BrokerCaps, BrokerEvent, BrokerRequest, BrokerSnapshot,
-    Command, CopierPermissions, CopyGroupId, Event, FillModel, MarketInput, Money, OrderId,
-    OrderKind, OrderSpec, PaperBroker, PaperConfig, RejectCode, Side, Source, TradingCore,
+    Command, CopierPermissions, CopyGroupId, Event, FillEvent, FillModel, MarketInput, Money,
+    OrderId, OrderKind, OrderSpec, PaperBroker, PaperConfig, PositionView, RejectCode, Side,
+    Source, TradingCore,
 };
 
 const LAT: i64 = 20;
@@ -347,6 +348,141 @@ fn a_contract_map_copies_micros() {
     assert_eq!(r.pos("g", nq()), -1);
     r.leader_market(Side::Buy, 1);
     assert_eq!(r.pos("f", mnq()), 0);
+}
+
+/// Drift shows the open copies' locked size; `match_drift` the size Match leader sends at
+/// (the size in force now), so a label naming the order can read it: leader 4, follower 3
+/// locked at 1:1, the ratio now 1:2 → drift +1, Match leader sells 1.
+#[test]
+fn match_drift_is_the_order_match_leader_sends() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 4);
+    assert_eq!(r.pos("f", nq()), 4);
+    r.core.submit(
+        r.now(),
+        Source::Dom,
+        Instant::now(),
+        Command::PlaceOrder(OrderSpec {
+            account: id("f"),
+            contract: nq(),
+            side: Side::Sell,
+            qty: Qty(1),
+            kind: OrderKind::Market,
+        }),
+    );
+    r.pump();
+    r.wait();
+    assert_eq!(r.pos("f", nq()), 3);
+    r.engine
+        .set_groups(&[copy_group(&[("f", MemberSize { num: 1, den: 2 })])]);
+    assert_eq!(
+        r.engine.drift("Copy", &id("f"), nq()).unwrap().drift,
+        Drift::Exact(1)
+    );
+    assert_eq!(
+        r.engine.match_drift("Copy", &id("f"), nq()).unwrap(),
+        Drift::Exact(-1)
+    );
+    let before = r.log.len();
+    r.engine.match_leader("Copy", &id("f"), nq()).unwrap();
+    r.pump();
+    r.wait();
+    assert_eq!(
+        r.log[before..]
+            .iter()
+            .filter_map(|a| match &a.kind {
+                ActionKind::Place(s) => Some((s.side, s.qty.0)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![(Side::Sell, 1)]
+    );
+    assert_eq!(r.pos("f", nq()), 2);
+}
+
+/// The leader's own fill and position, as a venue reports a fill made outside Lines.
+fn outside_fill(side: Side, qty: i64, at: UtcMillis) -> Event {
+    Event::Fill(FillEvent {
+        account: id("l"),
+        order: lines_trading::core::EXTERNAL_ORDER,
+        contract: nq(),
+        side,
+        price: px(21_000.0),
+        qty: Qty(qty),
+        fee: Money::ZERO,
+        realised: Money::ZERO,
+        trade_id: format!("ext-{}", at.0),
+        reconciled: false,
+        at,
+    })
+}
+
+fn leader_position(qty: i64) -> Event {
+    Event::Position(PositionView {
+        account: id("l"),
+        contract: nq(),
+        qty,
+        avg_price: None,
+        unrealised: Money::ZERO,
+        marked_at: None,
+    })
+}
+
+fn sells_sent(actions: &[CopierAction]) -> Vec<(AccountId, i64)> {
+    actions
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActionKind::Place(s) if s.side == Side::Sell => Some((a.follower.clone(), s.qty.0)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A close made in the broker's own software: its fill can come before the snapshot that
+/// moves the leader's position, with position events still showing the old one between
+/// (each market batch). The followers are closed when the position moves, once.
+#[test]
+fn an_outside_close_is_copied_when_its_position_comes_late() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (2, 2));
+    let (now, date) = (r.now(), r.date);
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 2, now));
+    r.engine.on_event(now, date, &leader_position(2));
+    r.engine
+        .on_event(UtcMillis(now.0 + 1), date, &leader_position(2));
+    assert!(sells_sent(&r.engine.take_actions()).is_empty());
+    r.engine
+        .on_event(UtcMillis(now.0 + 500), date, &leader_position(0));
+    assert_eq!(
+        sells_sent(&r.engine.take_actions()),
+        vec![(id("f"), 2), (id("g"), 2)]
+    );
+    // Later position events send nothing more.
+    r.engine
+        .on_event(UtcMillis(now.0 + 600), date, &leader_position(0));
+    assert!(r.engine.take_actions().is_empty());
+}
+
+/// The snapshot can also come first: the fill then syncs at once, and the position events
+/// after it send nothing more.
+#[test]
+fn an_outside_close_after_its_position_is_copied_once() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    let (now, date) = (r.now(), r.date);
+    r.engine.on_event(now, date, &leader_position(0));
+    assert!(r.engine.take_actions().is_empty(), "no fill yet");
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 2, now));
+    let mut sent = r.engine.take_actions();
+    for dt in [1, 500, 20_000] {
+        r.engine
+            .on_event(UtcMillis(now.0 + dt), date, &leader_position(0));
+        sent.extend(r.engine.take_actions());
+    }
+    assert_eq!(sells_sent(&sent), vec![(id("f"), 2), (id("g"), 2)]);
 }
 
 /// Drift shows a follower out of line, with the copy's failure; Match leader closes it
@@ -1097,6 +1233,68 @@ fn working_group() -> AccountGroup {
     g.members = vec![id("l"), id("f")];
     g.copy = Some(CopyMode::WorkingOrders);
     g
+}
+
+/// A group change that leaves a mirror unfollowable (renamed, switched to fills, the follower
+/// removed, the leader cleared) cancels it: it is never left working unlinked, to fill into a
+/// position the leader never had.
+#[test]
+fn a_group_change_cancels_the_mirrors_it_leaves() {
+    let changes: [(&str, fn(&mut AccountGroup)); 4] = [
+        ("renamed", |g| g.name = "Copy 2".into()),
+        ("fills", |g| g.copy = Some(CopyMode::Fills)),
+        ("removed", |g| g.members = vec![id("l"), id("g")]),
+        ("no leader", |g| g.leader = None),
+    ];
+    for (what, change) in changes {
+        let mut r = Rig::new(working_group());
+        r.leader(
+            Side::Buy,
+            1,
+            OrderKind::Limit {
+                price: px(20_990.0),
+            },
+        );
+        r.wait();
+        assert_eq!(r.core.open_orders(&id("f")).count(), 1, "{what}: mirrored");
+        let mut g = working_group();
+        change(&mut g);
+        r.engine.set_groups(&[g]);
+        r.pump();
+        r.wait();
+        assert_eq!(r.core.open_orders(&id("f")).count(), 0, "{what}: canceled");
+    }
+}
+
+/// The same while the mirror's place is still unanswered: it is canceled when its answer
+/// names the order.
+#[test]
+fn a_group_change_cancels_an_unanswered_mirror() {
+    let mut r = Rig::new(working_group());
+    r.submit(Command::PlaceOrder(OrderSpec {
+        account: id("l"),
+        contract: nq(),
+        side: Side::Buy,
+        qty: Qty(1),
+        kind: OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    }));
+    r.feed();
+    let actions = r.engine.take_actions();
+    assert_eq!(actions.len(), 1, "the mirror's place");
+    for a in &actions {
+        let cid = r
+            .core
+            .submit(r.now(), a.source(), Instant::now(), a.command());
+        r.engine.sent(a.origin, cid);
+    }
+    let mut g = working_group();
+    g.copy = Some(CopyMode::Fills);
+    r.engine.set_groups(&[g]);
+    r.pump();
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 0);
 }
 
 /// A leader's order grown while the follower's entries are paused: the mirror can't follow,

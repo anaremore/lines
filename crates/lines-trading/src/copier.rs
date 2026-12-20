@@ -197,6 +197,22 @@ struct InFlight {
     leader_order: Option<OrderId>,
 }
 
+/// A leader fill not yet followed by its position event.
+#[derive(Clone, Debug)]
+struct Filled {
+    /// The newest fill's order (`None`: a fill made outside Lines).
+    order: Option<OrderId>,
+    /// The leader's position when that fill came (an outside fill's position comes later,
+    /// with the broker's snapshot).
+    qty: i64,
+    at: UtcMillis,
+}
+
+/// How long an outside fill waits for the leader's position to move from what it was at the
+/// fill: the broker's snapshot that carries the fill can come after position events still
+/// showing the old position (the app rebuilds a venue's positions every 500 ms).
+pub const EXTERNAL_FILL_WAIT_MS: i64 = 10_000;
+
 /// The copier (module docs).
 pub struct CopierEngine {
     ids: BTreeMap<String, CopyGroupId>,
@@ -216,11 +232,13 @@ pub struct CopierEngine {
     /// Each account's latest account event and the trade date it came on (throttles are
     /// judged again from it on a new date and when a group's policy changes).
     views: BTreeMap<AccountId, (CivilDate, AccountView)>,
-    /// Leader (account, contract)s that filled since their last position event, with the
-    /// newest fill's order (`None`: a fill made outside Lines).
-    filled: BTreeMap<(AccountId, ContractKey), Option<OrderId>>,
+    /// Leader (account, contract)s that filled since their last position event.
+    filled: BTreeMap<(AccountId, ContractKey), Filled>,
     next_origin: u64,
     in_flight: BTreeMap<OriginId, InFlight>,
+    /// Mirror places in flight whose group changed so they can't be followed: canceled when
+    /// their answer names the order.
+    orphans: BTreeSet<OriginId>,
     commands: BTreeMap<CommandId, OriginId>,
     actions: Vec<CopierAction>,
     records: Vec<OriginRecord>,
@@ -249,6 +267,7 @@ impl CopierEngine {
             filled: BTreeMap::new(),
             next_origin: first_origin,
             in_flight: BTreeMap::new(),
+            orphans: BTreeSet::new(),
             commands: BTreeMap::new(),
             actions: Vec::new(),
             records: Vec::new(),
@@ -262,7 +281,7 @@ impl CopierEngine {
     /// The groups as the core publishes them (`Event::Groups` does this too). A group keeps
     /// its [`CopyGroupId`] for the run, by name ignoring case.
     pub fn set_groups(&mut self, groups: &[AccountGroup]) {
-        self.groups.clear();
+        let old = std::mem::take(&mut self.groups);
         for g in groups {
             if g.copy_leader().is_none() {
                 continue;
@@ -275,6 +294,7 @@ impl CopierEngine {
             });
             self.groups.insert(id, g.clone());
         }
+        self.end_stale_mirrors(&old);
         let groups = &self.groups;
         self.followers.retain(|(id, f), _| {
             groups
@@ -311,6 +331,69 @@ impl CopierEngine {
                 .collect();
             for (on, v) in views {
                 self.throttles(&v, date, on == date);
+            }
+        }
+    }
+
+    /// Mirrors the changed groups can no longer follow (the group gone or renamed, the follower
+    /// removed, the leader changed, or working orders switched off) are canceled, never left
+    /// working unlinked; one whose place is still unanswered is canceled when it is.
+    fn end_stale_mirrors(&mut self, old: &BTreeMap<CopyGroupId, AccountGroup>) {
+        let mut stale: Vec<(CopyGroupId, AccountId, OrderId)> = Vec::new();
+        for ((id, f), st) in &self.followers {
+            let Some(was) = old.get(id) else {
+                continue;
+            };
+            let follows = self.groups.get(id).is_some_and(|g| {
+                g.copy.unwrap_or_default() == CopyMode::WorkingOrders
+                    && g.copy_leader() == was.copy_leader()
+                    && g.followers().any(|x| x == f)
+            });
+            if !follows {
+                stale.extend(st.links.keys().map(|lo| (*id, f.clone(), *lo)));
+            }
+        }
+        for (id, follower, lo) in stale {
+            let g = &old[&id];
+            let key = (id, follower.clone());
+            let Some(link) = self
+                .followers
+                .get_mut(&key)
+                .and_then(|f| f.links.remove(&lo))
+            else {
+                continue;
+            };
+            if link.done {
+                continue;
+            }
+            let cause = LeaderCause {
+                account: g.copy_leader().cloned().unwrap_or_else(|| follower.clone()),
+                fill: None,
+                order: Some(lo),
+            };
+            match link.follower_order {
+                Some(order) => {
+                    let name = g.name.clone();
+                    self.emit(
+                        id,
+                        &name,
+                        &follower,
+                        cause,
+                        ActionKind::Cancel { order },
+                        None,
+                    );
+                }
+                None => {
+                    for (origin, x) in &self.in_flight {
+                        if x.group == id
+                            && x.follower == follower
+                            && x.leader_order == Some(lo)
+                            && x.place.is_some()
+                        {
+                            self.orphans.insert(*origin);
+                        }
+                    }
+                }
             }
         }
     }
@@ -358,7 +441,21 @@ impl CopierEngine {
             Event::Fill(f) => {
                 if self.is_leader(&f.account) {
                     let order = (f.order != crate::core::EXTERNAL_ORDER).then_some(f.order);
-                    self.filled.insert((f.account.clone(), f.contract), order);
+                    let key = (f.account.clone(), f.contract);
+                    let qty = self.positions.get(&key).copied().unwrap_or(0);
+                    self.filled.insert(
+                        key,
+                        Filled {
+                            order,
+                            qty,
+                            at: now,
+                        },
+                    );
+                    if order.is_none() {
+                        // The snapshot may already hold it: sync now (cumulative, so a
+                        // position not moved yet sends nothing) and again when it moves.
+                        self.leader_moved(&f.account, f.contract, None);
+                    }
                 }
             }
             Event::Position(p) => {
@@ -366,8 +463,15 @@ impl CopierEngine {
                 self.positions
                     .insert((p.account.clone(), p.contract), p.qty);
                 let key = (p.account.clone(), p.contract);
-                if let Some(order) = self.filled.remove(&key) {
-                    self.leader_moved(&p.account, p.contract, order);
+                if let Some(fill) = self.filled.remove(&key) {
+                    // A Lines order's fill comes with its position event. An outside fill
+                    // synced when it came; its position can come after events still showing
+                    // the old one, so it waits for the position to move (until the wait ends).
+                    if fill.order.is_some() || p.qty != fill.qty {
+                        self.leader_moved(&p.account, p.contract, fill.order);
+                    } else if now.0.saturating_sub(fill.at.0) < EXTERNAL_FILL_WAIT_MS {
+                        self.filled.insert(key, fill);
+                    }
                 }
                 self.settle(&p.account);
             }
@@ -514,6 +618,37 @@ impl CopierEngine {
         })
     }
 
+    /// The drift "Match leader" would close on the leader's `contract`: at the size in force
+    /// now, not the open copies' locked size [`CopierEngine::drift`] shows (a label naming
+    /// the order reads this one).
+    pub fn match_drift(
+        &self,
+        group: &str,
+        follower: &AccountId,
+        contract: ContractKey,
+    ) -> Result<Drift, Reject> {
+        let id = self.group_id(group)?;
+        let g = &self.groups[&id];
+        let f = self.followers.get(&(id, follower.clone())).ok_or_else(|| {
+            Reject::new(
+                RejectCode::UnknownAccount,
+                format!("{follower} doesn't follow {group}"),
+            )
+        })?;
+        let leader = g.copy_leader().expect("copy groups have a leader");
+        let (fc, fp, lp) = Self::contracts(g, follower, contract)?;
+        let size = self
+            .size_now(g, follower, f)
+            .unwrap_or_else(|_| g.size_of(follower));
+        drift::drift(
+            self.known_position(leader, contract),
+            self.known_position(follower, fc),
+            size,
+            &lp,
+            &fp,
+        )
+    }
+
     /// "Match leader": the follower's market orders closing its drift on the leader's
     /// `contract` at the size in force now (the reducing one first when the sign flips). An
     /// opening part is refused while the follower's entries are paused; nothing smaller is
@@ -533,7 +668,7 @@ impl CopierEngine {
                 format!("{follower} doesn't follow {group}"),
             )
         })?;
-        let (fc, fp, lp) = Self::contracts(&g, follower, contract)?;
+        let (fc, _, _) = Self::contracts(&g, follower, contract)?;
         if self.busy(id, follower, fc) {
             // Its answer would count twice: wait until they end.
             return Err(Reject::new(
@@ -547,7 +682,7 @@ impl CopierEngine {
             .size_now(&g, follower, f)
             .unwrap_or_else(|_| g.size_of(follower));
         let held = self.known_position(follower, fc);
-        let d = drift::drift(self.known_position(&leader, contract), held, size, &lp, &fp)?;
+        let d = self.match_drift(group, follower, contract)?;
         let cur = held.unwrap_or(0);
         let orders = drift::match_leader_orders(d, cur, follower, fc)?;
         let (reduce, open) = match d {
@@ -992,7 +1127,30 @@ impl CopierEngine {
             return;
         };
         let key = (x.group, x.follower.clone());
+        let orphan = self.orphans.remove(&origin);
         match result {
+            Ok(ids) if orphan => {
+                self.record(
+                    Some(origin),
+                    &x.group_name,
+                    x.cause.clone(),
+                    &x.follower,
+                    Some(command),
+                    ids.clone(),
+                    CopyResult::Placed,
+                    None,
+                );
+                for oid in ids {
+                    self.emit(
+                        x.group,
+                        &x.group_name,
+                        &x.follower,
+                        x.cause.clone(),
+                        ActionKind::Cancel { order: *oid },
+                        None,
+                    );
+                }
+            }
             Ok(ids) => {
                 if let Some((contract, side, qty)) = x.place {
                     for oid in ids {

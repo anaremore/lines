@@ -300,7 +300,7 @@ pub(crate) fn match_target(v: Option<&FollowerView>) -> Result<ContractKey, &'st
     let mut non_whole = false;
     let mut busy = false;
     for d in &v.drift {
-        match d.view.drift {
+        match d.matched {
             Drift::Exact(0) => {}
             Drift::Exact(_) if d.busy => busy = true,
             Drift::Exact(_) => return Ok(d.leader),
@@ -317,6 +317,35 @@ pub(crate) fn match_target(v: Option<&FollowerView>) -> Result<ContractKey, &'st
     } else {
         "no drift: it matches the leader"
     })
+}
+
+/// Match leader's label: the order it would send on `target` (the drift at the size in force
+/// now, which can differ in size or direction from the drift shown at a locked size).
+pub(crate) fn match_label(
+    v: Option<&FollowerView>,
+    target: Option<&ContractKey>,
+    narrow: bool,
+) -> String {
+    let acting = target.and_then(|c| {
+        v?.drift
+            .iter()
+            .find(|x| x.leader == *c)
+            .and_then(|x| match x.matched {
+                Drift::Exact(n) => Some((
+                    n,
+                    lines_feed::catalog::get(x.follower.product).map_or("", |p| p.symbol),
+                )),
+                _ => None,
+            })
+    });
+    match acting {
+        Some((x, sym)) if !narrow => format!(
+            "Match leader ({}{} {sym} MKT)",
+            if x > 0 { "+" } else { "\u{2212}" },
+            x.unsigned_abs()
+        ),
+        _ => "Match leader".to_owned(),
+    }
 }
 
 /// A whole number with a true minus when negative (`docs/design.md`: never a hyphen).
@@ -1357,27 +1386,7 @@ fn follower(
         )
     } else {
         let target = match_target(v);
-        // The figure and symbol of the contract it would act on (not merely the first drift).
-        let acting = target.as_ref().ok().and_then(|c| {
-            v?.drift
-                .iter()
-                .find(|x| x.leader == *c)
-                .and_then(|x| match x.view.drift {
-                    Drift::Exact(n) => Some((
-                        n,
-                        lines_feed::catalog::get(x.follower.product).map_or("", |p| p.symbol),
-                    )),
-                    _ => None,
-                })
-        });
-        let label = match acting {
-            Some((x, sym)) if !d.narrow => format!(
-                "Match leader ({}{} {sym} MKT)",
-                if x > 0 { "+" } else { "\u{2212}" },
-                x.unsigned_abs()
-            ),
-            _ => "Match leader".to_owned(),
-        };
+        let label = match_label(v, target.as_ref().ok(), d.narrow);
         act(
             format!("copy-match-{n}"),
             label,
@@ -1619,6 +1628,7 @@ mod tests {
                     drift: d,
                     cause: None,
                 },
+                matched: d,
                 locked: None,
                 busy,
             }],
@@ -1844,6 +1854,27 @@ mod tests {
             Err("drift unknown: not connected")
         );
         assert!(match_target(None).is_err());
+    }
+
+    /// The label and the press follow the order Match leader sends (the drift at the size in
+    /// force now), not the drift shown at the open copies' locked size: locked +1, matched
+    /// −1 reads −1; locked 0 with a matched drift can still be pressed.
+    #[test]
+    fn match_leader_names_the_order_it_sends() {
+        let mut v = drifting(Drift::Exact(1), false);
+        v.drift[0].matched = Drift::Exact(-1);
+        let c = match_target(Some(&v)).unwrap();
+        assert_eq!(
+            match_label(Some(&v), Some(&c), false),
+            "Match leader (\u{2212}1 ES MKT)"
+        );
+        assert_eq!(match_label(Some(&v), Some(&c), true), "Match leader");
+        let mut v = drifting(Drift::Exact(0), false);
+        v.drift[0].matched = Drift::Exact(2);
+        assert_eq!(match_target(Some(&v)), Ok(es()));
+        let mut v = drifting(Drift::Exact(2), false);
+        v.drift[0].matched = Drift::Exact(0);
+        assert!(match_target(Some(&v)).is_err());
     }
 
     /// The state line: glyph and words for each state, the cause separate (so narrow drops it
