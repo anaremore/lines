@@ -1912,6 +1912,63 @@ fn filled_bracket(r: &mut Rig, tp: f64, sl: f64) -> (OrderId, OrderId) {
     (ids[1], ids[2])
 }
 
+/// A future's resting limit moved across the market while its session is closed (the daily
+/// halt) fills nothing against the book left from before the close, as a new order then would
+/// be refused; it rests at its new price.
+#[test]
+fn a_moved_limit_never_fills_while_the_market_is_closed() {
+    let mut r = Rig::new(FillModel::TradeThrough);
+    r.book(&[(5999.75, 50)], &[(6000.25, 50)]);
+    let id = r.place(Side::Buy, 1, limit(5999.00));
+    r.wait(LAT);
+    assert_eq!(r.state(id), OrderState::Working);
+    // 22:30 UTC: CME's daily halt.
+    r.t = UtcMillis::parse_iso("2026-11-10T22:30:00Z").unwrap().0;
+    r.cmd(Command::ModifyOrder {
+        account: acct(),
+        order: id,
+        qty: None,
+        price: Some(px(6001.00)),
+        move_bracket: false,
+    })
+    .unwrap();
+    r.wait(LAT);
+    assert!(r.fills(id).is_empty());
+    assert_eq!(r.core.position(&acct(), es()), 0);
+    assert_eq!(r.state(id), OrderState::Working);
+}
+
+/// A target already through the market when the entry fills executes at once, for only what
+/// the bid holds (1 of 2): the stop is left at what is still open (1), never resized after to
+/// the whole entry fill (2), which would leave it able to reverse the position.
+#[test]
+fn a_target_filled_on_activation_leaves_the_stop_at_the_position() {
+    let mut r = Rig::new(FillModel::TradeThrough);
+    r.book(&[(5999.75, 50)], &[(6000.25, 50)]);
+    let ids = r
+        .cmd(Command::PlaceBracket(BracketSpec {
+            entry: OrderSpec {
+                account: acct(),
+                contract: es(),
+                side: Side::Buy,
+                qty: Qty(2),
+                kind: limit(6000.00),
+            },
+            take_profit: Some(px(6001.00)),
+            stop_loss: Some(px(5995.00)),
+        }))
+        .unwrap();
+    r.wait(LAT);
+    // The market jumps past the target (1 on the bid there); a print through the entry fills it.
+    r.book(&[(6001.00, 1)], &[(6001.25, 50)]);
+    r.trade(5999.75, 5);
+    r.wait(LAT);
+    assert_eq!(r.core.position(&acct(), es()), 1, "the target took 1");
+    let sl = r.core.order(ids[2]).unwrap();
+    assert!(sl.is_open());
+    assert_eq!(sl.qty.0 - sl.filled.0, 1, "the stop covers the 1 left");
+}
+
 /// A manual close (a plain sell, not Flatten) leaves no bracket exit working: a later move
 /// through the old stop or target never opens a short.
 #[test]

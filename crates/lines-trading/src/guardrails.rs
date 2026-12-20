@@ -5,7 +5,8 @@
 //!   fills don't count separately; a reversal (long → short in one fill) closes one trade and
 //!   opens the next. Reaching the maximum locks entries until the next trade date.
 //! - **Losing streak → cooldown.** After N losing trades in a row (a trade's P&L: realised
-//!   P&L minus every fee of its fills; a loss is below zero, anything else resets the streak),
+//!   P&L minus every fee of its fills, a reversal's fee split pro rata between the trade it
+//!   closes and the one it opens; a loss is below zero, anything else resets the streak),
 //!   entries wait M minutes. The streak starts again after the cooldown and on a new trade date.
 //! - **Max daily loss** (money): the trade date's P&L (realised + unrealised, fees included)
 //!   reaching `−limit` locks entries until the next trade date. Separate from a prop preset's
@@ -407,14 +408,18 @@ impl GuardrailTracker {
         });
     }
 
-    /// A fill moved the position in `contract` from `before` to `after`; `pnl` is what it
-    /// realised minus its fee. Counts round trips, losing streaks, and locks.
+    /// A fill moved the position in `contract` from `before` to `after`; it realised
+    /// `realised` and cost `fee`. Counts round trips, losing streaks, and locks. A reversal's
+    /// fee is split pro rata between the trade it closes and the one it opens, as the journal
+    /// books it (the opening share rounds down).
+    #[allow(clippy::too_many_arguments)]
     pub fn on_fill(
         &mut self,
         contract: ContractKey,
         before: i64,
         after: i64,
-        pnl: Money,
+        realised: Money,
+        fee: Money,
         now: UtcMillis,
         day_end: UtcMillis,
     ) {
@@ -422,10 +427,22 @@ impl GuardrailTracker {
         let step = RoundTrip::of(before, after);
         if before == 0 {
             if step == RoundTrip::Opens {
-                self.open.push(OpenTrade { contract, pnl });
+                self.open.push(OpenTrade {
+                    contract,
+                    pnl: realised - fee,
+                });
             }
             return;
         }
+        let reversed = step == RoundTrip::Reverses;
+        // The fill's quantity is |after − before|; on a reversal |after| of it opens.
+        let opening_fee = if reversed {
+            let qty = (after - before).unsigned_abs() as i128;
+            Money(fee.0 * after.unsigned_abs() as i128 / qty)
+        } else {
+            Money::ZERO
+        };
+        let pnl = realised - (fee - opening_fee);
         let mut trade = match i {
             Some(i) => self.open.remove(i),
             // A position from before the guardrails knew it (a restart without the tracker):
@@ -436,7 +453,6 @@ impl GuardrailTracker {
             },
         };
         trade.pnl += pnl;
-        let reversed = step == RoundTrip::Reverses;
         if step == RoundTrip::Continues {
             self.open.push(trade);
             return;
@@ -446,7 +462,7 @@ impl GuardrailTracker {
         if reversed {
             self.open.push(OpenTrade {
                 contract,
-                pnl: Money::ZERO,
+                pnl: -opening_fee,
             });
         }
         let lost = trade.pnl < Money::ZERO;

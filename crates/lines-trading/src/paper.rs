@@ -798,8 +798,11 @@ impl PaperBroker {
                     .filter(|p| p.order.parent == Some(o.id))
                     .map(|p| p.order.id)
                     .collect();
-                for x in exits {
-                    let Some(po) = self.orders.get_mut(&x) else {
+                // Every exit is sized first, then the held ones activated: one that executes
+                // at once (a target already through the market) shrinks or ends its sibling,
+                // which must already hold its size, never be resized after to the whole fill.
+                for x in &exits {
+                    let Some(po) = self.orders.get_mut(x) else {
                         continue;
                     };
                     // Never activated yet: its quantity is still the bracket's request.
@@ -812,7 +815,14 @@ impl PaperBroker {
                     po.order.reduce_only = true;
                     let order = po.order.clone();
                     self.out.push(BrokerEvent::Modified { order });
-                    if po.held {
+                }
+                for x in exits {
+                    // Held with something to close (a sibling's fill can hold it again with
+                    // nothing, or end it).
+                    let Some(po) = self.orders.get_mut(&x) else {
+                        continue;
+                    };
+                    if po.held && po.order.remaining().0 > 0 {
                         po.held = false;
                         self.activate(now, x);
                     }
@@ -936,11 +946,12 @@ impl PaperBroker {
                 return;
             }
         }
-        // Moved across the market: it takes what it now crosses (an option only in its session).
+        // Moved across the market: it takes what it now crosses, only in its session (the book
+        // left from before a close is no price anyone can trade; it rests until the open).
         if let OrderKind::Limit { price } = o.kind
             && !held
             && self.marketable(&o, price)
-            && (o.contract.option_key().is_none() || self.market_open(o.contract, now))
+            && self.market_open(o.contract, now)
         {
             self.execute(now, id, Some(price));
         }
