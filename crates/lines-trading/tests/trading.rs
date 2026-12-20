@@ -1965,7 +1965,7 @@ fn a_target_filled_on_activation_leaves_the_stop_at_the_position() {
     r.wait(LAT);
     assert_eq!(r.core.position(&acct(), es()), 1, "the target took 1");
     let sl = r.core.order(ids[2]).unwrap();
-    assert!(sl.is_open());
+    assert_eq!(sl.state, OrderState::Working, "the stop works");
     assert_eq!(sl.qty.0 - sl.filled.0, 1, "the stop covers the 1 left");
 }
 

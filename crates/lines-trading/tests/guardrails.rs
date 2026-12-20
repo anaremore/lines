@@ -202,6 +202,25 @@ fn a_losing_streak_cools_down_then_ends_on_time() {
         .expect("allowed again");
 }
 
+/// Through the core ($2.00 a contract a side): long 1 at 6000.25, then one sell of 2 at
+/// 6000.50 reverses. The closed trade realised $12.50 and pays $2 + $2 (the reversal's
+/// closing share): a winner, so a one-loss cooldown doesn't start.
+#[test]
+fn a_reversal_through_the_core_closes_a_winner() {
+    let mut r = Rig::new(Guardrails {
+        losing_streak: Some(LosingStreak {
+            losses: 1,
+            cooldown_min: 5,
+        }),
+        ..Default::default()
+    });
+    r.market_fill(Side::Buy, 1);
+    r.book_at(6000.50, 6000.75);
+    r.market_fill(Side::Sell, 2);
+    assert_eq!(r.core.position(&acct(), es()), -1);
+    assert!(r.guard_events().is_empty(), "{:?}", r.guard_events());
+}
+
 #[test]
 fn a_lockout_never_blocks_exits() {
     let mut r = Rig::new(Guardrails {
