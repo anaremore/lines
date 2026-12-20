@@ -299,7 +299,9 @@ pub(crate) fn match_target(v: Option<&FollowerView>) -> Result<ContractKey, &'st
     let mut unknown = false;
     let mut non_whole = false;
     let mut busy = false;
+    let mut shown = false;
     for d in &v.drift {
+        shown |= !matches!(d.view.drift, Drift::Exact(0));
         match d.matched {
             Drift::Exact(0) => {}
             Drift::Exact(_) if d.busy => busy = true,
@@ -314,6 +316,9 @@ pub(crate) fn match_target(v: Option<&FollowerView>) -> Result<ContractKey, &'st
         "drift unknown"
     } else if non_whole {
         "the leader's position can't be mirrored exactly at this size"
+    } else if shown {
+        // The drift shown is at the open copies' locked size.
+        "matches the leader at the size in force now"
     } else {
         "no drift: it matches the leader"
     })
@@ -1874,7 +1879,10 @@ mod tests {
         assert_eq!(match_target(Some(&v)), Ok(es()));
         let mut v = drifting(Drift::Exact(2), false);
         v.drift[0].matched = Drift::Exact(0);
-        assert!(match_target(Some(&v)).is_err());
+        assert_eq!(
+            match_target(Some(&v)),
+            Err("matches the leader at the size in force now")
+        );
     }
 
     /// The state line: glyph and words for each state, the cause separate (so narrow drops it

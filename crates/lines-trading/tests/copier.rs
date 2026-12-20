@@ -465,6 +465,60 @@ fn an_outside_close_is_copied_when_its_position_comes_late() {
     assert!(r.engine.take_actions().is_empty());
 }
 
+/// A follower out of line (trimmed by hand to 1 of the leader's 2) is sent nothing at an
+/// outside fill whose position hasn't come yet (a buy to the old position would be a round
+/// trip the leader never made), then closed when it comes.
+#[test]
+fn an_outside_fill_never_syncs_to_the_old_position() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    r.core.submit(
+        r.now(),
+        Source::Dom,
+        Instant::now(),
+        Command::PlaceOrder(OrderSpec {
+            account: id("f"),
+            contract: nq(),
+            side: Side::Sell,
+            qty: Qty(1),
+            kind: OrderKind::Market,
+        }),
+    );
+    r.pump();
+    r.wait();
+    assert_eq!(r.pos("f", nq()), 1);
+    let (now, date) = (r.now(), r.date);
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 2, now));
+    r.engine.on_event(now, date, &leader_position(2));
+    assert!(r.engine.take_actions().is_empty());
+    r.engine
+        .on_event(UtcMillis(now.0 + 500), date, &leader_position(0));
+    assert_eq!(
+        sells_sent(&r.engine.take_actions()),
+        vec![(id("f"), 1), (id("g"), 2)]
+    );
+}
+
+/// A Lines fill between an outside fill and its snapshot doesn't drop the outside one's wait:
+/// leader 2, outside sell 1, a Lines sell 1 (position 1), then the snapshot (0).
+#[test]
+fn a_lines_fill_keeps_an_outside_fills_wait() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    let (now, date) = (r.now(), r.date);
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 1, now));
+    r.leader_market(Side::Sell, 1);
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (1, 1));
+    let t = r.now();
+    r.engine
+        .on_event(UtcMillis(t.0 + 1), r.date, &leader_position(0));
+    r.pump();
+    r.wait();
+    assert_eq!((r.pos("f", nq()), r.pos("g", nq())), (0, 0));
+}
+
 /// The snapshot can also come first: the fill then syncs at once, and the position events
 /// after it send nothing more.
 #[test]
@@ -1240,11 +1294,15 @@ fn working_group() -> AccountGroup {
 /// position the leader never had.
 #[test]
 fn a_group_change_cancels_the_mirrors_it_leaves() {
-    let changes: [(&str, fn(&mut AccountGroup)); 4] = [
+    let changes: [(&str, fn(&mut AccountGroup)); 5] = [
         ("renamed", |g| g.name = "Copy 2".into()),
         ("fills", |g| g.copy = Some(CopyMode::Fills)),
         ("removed", |g| g.members = vec![id("l"), id("g")]),
         ("no leader", |g| g.leader = None),
+        ("another leader", |g| {
+            g.members = vec![id("l"), id("f"), id("g")];
+            g.leader = Some(id("g"));
+        }),
     ];
     for (what, change) in changes {
         let mut r = Rig::new(working_group());
@@ -1264,6 +1322,21 @@ fn a_group_change_cancels_the_mirrors_it_leaves() {
         r.wait();
         assert_eq!(r.core.open_orders(&id("f")).count(), 0, "{what}: canceled");
     }
+    // Deleted.
+    let mut r = Rig::new(working_group());
+    r.leader(
+        Side::Buy,
+        1,
+        OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    );
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 1);
+    r.engine.set_groups(&[]);
+    r.pump();
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 0, "deleted: canceled");
 }
 
 /// The same while the mirror's place is still unanswered: it is canceled when its answer

@@ -197,20 +197,18 @@ struct InFlight {
     leader_order: Option<OrderId>,
 }
 
-/// A leader fill not yet followed by its position event.
+/// A leader fill made outside Lines whose position hasn't moved yet.
 #[derive(Clone, Debug)]
-struct Filled {
-    /// The newest fill's order (`None`: a fill made outside Lines).
-    order: Option<OrderId>,
-    /// The leader's position when that fill came (an outside fill's position comes later,
-    /// with the broker's snapshot).
+struct Outside {
+    /// The leader's position when the fill came (the broker's snapshot moves it, maybe
+    /// later than position events still showing this one).
     qty: i64,
     at: UtcMillis,
 }
 
 /// How long an outside fill waits for the leader's position to move from what it was at the
-/// fill: the broker's snapshot that carries the fill can come after position events still
-/// showing the old position (the app rebuilds a venue's positions every 500 ms).
+/// fill, and how long a move with no fill waiting counts as the snapshot of a fill still to
+/// come (the app rebuilds a venue's positions every 500 ms).
 pub const EXTERNAL_FILL_WAIT_MS: i64 = 10_000;
 
 /// The copier (module docs).
@@ -232,8 +230,14 @@ pub struct CopierEngine {
     /// Each account's latest account event and the trade date it came on (throttles are
     /// judged again from it on a new date and when a group's policy changes).
     views: BTreeMap<AccountId, (CivilDate, AccountView)>,
-    /// Leader (account, contract)s that filled since their last position event.
-    filled: BTreeMap<(AccountId, ContractKey), Filled>,
+    /// Leader (account, contract)s a Lines order filled on since their last position event,
+    /// with the newest fill's order.
+    filled: BTreeMap<(AccountId, ContractKey), OrderId>,
+    /// Leader (account, contract)s with an outside fill waiting for its position.
+    outside: BTreeMap<(AccountId, ContractKey), Outside>,
+    /// Leader (account, contract)s whose position moved with no fill waiting, and when (a
+    /// snapshot that came before its outside fill).
+    unexplained: BTreeMap<(AccountId, ContractKey), UtcMillis>,
     next_origin: u64,
     in_flight: BTreeMap<OriginId, InFlight>,
     /// Mirror places in flight whose group changed so they can't be followed: canceled when
@@ -265,6 +269,8 @@ impl CopierEngine {
             follower_orders: BTreeMap::new(),
             views: BTreeMap::new(),
             filled: BTreeMap::new(),
+            outside: BTreeMap::new(),
+            unexplained: BTreeMap::new(),
             next_origin: first_origin,
             in_flight: BTreeMap::new(),
             orphans: BTreeSet::new(),
@@ -440,38 +446,58 @@ impl CopierEngine {
             Event::Order(o) => self.order(o),
             Event::Fill(f) => {
                 if self.is_leader(&f.account) {
-                    let order = (f.order != crate::core::EXTERNAL_ORDER).then_some(f.order);
                     let key = (f.account.clone(), f.contract);
-                    let qty = self.positions.get(&key).copied().unwrap_or(0);
-                    self.filled.insert(
-                        key,
-                        Filled {
-                            order,
-                            qty,
-                            at: now,
-                        },
-                    );
-                    if order.is_none() {
-                        // The snapshot may already hold it: sync now (cumulative, so a
-                        // position not moved yet sends nothing) and again when it moves.
-                        self.leader_moved(&f.account, f.contract, None);
+                    if f.order != crate::core::EXTERNAL_ORDER {
+                        self.filled.insert(key, f.order);
+                    } else {
+                        // No position change comes with it: the broker's snapshot brings it,
+                        // before or after. One that moved the position just before is this
+                        // fill's (or part of it): sync now. Either way, sync again when the
+                        // position moves from what it is now.
+                        let qty = self.positions.get(&key).copied().unwrap_or(0);
+                        let came = self
+                            .unexplained
+                            .remove(&key)
+                            .is_some_and(|t| now.0.saturating_sub(t.0) < EXTERNAL_FILL_WAIT_MS);
+                        self.outside.insert(key, Outside { qty, at: now });
+                        if came {
+                            self.leader_moved(&f.account, f.contract, None);
+                        }
                     }
                 }
             }
             Event::Position(p) => {
-                self.loaded.insert(p.account.clone());
-                self.positions
-                    .insert((p.account.clone(), p.contract), p.qty);
                 let key = (p.account.clone(), p.contract);
-                if let Some(fill) = self.filled.remove(&key) {
-                    // A Lines order's fill comes with its position event. An outside fill
-                    // synced when it came; its position can come after events still showing
-                    // the old one, so it waits for the position to move (until the wait ends).
-                    if fill.order.is_some() || p.qty != fill.qty {
-                        self.leader_moved(&p.account, p.contract, fill.order);
-                    } else if now.0.saturating_sub(fill.at.0) < EXTERNAL_FILL_WAIT_MS {
-                        self.filled.insert(key, fill);
+                let was = self
+                    .positions
+                    .get(&key)
+                    .copied()
+                    .or(self.loaded.contains(&p.account).then_some(0));
+                self.loaded.insert(p.account.clone());
+                self.positions.insert(key.clone(), p.qty);
+                let lines = self.filled.remove(&key);
+                let outside = match self.outside.get_mut(&key) {
+                    // A Lines order's fill moved it: the outside fill still waits, from here.
+                    Some(o) if lines.is_some() => {
+                        o.qty = p.qty;
+                        false
                     }
+                    Some(o) if o.qty != p.qty => {
+                        self.outside.remove(&key);
+                        true
+                    }
+                    Some(o) => {
+                        if now.0.saturating_sub(o.at.0) >= EXTERNAL_FILL_WAIT_MS {
+                            self.outside.remove(&key);
+                        }
+                        false
+                    }
+                    None => false,
+                };
+                if lines.is_some() || outside {
+                    self.leader_moved(&p.account, p.contract, lines);
+                } else if was.is_some_and(|q| q != p.qty) && self.is_leader(&p.account) {
+                    self.unexplained.insert(key, now);
                 }
                 self.settle(&p.account);
             }
@@ -1130,6 +1156,27 @@ impl CopierEngine {
         let orphan = self.orphans.remove(&origin);
         match result {
             Ok(ids) if orphan => {
+                // Counted while it works (if the follower still follows), canceled now.
+                if let (Some((contract, side, qty)), Some(f)) =
+                    (x.place, self.followers.get_mut(&key))
+                {
+                    for oid in ids {
+                        let filled = self
+                            .follower_orders
+                            .remove(oid)
+                            .map_or(Qty(0), |o| o.filled);
+                        f.copies.insert(
+                            *oid,
+                            CopyOrder {
+                                contract,
+                                side,
+                                qty,
+                                filled,
+                                origin,
+                            },
+                        );
+                    }
+                }
                 self.record(
                     Some(origin),
                     &x.group_name,
