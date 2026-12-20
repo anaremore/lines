@@ -580,6 +580,7 @@ mod tests {
         "FAKE-ACCT-0004",
         "FAKE-ACCT-0005",
         "FAKE-ACCT-0006",
+        "FAKE-ACCT-0008",
         // The OS user name in paths (logs and about.json's log_dir).
         "FAKEUSERNAME",
         "FAKEGIVEN",
@@ -608,7 +609,8 @@ mod tests {
                 "note":"databento db-FAKEFAKEFAKEFAKEFAKEFAKEFAKEF",
                 "guardrails":{"FAKE-ACCT-0004":{"max_trades_per_day":3}},
                 "bracket_presets":{"FAKE-ACCT-0005":{"presets":[]}},
-                "prop_rules":{"FAKE-ACCT-0006":{"preset":"50K evaluation"}}}"#,
+                "prop_rules":{"FAKE-ACCT-0006":{"preset":"50K evaluation"}},
+                "max_order_qty":{"FAKE-ACCT-0008":5}}"#,
         )
         .unwrap();
         std::fs::write(

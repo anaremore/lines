@@ -1526,6 +1526,13 @@ fn replay_setup(
     })
 }
 
+/// Whether this run starts the local agent IPC server: `--agent-ipc` or Settings › Agent
+/// access, never in a replay window (Open recording…). The main window owns the endpoint and
+/// `agent.token`; a second server there could only fail to bind.
+fn agent_server_wanted(agent_ipc_flag: bool, agent_access: bool, replay_window: bool) -> bool {
+    !replay_window && (agent_ipc_flag || agent_access)
+}
+
 /// A replay window (`--replay-window`) trades its replay's paper accounts only: no broker
 /// extension (the window that opened it is logged in; a second login could end that session)
 /// and no saved venue state (guardrail progress belongs to that window).
@@ -2246,6 +2253,7 @@ where
         tracing::warn!("{n}");
     }
     let agent_ipc_flag = interactive && cli.agent_ipc;
+    let replay_window = cli.replay_window;
     let agent_endpoint_override = cli.agent_endpoint.clone();
     // The economic calendar refreshed last run (roadmap 8b), before any trading core starts
     // reading the calendar. The interactive app only: other runs keep the bundled one.
@@ -2913,7 +2921,11 @@ where
                     let a: Arc<dyn strategy_panel::StrategySource> = Arc::new(s);
                     a
                 });
-            let agent_enabled = agent_ipc_flag || settings.settings.agent_access;
+            let agent_enabled = agent_server_wanted(
+                agent_ipc_flag,
+                settings.settings.agent_access,
+                replay_window,
+            );
             let mut agent_runtime = agent::AgentRuntime::new(
                 &trading,
                 registry.clone(),
@@ -3281,6 +3293,10 @@ mod tests {
             .collect();
         let cli = parse(&argv).unwrap();
         assert!(cli.replay_window && !cli.several_sources());
+        // It never starts the agent server, whatever Settings › Agent access or the flag say.
+        assert!(!agent_server_wanted(true, true, cli.replay_window));
+        assert!(agent_server_wanted(false, true, false) && agent_server_wanted(true, false, false));
+        assert!(!agent_server_wanted(false, false, false));
         // Its trading: the replay's paper accounts only, nothing saved.
         let dir = lines_core::scratch::Scratch::new("replay-window-venue");
         let mut setup = trading::TradingSetup::for_live(
