@@ -5661,8 +5661,9 @@ impl ChartView {
             // A higher timeframe: bring its bars up to date (only what changed).
             // (Not while older history has outgrown its buffer: the tick gives it room, never
             // paint.)
+            let behind = derived_behind(&self.derived, &d.series);
             if let Some(dv) = &mut self.derived
-                && d.series.len() <= dv.capacity()
+                && !behind
             {
                 dv.update(&d.series, lines_feed::catalog::sessions(d.product.id));
             }
@@ -5682,7 +5683,9 @@ impl ChartView {
                 Some(k) => d.ticks.prepended(k),
                 None => d.series.prepended(),
             };
-            if prepended != self.older_seen {
+            // (Not while the higher timeframe waits for room: its bars are the old ones, so
+            // the landing is taken on the frame that rebuilds them.)
+            if prepended != self.older_seen && !behind {
                 if self.older_seen != u64::MAX && self.tf_anchor.is_none() {
                     self.tf_anchor = self.view_time;
                 }
@@ -10201,7 +10204,7 @@ impl ChartView {
             t.label_bg,
         ));
         self.paint_label(
-            LabelKind::TickFrom,
+            kind,
             from.0,
             point(
                 px(ox + left + 6.0),
@@ -11084,6 +11087,8 @@ impl Pane for ChartView {
             && cap > dv.capacity()
         {
             self.derived = Some(Derived::new(self.timeframe, cap));
+            // Its bars are rebuilt in paint: ask for one (a quiet market may send nothing).
+            self.rates_changed = true;
         }
         // The latency HUD refreshes once a second (render rebuilds its text).
         if self.latency_hud
@@ -11860,6 +11865,14 @@ fn restored_tick_mode_picks_the_series() {
         wanted_tick_key(Timeframe::Minutes(5), TickReset::Continuous),
         None
     );
+}
+
+/// A higher timeframe's bars can't take the 1-minute series yet: older history outgrew its
+/// buffer and the tick hasn't given it room (never in paint).
+fn derived_behind(derived: &Option<Derived>, series: &lines_core::BarSeries) -> bool {
+    derived
+        .as_ref()
+        .is_some_and(|dv| series.len() > dv.capacity())
 }
 
 /// The bars a chart shows: its timeframe's (derived, or the store's tick bars), or the
@@ -13213,5 +13226,113 @@ mod symbol_studies_tests {
             .update(|cx| crate::symbol_studies::get(cx, catalog::ES.0))
             .unwrap();
         assert_eq!(es.indicators, vec![vwap("eth")]);
+    }
+}
+
+/// Older history on real charts (GPUI's test platform, `screenshot` builds):
+/// `cargo test -p lines-app --features screenshot --lib chart_view::older_history_tests`.
+#[cfg(all(test, feature = "screenshot"))]
+mod older_history_tests {
+    use gpui::{AppContext, Entity, IntoElement, Render, TestAppContext, canvas};
+    use lines_core::Qty;
+    use lines_feed::catalog;
+    use lines_feed::cqg::mock::MockConfig;
+    use lines_feed::{FeedConfig, Source};
+
+    use super::*;
+    use crate::wsdoc::TargetDoc;
+
+    fn chart<T: 'static>(cx: &mut Context<T>) -> Entity<ChartView> {
+        let config = FeedConfig::new(Source::CqgMock(MockConfig::default()));
+        let avail = lines_feed::availability::availability(&config.source).unwrap();
+        let target = TargetDoc {
+            product: catalog::ES.0,
+            symbol: None,
+            contract: None,
+        };
+        let feed = PaneFeed::unavailable_because(&config, &avail, Some(&target), "test".into());
+        cx.new(|cx| {
+            ChartView::new(
+                feed,
+                Theme::dark(Default::default()),
+                true,
+                Fixture::default(),
+                cx,
+            )
+        })
+    }
+
+    /// Paints the chart's "order flow from" label (and nothing else) each frame.
+    struct Probe {
+        chart: Entity<ChartView>,
+        from: UtcMillis,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (chart, from) = (self.chart.clone(), self.from);
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| {
+                    chart.update(cx, |c, cx| {
+                        c.draw_from_label(
+                            LabelKind::OrderFlowFrom,
+                            from,
+                            10.0,
+                            (0.0, 0.0),
+                            100.0,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .size_full()
+        }
+    }
+
+    /// OCR finding 36: the "order flow from" label is cached and painted under its own kind,
+    /// never as "tick bars from" (which shares its time when older trade-built bars land).
+    #[gpui::test]
+    fn the_order_flow_label_paints_under_its_own_kind(cx: &mut TestAppContext) {
+        let from = UtcMillis(1_794_060_000_000);
+        let (probe, cx) = cx.add_window_view(move |_, cx| Probe {
+            chart: chart(cx),
+            from,
+        });
+        cx.run_until_parked();
+        let chart = probe.read_with(cx, |p, _| p.chart.clone());
+        chart.read_with(cx, |c, _| {
+            assert!(c.labels.contains_key(&(LabelKind::OrderFlowFrom, from.0)));
+            assert!(
+                !c.labels.contains_key(&(LabelKind::TickFrom, from.0)),
+                "painted as tick bars"
+            );
+        });
+    }
+
+    /// OCR finding 37: older history outgrowing a higher timeframe's buffer gets room on the
+    /// tick, which asks for a repaint; until then paint neither builds those bars nor takes
+    /// the landing (so the view stays anchored on the frame that rebuilds them).
+    #[gpui::test]
+    fn a_grown_series_gets_room_and_a_repaint(cx: &mut TestAppContext) {
+        let (probe, cx) = cx.add_window_view(move |_, cx| Probe {
+            chart: chart(cx),
+            from: UtcMillis(0),
+        });
+        let chart = probe.read_with(cx, |p, _| p.chart.clone());
+        chart.update(cx, |c, _| {
+            c.apply_timeframe(Timeframe::parse("5m").unwrap());
+            let cap = c.derived.as_ref().unwrap().capacity();
+            let older: Vec<Bar> = (0..cap as i64 + 10)
+                .map(|i| Bar::from_trade(UtcMillis(i * 60_000), Price(600_000), Qty(1)))
+                .collect();
+            c.store.update_derived(|d| d.series.extend_back(&older));
+            assert!(derived_behind(&c.derived, &c.store.read().series));
+            c.rates_changed = false;
+            c.on_tick();
+            assert!(c.rates_changed, "the tick asks for a repaint");
+            assert!(!derived_behind(&c.derived, &c.store.read().series));
+        });
     }
 }
