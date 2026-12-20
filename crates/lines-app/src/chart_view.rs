@@ -4736,8 +4736,8 @@ impl ChartView {
             cx.notify();
             return;
         }
-        // An add drag (a handle or the position line): place, move the existing exit of that
-        // kind, or nothing (a click, or released at the average) — `chart_trade::release_action`.
+        // An add drag (a handle or the position line): place, move the position's one exit of
+        // that kind, refuse, or nothing (a click, or released at the average) — `chart_trade::release_action`.
         if std::mem::take(&mut self.ct.pos_drag) || self.ct.adding.is_some() {
             // Released off the plot (another pane, the axes): abort, nothing sent.
             let adding = self
@@ -4746,10 +4746,15 @@ impl ChartView {
                 .take()
                 .filter(|_| self.plot.contains(&ev.position));
             self.ct.add_from = None;
-            let existing = |target: bool| self.ct.existing_exit(target).map(|m| m.id);
-            let action = crate::chart_trade::release_action(adding, self.ct.moved, existing);
+            let action = crate::chart_trade::release_action(
+                adding,
+                self.ct.moved,
+                self.ct.pos_exits,
+                self.trade.group.is_some(),
+            );
             match action {
                 crate::chart_trade::Release::Nothing => {}
+                crate::chart_trade::Release::Refused(why) => self.trade.flash(why),
                 crate::chart_trade::Release::Place(a) => self.place_exit(a, cx),
                 crate::chart_trade::Release::Move { order, to } => {
                     self.drop_order(crate::dom_orders::DragOrder::new(order, to, [None; 2]), cx)

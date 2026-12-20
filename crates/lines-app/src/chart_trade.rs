@@ -491,6 +491,8 @@ pub struct ChartTradeState {
     pub add_from: Option<Price>,
     /// The position tag as last drawn (plot-local): pressing it starts a position-line drag.
     pub pos_tag: Option<TagBox>,
+    /// The position's working exits, `[target, stop]` ([`position_exits`]).
+    pub pos_exits: [PositionExit; 2],
     /// The position line is being dragged (phase 2): `adding` follows the pointer's side.
     pub pos_drag: bool,
     /// How far the position tag sat from its line when pressed (line y − tag centre, px): a
@@ -586,14 +588,63 @@ pub enum Release {
         order: lines_trading::OrderId,
         to: Price,
     },
+    /// Nothing sent: no one order the drag stands for. Why, for the chart's flash.
+    Refused(&'static str),
+}
+
+/// A position-line release with several working exits of that kind: which one is the trader's
+/// choice, on its own tag.
+pub const SEVERAL_STOPS: &str = "several stops on this position: drag a stop's own tag";
+pub const SEVERAL_TARGETS: &str = "several targets on this position: drag a target's own tag";
+/// On a group the line stands for every member's position, an exit for one member's only.
+pub const EXIT_ON_GROUP: &str = "not on a group yet: drag an exit's own tag, or pick one account";
+
+/// The position's working exits of one kind.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PositionExit {
+    #[default]
+    None,
+    One(lines_trading::OrderId),
+    Several,
+}
+
+/// The exits of a signed `position` among its contract's open `orders`: `[target, stop]`. Only
+/// orders that close this position now: on its closing side, with something left, and not a
+/// bracket's leg still waiting for its entry's first fill (`waits`: whether that entry is). Such
+/// a leg protects what the entry will open, never what is already held.
+pub fn position_exits<'a>(
+    orders: impl Iterator<Item = &'a lines_trading::Order>,
+    position: i64,
+    waits: impl Fn(lines_trading::OrderId) -> bool,
+) -> [PositionExit; 2] {
+    use lines_trading::OrderState;
+    let mut out = [PositionExit::None; 2];
+    for o in orders {
+        let held = matches!(o.state, OrderState::Submitted | OrderState::Acked)
+            && o.parent.is_some_and(&waits);
+        if o.side.sign() != -position.signum() || o.remaining().0 <= 0 || held {
+            continue;
+        }
+        let slot = match order_mark(o).map(|m| MarkRole::of(&m)) {
+            Some(MarkRole::Target) => &mut out[0],
+            Some(MarkRole::Stop) => &mut out[1],
+            Some(MarkRole::Entry) | None => continue,
+        };
+        *slot = match slot {
+            PositionExit::None => PositionExit::One(o.id),
+            _ => PositionExit::Several,
+        };
+    }
+    out
 }
 
 /// The release decision, pure: `adding` (the previewed exit, if any), how far the pointer moved
-/// (px), and the position's existing exit of that kind.
+/// (px), the position's exits (`[target, stop]`), and whether the pane trades a group.
 pub fn release_action(
     adding: Option<AddExit>,
     moved: f32,
-    existing: impl Fn(bool) -> Option<lines_trading::OrderId>,
+    exits: [PositionExit; 2],
+    group: bool,
 ) -> Release {
     let Some(a) = adding else {
         return Release::Nothing;
@@ -601,9 +652,14 @@ pub fn release_action(
     if moved < DRAG_PX {
         return Release::Nothing;
     }
-    match existing(a.target) {
-        Some(order) => Release::Move { order, to: a.to },
-        None => Release::Place(a),
+    if group {
+        return Release::Refused(EXIT_ON_GROUP);
+    }
+    match exits[usize::from(!a.target)] {
+        PositionExit::One(order) => Release::Move { order, to: a.to },
+        PositionExit::None => Release::Place(a),
+        PositionExit::Several if a.target => Release::Refused(SEVERAL_TARGETS),
+        PositionExit::Several => Release::Refused(SEVERAL_STOPS),
     }
 }
 
@@ -1559,6 +1615,7 @@ impl Default for ChartTradeState {
             grab: 0,
             add_from: None,
             pos_tag: None,
+            pos_exits: Default::default(),
             pos_drag: false,
             pos_grab_dy: 0.0,
             press_y: 0.0,
@@ -1591,6 +1648,7 @@ impl ChartTradeState {
         let (false, Some(contract)) = (view.is_empty(), contract) else {
             self.marks.clear();
             self.position = None;
+            self.pos_exits = Default::default();
             self.ghosts.clear();
             return refused;
         };
@@ -1605,6 +1663,14 @@ impl ChartTradeState {
             .position_in(view, contract)
             .and_then(|p| p.avg_price.map(|a| (p.qty, a)))
             .filter(|p| p.0 != 0);
+        self.pos_exits = position_exits(
+            s.open_orders_in(view, contract),
+            self.position.map_or(0, |p| p.0),
+            |entry| {
+                s.order(entry)
+                    .is_some_and(|e| e.is_open() && e.filled.0 == 0)
+            },
+        );
         self.resize_grows = self
             .resize_hover
             .and_then(|id| s.order(lines_trading::OrderId(id)))
@@ -1763,27 +1829,10 @@ impl ChartTradeState {
         self.marks.iter().find(|m| m.id.0 == id)
     }
 
-    /// The position's existing exit of a kind (`target`), if any: a drag of that kind moves it.
-    pub fn existing_exit(&self, target: bool) -> Option<OrderMark> {
-        let want = if target {
-            MarkRole::Target
-        } else {
-            MarkRole::Stop
-        };
-        self.marks.iter().copied().find(|m| MarkRole::of(m) == want)
-    }
-
     /// Whether the position already has a target / a stop working: `(target, stop)`.
     pub fn exits(&self) -> (bool, bool) {
-        let mut out = (false, false);
-        for m in &self.marks {
-            match MarkRole::of(m) {
-                MarkRole::Target => out.0 = true,
-                MarkRole::Stop => out.1 = true,
-                MarkRole::Entry => {}
-            }
-        }
-        out
+        let [target, stop] = self.pos_exits;
+        (target != PositionExit::None, stop != PositionExit::None)
     }
 }
 
@@ -2572,30 +2621,124 @@ mod tests {
             target: true,
             to: Price(582_000),
         };
-        let none = |_: bool| None;
+        let none = [PositionExit::None; 2];
+        let act = |a, moved, exits| release_action(a, moved, exits, false);
+        assert_eq!(act(None, 40.0, none), Release::Nothing, "at the average");
+        assert_eq!(act(Some(a), 2.0, none), Release::Nothing, "a click");
+        assert_eq!(act(Some(a), 40.0, none), Release::Place(a));
+        let has_target = [PositionExit::One(OrderId(9)), PositionExit::None];
         assert_eq!(
-            release_action(None, 40.0, none),
-            Release::Nothing,
-            "at the average"
-        );
-        assert_eq!(
-            release_action(Some(a), 2.0, none),
-            Release::Nothing,
-            "a click"
-        );
-        assert_eq!(release_action(Some(a), 40.0, none), Release::Place(a));
-        let has_target = |t: bool| t.then_some(OrderId(9));
-        assert_eq!(
-            release_action(Some(a), 40.0, has_target),
+            act(Some(a), 40.0, has_target),
             Release::Move {
                 order: OrderId(9),
                 to: Price(582_000)
             }
         );
         let stop = AddExit { target: false, ..a };
+        assert_eq!(act(Some(stop), 40.0, has_target), Release::Place(stop));
+        // Several of that kind, or a group's: none is moved for the trader.
+        let several = [PositionExit::Several; 2];
         assert_eq!(
-            release_action(Some(stop), 40.0, has_target),
-            Release::Place(stop)
+            act(Some(a), 40.0, several),
+            Release::Refused(SEVERAL_TARGETS)
+        );
+        assert_eq!(
+            act(Some(stop), 40.0, several),
+            Release::Refused(SEVERAL_STOPS)
+        );
+        for exits in [none, has_target, several] {
+            assert_eq!(
+                release_action(Some(a), 40.0, exits, true),
+                Release::Refused(EXIT_ON_GROUP)
+            );
+            assert_eq!(release_action(Some(a), 2.0, exits, true), Release::Nothing);
+        }
+    }
+
+    /// Open code review, finding 3: a bracket still waiting for its entry isn't the open
+    /// position's, so a drag of the position line places the position's own exit and never
+    /// moves the waiting one.
+    #[test]
+    fn a_waiting_brackets_legs_are_not_the_positions_exits() {
+        use PositionExit::{None as No, One, Several};
+        use lines_trading::{Order, OrderState};
+        let order = |id, role, side, stop, state, parent: Option<u64>| Order {
+            id: OrderId(id),
+            account: AccountId::new("paper"),
+            contract: es_contract(),
+            side,
+            qty: Qty(1),
+            kind: if stop {
+                OrderKind::Stop { trigger: p(5800.0) }
+            } else {
+                OrderKind::Limit { price: p(5820.0) }
+            },
+            state,
+            filled: Qty(0),
+            fill_value: 0,
+            role,
+            parent: parent.map(OrderId),
+            oco: None,
+            triggered: false,
+            created: lines_core::UtcMillis(0),
+            updated: lines_core::UtcMillis(0),
+            reduce_only: false,
+            overfill: Qty(0),
+        };
+        let legs = |state: OrderState, parent| {
+            vec![
+                order(
+                    2,
+                    Role::TakeProfit,
+                    Side::Sell,
+                    false,
+                    state.clone(),
+                    Some(parent),
+                ),
+                order(3, Role::StopLoss, Side::Sell, true, state, Some(parent)),
+            ]
+        };
+        let exits = |o: &[Order], position| position_exits(o.iter(), position, |e| e == OrderId(1));
+        // Entry 1 has no fill: its legs wait, acknowledged or not.
+        for state in [OrderState::Submitted, OrderState::Acked] {
+            assert_eq!(exits(&legs(state.clone(), 1), 1), [No, No]);
+            // Entry 5 has filled: the same legs are about to work for the position.
+            assert_eq!(
+                exits(&legs(state, 5), 1),
+                [One(OrderId(2)), One(OrderId(3))]
+            );
+        }
+        // The position's own pair beside the waiting one: only its own counts.
+        let mut both = legs(OrderState::Acked, 1);
+        for (i, mut o) in legs(OrderState::Working, 5).into_iter().enumerate() {
+            o.id = OrderId(12 + i as u64);
+            both.push(o);
+        }
+        assert_eq!(exits(&both, 1), [One(OrderId(12)), One(OrderId(13))]);
+        // Two working brackets: several. On a short, sells close nothing; flat has no exits.
+        let mut two = legs(OrderState::Working, 5);
+        two.extend(legs(OrderState::Working, 6));
+        assert_eq!(exits(&two, 2), [Several, Several]);
+        assert_eq!(exits(&two, -2), [No, No]);
+        assert_eq!(exits(&two, 0), [No, No]);
+        // A leg with nothing left to close (its pair filled, its entry still works).
+        let mut done = legs(OrderState::Working, 1);
+        done[1].filled = Qty(1);
+        assert_eq!(exits(&done, 1), [One(OrderId(2)), No]);
+        // A reduce-only exit counts once sent; a plain order never does.
+        let mut single = order(
+            8,
+            Role::Single,
+            Side::Sell,
+            true,
+            OrderState::Submitted,
+            None,
+        );
+        assert_eq!(exits(std::slice::from_ref(&single), 1), [No, No]);
+        single.reduce_only = true;
+        assert_eq!(
+            exits(std::slice::from_ref(&single), 1),
+            [No, One(OrderId(8))]
         );
     }
 
