@@ -797,6 +797,81 @@ fn the_default_book_is_the_inside_and_says_so() {
     assert_eq!(book.levels(Side::Ask).next().unwrap().0, Price(600_025));
 }
 
+/// OCR finding 47: a top-of-book side with no size is no quote (as in the book), whatever
+/// its price.
+#[test]
+fn an_empty_inside_side_is_no_quote() {
+    let mut s = DatabentoSession::new(
+        &es(),
+        Some(z6()),
+        Floors::default(),
+        ReplayLimit::cap(0),
+        "t",
+    )
+    .unwrap();
+    let body = dbn(|e| {
+        e.encode_record(&mapping()).unwrap();
+        e.encode_record(&def(TICK)).unwrap();
+        e.encode_record(&top(T0 + 1_000, (0, 0), (PX, 7))).unwrap();
+        e.encode_record(&top(T0 + 2_000, (PX - TICK, 5), (PX + TICK, 0)))
+            .unwrap();
+    });
+    let (events, _, err) = run_conn(&mut s, &connection(body));
+    assert_eq!(err, None);
+    let quotes: Vec<&MarketEvent> = events
+        .iter()
+        .filter(|e| matches!(e, MarketEvent::Bid(_) | MarketEvent::Ask(_)))
+        .collect();
+    assert_eq!(
+        quotes,
+        [
+            &MarketEvent::Ask(Price(600_000)),
+            &MarketEvent::Bid(Price(599_975)),
+        ],
+        "{events:?}"
+    );
+}
+
+/// OCR finding 46: decoding a recording in the same process (a backtest, a replay beside the
+/// live sources) goes through a provider of its own: a refusal recorded in it never changes
+/// what the live feeds ask for.
+#[test]
+fn a_recorded_refusal_leaves_the_live_plan_alone() {
+    use lines_feed::extension::SourceExtension;
+    let plan = BookPlan::new(true);
+    let ext = lines_databento::live::DatabentoExtension {
+        gateway: "unused:0".into(),
+        provider: Arc::new(lines_databento::live::DatabentoProvider {
+            floors: Floors::default(),
+            book: plan.clone(),
+            limit: ReplayLimit::cap(0),
+        }),
+    };
+    let mut replayed = ext
+        .recording_provider()
+        .new_session(&es(), Some(z6()))
+        .unwrap();
+    let body = dbn(|e| {
+        e.encode_record(&mapping()).unwrap();
+        e.encode_record(&def(TICK)).unwrap();
+        e.encode_record(&refusal("mbp-10", None)).unwrap();
+    });
+    let (mut events, mut out) = (Vec::new(), Vec::new());
+    replayed.start(ctx(None), &mut out);
+    for f in connection(body) {
+        let _ = replayed.on_frame(&Frame::binary(f), now(), &mut events, &mut out);
+    }
+    assert!(events.contains(&told(DEPTH_REFUSED)), "{events:?}");
+    // The live feeds still ask for depth.
+    let live = || session(&Floors::default(), ReplayLimit::cap(0)).with_book_plan(plan.clone());
+    let (_, out, err) = run(&mut live(), &[GREETING, SUCCESS]);
+    assert_eq!(err, None);
+    assert_eq!(
+        book_schemas(&out),
+        ["schema=definition", "schema=trades", "schema=mbp-10"]
+    );
+}
+
 /// `mbp-10` asked for and refused, the gateway's words whatever its code: no failure. The next
 /// connection (the gateway closes this one) and other feeds ask for `mbp-1`, and never again
 /// for `mbp-10`, so there's no reconnect loop. Trades before the close aren't lost.
