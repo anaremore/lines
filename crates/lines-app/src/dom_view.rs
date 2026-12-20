@@ -1732,7 +1732,7 @@ impl DomView {
     /// Taking typed text now (the symbol picker): the workspace leaves plain and Alt keys
     /// to it (`commands::runs_while_typing`).
     pub fn takes_text(&self) -> bool {
-        self.picker.is_open()
+        self.picker.is_open() || self.trade.takes_text()
     }
 }
 

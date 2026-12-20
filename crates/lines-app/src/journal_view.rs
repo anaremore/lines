@@ -1568,10 +1568,12 @@ impl JournalView {
                         .cols
                         .cell(JournalCol::Tags.index(), 0.0)
                         .is_some_and(|(cx0, cw)| x >= cx0 && x < cx0 + cw);
-                    if !(on_tags && in_selection) {
-                        self.also.clear();
-                    }
-                    self.selected = Some(r.id.clone());
+                    plain_click(
+                        &mut self.selected,
+                        &mut self.also,
+                        &r.id,
+                        on_tags && in_selection,
+                    );
                     if on_tags && ev.click_count == 1 {
                         if let Err(e) = self.open_tags(cx) {
                             cx.defer(move |cx| crate::workspace::notice(e.to_owned(), cx));
@@ -2708,6 +2710,16 @@ impl Render for JournalView {
     }
 }
 
+/// A plain click on a row: it becomes the one selected trade, unless `keep` (a click on Tags
+/// inside the selection, which edits the whole selection) leaves the selection as it is.
+fn plain_click(selected: &mut Option<String>, also: &mut Vec<String>, id: &str, keep: bool) {
+    if keep {
+        return;
+    }
+    also.clear();
+    *selected = Some(id.to_owned());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3313,5 +3325,19 @@ mod tests {
         assert_eq!(both.get("a2"), Some(&pct), "by name, from settings");
         assert_eq!(both.get("a1"), Some(&40));
         assert_eq!(both.get("a3"), None);
+    }
+
+    /// A click on Tags inside a selection of several trades edits all of them: the trade
+    /// selected first stays in (it was dropped); a click elsewhere selects only its row.
+    #[test]
+    fn a_tags_click_keeps_the_whole_selection() {
+        let mut selected = Some("t0".to_owned());
+        let mut also = vec!["t1".to_owned(), "t2".to_owned()];
+        plain_click(&mut selected, &mut also, "t1", true);
+        assert_eq!(selected.as_deref(), Some("t0"));
+        assert_eq!(also, ["t1", "t2"]);
+        plain_click(&mut selected, &mut also, "t2", false);
+        assert_eq!(selected.as_deref(), Some("t2"));
+        assert!(also.is_empty());
     }
 }

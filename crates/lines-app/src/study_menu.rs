@@ -77,6 +77,34 @@ pub enum StudyRef {
     Levels(String),
 }
 
+impl StudyRef {
+    /// Its index into the chart's indicators (`None`: footprint, profile, a level source).
+    fn indicator_index(&self) -> Option<usize> {
+        match self {
+            StudyRef::Vwap(i)
+            | StudyRef::Delta(i)
+            | StudyRef::Volume(i)
+            | StudyRef::External(i)
+            | StudyRef::Ma(i)
+            | StudyRef::Session(i) => Some(*i),
+            StudyRef::Footprint | StudyRef::Profile | StudyRef::Levels(_) => None,
+        }
+    }
+
+    /// The same kind of study at index `i` of the indicators.
+    fn at_index(&self, i: usize) -> StudyRef {
+        match self {
+            StudyRef::Vwap(_) => StudyRef::Vwap(i),
+            StudyRef::Delta(_) => StudyRef::Delta(i),
+            StudyRef::Volume(_) => StudyRef::Volume(i),
+            StudyRef::External(_) => StudyRef::External(i),
+            StudyRef::Ma(_) => StudyRef::Ma(i),
+            StudyRef::Session(_) => StudyRef::Session(i),
+            other => other.clone(),
+        }
+    }
+}
+
 /// A change to a chart's studies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StudyAction {
@@ -2700,6 +2728,24 @@ impl StudyMenu {
                 yes.then_some(MenuCmd::Plugin(PluginCmd::Confirmed { source, key }))
             }
             MenuCmd::Set(StudyAction::Remove(ref r)) if self.editing.as_ref() == Some(r) => {
+                self.editing = None;
+                self.typing = None;
+                self.asking = None;
+                Some(cmd)
+            }
+            // An earlier indicator removed: the one being edited moves up one place, and the
+            // editor follows it (never onto the study that took its old index).
+            MenuCmd::Set(StudyAction::Remove(ref r)) => {
+                if let Some(e) = &self.editing
+                    && let (Some(at), Some(gone)) = (e.indicator_index(), r.indicator_index())
+                    && at > gone
+                {
+                    self.editing = Some(e.at_index(at - 1));
+                }
+                Some(cmd)
+            }
+            // A template replaces every study: no editor stays open on an index.
+            MenuCmd::ApplyTemplate(_) => {
                 self.editing = None;
                 self.typing = None;
                 self.asking = None;

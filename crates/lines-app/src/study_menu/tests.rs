@@ -1817,3 +1817,28 @@ fn session_levels_add_edit_and_remove() {
     set.apply(&StudyAction::Remove(StudyRef::Session(0)));
     assert!(set.indicators.is_empty());
 }
+
+/// Removing an earlier indicator moves the open editor with its study, never onto the one
+/// that took its index; a template closes it.
+#[test]
+fn the_editor_follows_its_study_when_an_earlier_one_goes() {
+    let mut m = StudyMenu {
+        editing: Some(StudyRef::Vwap(1)),
+        ..StudyMenu::default()
+    };
+    assert!(
+        m.local(MenuCmd::Set(StudyAction::Remove(StudyRef::Vwap(0))))
+            .is_some()
+    );
+    assert_eq!(m.editing, Some(StudyRef::Vwap(0)));
+    // A later one, or footprint, leaves it where it is.
+    let _ = m.local(MenuCmd::Set(StudyAction::Remove(StudyRef::Ma(3))));
+    let _ = m.local(MenuCmd::Set(StudyAction::Remove(StudyRef::Footprint)));
+    assert_eq!(m.editing, Some(StudyRef::Vwap(0)));
+    // Its own removal closes it.
+    let _ = m.local(MenuCmd::Set(StudyAction::Remove(StudyRef::Vwap(0))));
+    assert_eq!(m.editing, None);
+    m.editing = Some(StudyRef::Ma(2));
+    assert!(m.local(MenuCmd::ApplyTemplate("t".into())).is_some());
+    assert_eq!(m.editing, None);
+}
