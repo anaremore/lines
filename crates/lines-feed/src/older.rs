@@ -217,11 +217,17 @@ fn step_weak(weak: &Weak<ChartStore>, what: OlderFor, sessions: usize) -> anyhow
     if matches!(builder, Some(None)) {
         return land(weak, &FromLess, what, |_| None, true);
     }
-    let Some((first, last)) = days_before(&from.dir, &from.product, from.oldest, what, sessions)
-    else {
+    let covered = from.dir.trade_coverage();
+    let Some((first, last)) = days_before(
+        &from.dir,
+        &from.product,
+        &covered,
+        from.oldest,
+        what,
+        sessions,
+    ) else {
         return land(weak, &from, what, |_| Some(0), false);
     };
-    let covered = from.dir.trade_coverage();
     let oldest = from.oldest;
     let keep = |_: (i64, i64), t: i64| t < oldest.0 && covered.contains(t);
     let mut cancelled = || weak.strong_count() == 0;
@@ -341,10 +347,14 @@ fn sessions_held(b: &lines_core::TickBars) -> usize {
 
 /// The stored trade dates a step reads, oldest and newest: up to `sessions` before `oldest`'s
 /// (1-minute bars: its own date too, for the part of it before `oldest`; trade-built bars
-/// start their session, so only earlier dates).
+/// start their session, so only earlier dates). Only dates with covered trades before
+/// `oldest` count: a step that reads none of those would end the series' older history
+/// while covered days lie further back (a day whose segment holds no claimed trades, or
+/// `oldest`'s own date when `oldest` is its open).
 fn days_before(
     dir: &ContractDir,
     product: &lines_core::Product,
+    covered: &crate::disk::Ranges,
     oldest: UtcMillis,
     what: OlderFor,
     sessions: usize,
@@ -356,6 +366,10 @@ fn days_before(
         .filter(|d| match what {
             OlderFor::Minutes => *d <= own,
             OlderFor::Trades(_) => *d < own,
+        })
+        .filter(|&d| {
+            let (open, close) = partition::trade_date_span(product, d);
+            covered.overlaps(open.0, close.0.min(oldest.0) - 1)
         })
         .collect();
     let take = &dates[dates.len().saturating_sub(sessions.max(1))..];
@@ -449,6 +463,61 @@ mod tests {
             Older::Unavailable
         );
         assert_eq!(Older::Loading.label(), Some("loading older history"));
+    }
+
+    /// OCR finding 45: a series whose oldest bar is its session's open has nothing older on
+    /// its own date; a one-session step reads the covered day before it instead of reading
+    /// only that date, finding nothing and calling the series exhausted.
+    #[test]
+    fn a_step_skips_dates_with_nothing_covered_before_the_oldest_bar() {
+        let root = Scratch::new("older-open");
+        let es = catalog::get(catalog::ES).unwrap();
+        let k = Some(ContractKey::monthly(es.id, 2026, Month::new(12).unwrap()));
+        let after = UtcMillis::parse_iso("2026-11-07T00:00:00Z").unwrap();
+        let open =
+            |day: u8| partition::trade_date_span(&es, CivilDate::new(2026, 11, day).unwrap()).0;
+        for day in 3..=5u8 {
+            let date = CivilDate::new(2026, 11, day).unwrap();
+            let mut w = DayWriter::begin(&root, "test", &es, k, date, after).unwrap();
+            for m in 0..10 {
+                let t = (open(day).0 + m * 60_000) * 1000;
+                w.block(
+                    t,
+                    &[NativeEvent::Trade {
+                        time_us: t,
+                        price: Price(600_000 + m * 25),
+                        qty: Qty(1),
+                        aggressor: native::Aggressor::Buy,
+                    }],
+                )
+                .unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let store = Arc::new(ChartStore::new(
+            es.clone(),
+            k,
+            Capabilities::default(),
+            "test",
+            60_000,
+            100,
+        ));
+        store.update(|d| {
+            d.tick_source = Some(TickSource::Stored(ContractDir::new(&root, "test", &es, k)));
+            for m in 0..10 {
+                d.series
+                    .apply_trade(UtcMillis(open(5).0 + m * 60_000), Price(600_000), Qty(1));
+            }
+        });
+        let oldest = |s: &ChartStore| s.read().series.bars()[0].time;
+        for day in [4u8, 3] {
+            assert_eq!(step(&store, OlderFor::Minutes, 1).unwrap(), Older::Idle);
+            assert_eq!(oldest(&store), open(day));
+        }
+        assert_eq!(
+            step(&store, OlderFor::Minutes, 1).unwrap(),
+            Older::Exhausted
+        );
     }
 
     /// A step that lands after the store switched contracts (or rewound) is stale: the new
