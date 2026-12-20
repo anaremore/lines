@@ -347,6 +347,9 @@ pub struct EditorScroll {
     /// The color picker's square, hue and opacity sliders as last painted (window px): where
     /// a press or drag lands in them.
     picker: Rc<RefCell<[gpui::Bounds<gpui::Pixels>; 3]>>,
+    /// The picker part a press started a drag on (with its index into `picker`): the drag
+    /// sets only that part, wherever the pointer goes, until the button is released.
+    picker_drag: Rc<std::cell::Cell<Option<(crate::chart_view::PickerPart, usize)>>>,
     /// The warnings box's height as last painted and as the layout last counted it (logical
     /// px at 100 %, 0 with none): a press in the picker fixes the warnings slot at them
     /// ([`EditorScroll::warn_slot`]).
@@ -529,6 +532,27 @@ fn is_color_row(r: &Row) -> bool {
     r.label == "Color" || r.label == "Fill" || r.label == "Recent"
 }
 
+/// What a pointer move does to a picker drag.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DragMove {
+    /// Set the part the drag started on (and its index into the painted parts).
+    Set(crate::chart_view::PickerPart, usize),
+    /// The button is up: the drag is over.
+    End,
+    /// No drag.
+    None,
+}
+
+/// A move during the picker's drag: only the part the press started on follows it, whatever
+/// part (or anything else) is under the pointer now.
+fn drag_move(active: Option<(crate::chart_view::PickerPart, usize)>, pressed: bool) -> DragMove {
+    match (active, pressed) {
+        (Some((part, k)), true) => DragMove::Set(part, k),
+        (Some(_), false) => DragMove::End,
+        (None, _) => DragMove::None,
+    }
+}
+
 /// The custom color picker under its color row (`crate::color_picker`): the square
 /// (saturation across, brightness down), the hue and opacity sliders, then the color as it
 /// will be, its hex and the eyedropper. The keyboard's part has the accent ring.
@@ -568,42 +592,65 @@ fn picker(
             (f32::from(at.y - b.origin.y) / h).clamp(0.0, 1.0),
         )
     };
+    // A press on a part starts its drag; the moves and the release are followed window-wide
+    // (`follow` below), so the drag never crosses into the next part nor stops at a slider's
+    // edge, and a drag that started elsewhere never sets a color.
     let pointer =
         |el: gpui::Stateful<gpui::Div>, part: PickerPart, k: usize, cx: &mut Context<ChartView>| {
-            let (down, moved) = (es.picker.clone(), es.picker.clone());
+            let (down, drag) = (es.picker.clone(), es.picker_drag.clone());
             el.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view: &mut ChartView, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    drag.set(Some((part, k)));
                     view.picker_drag(true, cx);
                     let (x, y) = frac(down.borrow()[k], ev.position);
                     view.picker_at(part, x, y, cx);
                 }),
             )
-            .on_mouse_move(
-                cx.listener(move |view: &mut ChartView, ev: &MouseMoveEvent, _, cx| {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        let (x, y) = frac(moved.borrow()[k], ev.position);
-                        view.picker_at(part, x, y, cx);
-                    } else {
-                        // A release this part never saw (outside the window): the drag ended.
-                        view.picker_drag(false, cx);
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view: &mut ChartView, _: &gpui::MouseUpEvent, _, cx| {
-                    view.picker_drag(false, cx)
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|view: &mut ChartView, _: &gpui::MouseUpEvent, _, cx| {
-                    view.picker_drag(false, cx)
-                }),
-            )
         };
+    let follow = {
+        let (rects, drag) = (es.picker.clone(), es.picker_drag.clone());
+        let view = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                if drag.get().is_none() {
+                    return;
+                }
+                let (rects_m, drag_m, view_m) = (rects.clone(), drag.clone(), view.clone());
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Capture {
+                        return;
+                    }
+                    match drag_move(drag_m.get(), ev.pressed_button == Some(MouseButton::Left)) {
+                        DragMove::Set(part, k) => {
+                            let (x, y) = frac(rects_m.borrow()[k], ev.position);
+                            let _ = view_m.update(cx, |v, cx| v.picker_at(part, x, y, cx));
+                        }
+                        DragMove::End => {
+                            // A release the window never saw (outside it): the drag ended.
+                            drag_m.set(None);
+                            let _ = view_m.update(cx, |v, cx| v.picker_drag(false, cx));
+                        }
+                        DragMove::None => {}
+                    }
+                });
+                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Capture
+                        || ev.button != MouseButton::Left
+                        || drag.get().is_none()
+                    {
+                        return;
+                    }
+                    drag.set(None);
+                    let _ = view.update(cx, |v, cx| v.picker_drag(false, cx));
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    };
     let on_square = matches!(p.zone, Zone::Saturation | Zone::Brightness);
     let square = div()
         .id("picker-square")
@@ -719,6 +766,7 @@ fn picker(
         .flex()
         .flex_col()
         .gap(crate::zoom::ui(8.0))
+        .child(follow)
         .child(square)
         .child(hue);
     if let Some(o) = p.opacity {
@@ -2075,5 +2123,19 @@ mod tests {
         assert!((top + h - 100.0).abs() < 0.01);
         let (top, _) = thumb(100.0, 400.0, 9999.0).unwrap();
         assert!(top <= 75.0 + 0.01);
+    }
+
+    /// A picker drag sets only the part it started on: moving onto the hue slider from the
+    /// square never changes the hue, and a drag that started elsewhere sets nothing.
+    #[test]
+    fn a_picker_drag_stays_on_its_part() {
+        use crate::chart_view::PickerPart;
+        let square = Some((PickerPart::Square, 0));
+        assert_eq!(
+            drag_move(square, true),
+            DragMove::Set(PickerPart::Square, 0)
+        );
+        assert_eq!(drag_move(square, false), DragMove::End);
+        assert_eq!(drag_move(None, true), DragMove::None);
     }
 }

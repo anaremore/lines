@@ -896,15 +896,21 @@ fn open_sized(at: Option<usize>, size: (f32, f32), cx: &mut App) {
     let id = h.window_id();
     let _ = h.update(cx, |_, window, cx| {
         window.on_window_should_close(cx, move |_, cx| {
-            // A UI font still being tried goes back to the one in force before it.
-            if fonts::end_trial(false) {
-                cx.refresh_windows();
-            }
-            cx.set_global(SettingsWindowGlobal(None));
-            crate::window_size::forget(id);
+            closing(id, cx);
             true
         });
     });
+}
+
+/// The Settings window `id` is closing, however (its ✕, the OS, Esc with any modifier: a
+/// window removed by the app never runs its should-close handler): a UI font still being tried
+/// goes back to the one in force before it, and the window is forgotten.
+fn closing(id: gpui::WindowId, cx: &mut App) {
+    if fonts::end_trial(false) {
+        cx.refresh_windows();
+    }
+    cx.set_global(SettingsWindowGlobal(None));
+    crate::window_size::forget(id);
 }
 
 /// Run a schema palette command: set its value, or open the window at it.
@@ -2264,8 +2270,9 @@ impl SettingsWindow {
             }
             ("escape", ..) => {
                 if self.query.is_empty() {
+                    let id = window.window_handle().window_id();
                     window.remove_window();
-                    cx.set_global(SettingsWindowGlobal(None));
+                    closing(id, cx);
                     return;
                 }
                 self.query.clear();
@@ -5496,5 +5503,22 @@ mod tests {
         put_back(&mut now, wrote);
         assert_eq!(now.get("paper-eval"), Some(&700));
         assert_eq!(now.get("Other"), None);
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod closing_tests {
+    use gpui::TestAppContext;
+
+    /// However Settings closes (Esc with any modifier included), the window is forgotten and
+    /// the window global cleared.
+    #[gpui::test]
+    fn closing_forgets_the_window(cx: &mut TestAppContext) {
+        let id = gpui::WindowId::from(u64::MAX >> 2);
+        crate::window_size::remember(id, (640.0, 420.0), None, (0.0, 0.0));
+        assert!(crate::window_size::applied(id).is_some());
+        cx.update(|cx| super::closing(id, cx));
+        assert!(crate::window_size::applied(id).is_none());
+        assert!(cx.update(|cx| cx.global::<super::SettingsWindowGlobal>().0.is_none()));
     }
 }

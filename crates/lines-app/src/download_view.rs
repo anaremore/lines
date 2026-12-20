@@ -411,6 +411,8 @@ impl DownloadWindow {
             }
             cx.notify();
         } else if !held {
+            // Removed by the app, the window runs no should-close handler: forget it here.
+            crate::window_size::forget(window.window_handle().window_id());
             window.remove_window();
         }
     }
