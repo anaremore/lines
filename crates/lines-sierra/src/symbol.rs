@@ -82,9 +82,10 @@ pub fn contract_for(
         2 => 2000 + sym.year.parse::<u16>().ok()?,
         1 => {
             let d: u16 = sym.year.parse().ok()?;
-            let mut y = last_data_year - last_data_year % 10 + d;
+            // Checked: a corrupt file's last record can give a year near `u16::MAX`.
+            let mut y = (last_data_year - last_data_year % 10).checked_add(d)?;
             if y < last_data_year {
-                y += 10;
+                y = y.checked_add(10)?;
             }
             y
         }
@@ -136,6 +137,10 @@ mod tests {
             None,
             "January is not a listed NQ month"
         );
+        // OCR finding 53: a corrupt file's year near `u16::MAX` is no contract, never an
+        // overflow.
+        assert_eq!(label("MNQZ6.CME", u16::MAX), None);
+        assert_eq!(label("NQH0.CME", u16::MAX), None);
     }
 
     #[test]

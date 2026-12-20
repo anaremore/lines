@@ -386,6 +386,16 @@ fn grouping_fits_the_buffer() {
     assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 3), 2500);
 }
 
+/// OCR finding 42: a span no grouping fits (absurd prices from a corrupt file) gets the
+/// coarsest grouping instead of looping forever, and nothing overflows.
+#[test]
+fn an_absurd_span_gets_the_coarsest_grouping() {
+    let (lo, hi) = (Price(0), Price(20_000_000_000_000_000));
+    assert_eq!(ProfileRows::fit_grouping(1, 1, lo, hi, 4096), u32::MAX);
+    let (lo, hi) = (Price(i64::MIN), Price(i64::MAX));
+    assert_eq!(ProfileRows::fit_grouping(1, i64::MAX, lo, hi, 1), u32::MAX);
+}
+
 /// Trade times come from untrusted files (replays, fuzzing): any `i64` must be accepted
 /// without a panic. Far-out times are clamped by the calendar to its supported years.
 #[test]

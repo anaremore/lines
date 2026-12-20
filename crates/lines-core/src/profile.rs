@@ -401,8 +401,8 @@ impl ProfileRows {
     /// `[lo, hi]` into `capacity` rows: `wanted`, else the DOM presets, then ×10 steps of 25.
     pub fn fit_grouping(wanted: u32, tick: i64, lo: Price, hi: Price, capacity: usize) -> u32 {
         let fits = |g: u32| {
-            let u = (g as i64 * tick).max(1);
-            row_of(hi, u) - row_of(lo, u) < capacity.max(1) as i64
+            let u = (g as i64).saturating_mul(tick).max(1);
+            row_of(hi, u).saturating_sub(row_of(lo, u)) < capacity.max(1) as i64
         };
         let wanted = wanted.max(1);
         if fits(wanted) {
@@ -412,9 +412,10 @@ impl ProfileRows {
             .iter()
             .copied()
             .find(|&g| g > wanted && fits(g));
-        let mut step = 250;
+        let mut step = 250u32;
         while g.is_none() {
-            if fits(step) {
+            // The coarsest grouping when none fits (an absurd span): never an endless loop.
+            if fits(step) || step == u32::MAX {
                 g = Some(step);
             }
             step = step.saturating_mul(10);

@@ -134,7 +134,7 @@ impl PriceScale {
     /// The double is first recovered as an exact rational, so this never rounds.
     pub fn exact_units_from_f64(self, value: f64) -> Result<i64, UnitError> {
         let r = PriceScale::from_f64(value)?;
-        UnitConverter::new(r, self)
+        UnitConverter::new(r, self)?
             .convert(1)
             .ok_or_else(|| UnitError::NotMultiple(value.to_string()))
     }
@@ -211,16 +211,18 @@ pub struct UnitConverter {
 }
 
 impl UnitConverter {
-    pub fn new(from: PriceScale, to: PriceScale) -> Self {
+    /// `Overflow` when the reduced ratio doesn't fit an `i64` (scales from the wire or a
+    /// recording can be absurd: never a panic).
+    pub fn new(from: PriceScale, to: PriceScale) -> Result<Self, UnitError> {
         // value = u_from * from.num/from.den = u_to * to.num/to.den
         // => u_to = u_from * (from.num * to.den) / (from.den * to.num)
         let mul = from.num as i128 * to.den as i128;
         let div = from.den as i128 * to.num as i128;
         let g = gcd128(mul, div);
-        UnitConverter {
-            mul: i64::try_from(mul / g).expect("scale ratio overflow"),
-            div: i64::try_from(div / g).expect("scale ratio overflow"),
-        }
+        Ok(UnitConverter {
+            mul: i64::try_from(mul / g).map_err(|_| UnitError::Overflow)?,
+            div: i64::try_from(div / g).map_err(|_| UnitError::Overflow)?,
+        })
     }
 
     pub fn is_identity(self) -> bool {
@@ -493,14 +495,25 @@ mod tests {
     #[test]
     fn unit_converter() {
         // CQG-style ES quotes in 1/100 → instrument in 1/4 (ticks).
-        let c = UnitConverter::new(PriceScale::decimal(2), PriceScale::new(1, 4));
+        let c = UnitConverter::new(PriceScale::decimal(2), PriceScale::new(1, 4)).unwrap();
         assert_eq!(c.convert(492_525), Some(19_701));
         assert_eq!(c.convert(492_510), None, "off-grid must not round");
-        let id = UnitConverter::new(PriceScale::decimal(2), PriceScale::new(10, 1000));
+        let id = UnitConverter::new(PriceScale::decimal(2), PriceScale::new(10, 1000)).unwrap();
         assert!(id.is_identity());
         // Coarser source → finer target always succeeds.
-        let c = UnitConverter::new(PriceScale::new(1, 64), PriceScale::new(1, 128));
+        let c = UnitConverter::new(PriceScale::new(1, 64), PriceScale::new(1, 128)).unwrap();
         assert_eq!(c.convert(3), Some(6));
+        // OCR finding 43: an absurd scale pair (a wire scale of 1e12 against 1e-7 units) is
+        // an error, never a panic, here and through `exact_units_from_f64`.
+        let wire = PriceScale::from_f64(1e12).unwrap();
+        assert_eq!(
+            UnitConverter::new(wire, PriceScale::decimal(7)),
+            Err(UnitError::Overflow)
+        );
+        assert_eq!(
+            PriceScale::decimal(7).exact_units_from_f64(1e12),
+            Err(UnitError::Overflow)
+        );
     }
 
     #[test]

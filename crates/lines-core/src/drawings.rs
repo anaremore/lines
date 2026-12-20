@@ -538,7 +538,8 @@ pub fn project(d: &Drawing, axis: &TimeAxis<'_>, vp: &Viewport) -> Option<Projec
         }
         Tool::HRay => {
             let x = xa?;
-            if !(0.0..=h).contains(&ya) || x > w {
+            // Anchored right of the plot it still crosses it when extended left.
+            if !(0.0..=h).contains(&ya) || (x > w && !ext_l) {
                 return None;
             }
             out.p0 = (if ext_l { 0.0 } else { x }, ya);

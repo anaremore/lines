@@ -23,6 +23,7 @@ use lines_core::{Aggressor, Bar, BarSeries, Price, Print, Qty, Stitcher, UtcMill
 ///
 /// Prices are catalog units and volumes quantity units (decision 0002): `i128` keeps a heavy
 /// session of a high-priced product far from overflow (BTC: ~5·10²⁶ per day for `p2v9`).
+/// Absurd values (a corrupt recording) saturate, like the sums, never panic or wrap.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sums {
     pub pv3: i128,
@@ -34,8 +35,8 @@ impl Sums {
     pub fn trade(price: Price, qty: Qty) -> Sums {
         let (p, v) = (price.0 as i128, qty.0 as i128);
         Sums {
-            pv3: 3 * p * v,
-            p2v9: 9 * p * p * v,
+            pv3: v.saturating_mul(p).saturating_mul(3),
+            p2v9: v.saturating_mul(p).saturating_mul(p).saturating_mul(9),
             v,
         }
     }
@@ -45,8 +46,8 @@ impl Sums {
         let tp3 = b.high.0 as i128 + b.low.0 as i128 + b.close.0 as i128;
         let v = b.volume.0 as i128;
         Sums {
-            pv3: tp3 * v,
-            p2v9: tp3 * tp3 * v,
+            pv3: tp3.saturating_mul(v),
+            p2v9: tp3.saturating_mul(tp3).saturating_mul(v),
             v,
         }
     }
@@ -631,6 +632,25 @@ mod tests {
 
     fn t(min: i64, ms: i64) -> UtcMillis {
         UtcMillis(min * 60_000 + ms)
+    }
+
+    /// OCR finding 51: absurd prices and sizes (a corrupt recording) saturate the sums,
+    /// never overflow (a panic in debug builds, a wrapped VWAP in release).
+    #[test]
+    fn absurd_values_saturate() {
+        let s = Sums::trade(Price(i64::MAX), Qty(i64::MAX));
+        assert_eq!((s.pv3, s.p2v9), (i128::MAX, i128::MAX));
+        let s = Sums::trade(Price(i64::MIN), Qty(i64::MAX));
+        assert_eq!((s.pv3, s.p2v9), (i128::MIN, i128::MAX));
+        let b = Bar::from_trade(UtcMillis(0), Price(i64::MAX), Qty(i64::MAX));
+        let s = Sums::bar(&b);
+        assert_eq!((s.pv3, s.p2v9), (i128::MAX, i128::MAX));
+        // Ordinary values stay exact.
+        let s = Sums::trade(Price(600_000), Qty(3));
+        assert_eq!(
+            (s.pv3, s.p2v9, s.v),
+            (5_400_000, 9 * 600_000 * 600_000 * 3, 3)
+        );
     }
 
     fn trade(min: i64, ms: i64, p: i64, q: i64) -> Input {
