@@ -72,7 +72,9 @@ impl AgentServer {
                     // Bind first: a second instance (or any run that loses the endpoint)
                     // must fail here, before it touches the token file the running
                     // instance's clients read. Writing the token after a failed bind would
-                    // replace that file, and dropping it would delete it.
+                    // replace that file, and dropping it would delete it. The cost: a client
+                    // in the moment between bind and write reads no token (or a crashed run's
+                    // stale one) and is refused; it connects on a retry.
                     let mut listener = match Listener::bind(&ep_for_thread) {
                         Ok(l) => l,
                         Err(e) => {

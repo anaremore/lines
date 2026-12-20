@@ -2932,6 +2932,9 @@ where
                 strategies_arc.clone(),
                 agent_endpoint_override,
             );
+            if replay_window {
+                agent_runtime.set_replay_window();
+            }
             agent_runtime.set_paper_acting(settings.settings.agent_paper_trading);
             agent_runtime.set_sizes(
                 settings.settings.agent_max_order_qty,
