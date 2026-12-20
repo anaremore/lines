@@ -13,6 +13,7 @@ use crate::agent::{AgentId, AgentLimits, AgentState};
 use crate::broker::Origin;
 use crate::command::{BracketSpec, Command, Envelope, OrderSpec, Reject, RejectCode, Source};
 use crate::extension::AccountKind;
+use crate::position::Position;
 use crate::types::{AccountId, Money, OrderId, OrderKind, Side};
 
 const RATE_WINDOW_MS: i64 = 60_000;
@@ -28,11 +29,11 @@ pub(super) struct AgentGateState {
     pub(super) stop_reason: Option<String>,
     /// Orders placed by `Source::Agent` (used to attribute fills/PnL and cancel on `StopAgent`).
     pub(super) orders: HashSet<OrderId>,
-    /// Open position quantity opened via `Source::Agent` fills, per `(account, contract)`.
-    pub(super) net_qty: HashMap<(AccountId, ContractKey), i64>,
-    /// Average entry price (price units) of open agent position for unrealised PnL tracking.
-    pub(super) avg_price: HashMap<(AccountId, ContractKey), f64>,
-    /// Realised PnL (net of fees) on `Source::Agent` fills for `day`.
+    /// What agent orders opened and nothing has closed yet (exact lots), per account and
+    /// contract ([`TradingCore::agent_on_fill`]). Beside a person's opposite lots it can differ
+    /// in size and side from the account's own position, which is the net of both.
+    pub(super) positions: HashMap<(AccountId, ContractKey), Position>,
+    /// Realised PnL (net of fees) on those positions for `day`, whoever closed them.
     pub(super) realised_today: Money,
     pub(super) day: Option<CivilDate>,
     pub(super) submits: VecDeque<UtcMillis>,
@@ -49,8 +50,7 @@ impl Default for AgentGateState {
             stopped: false,
             stop_reason: None,
             orders: HashSet::new(),
-            net_qty: HashMap::new(),
-            avg_price: HashMap::new(),
+            positions: HashMap::new(),
             realised_today: Money::ZERO,
             day: None,
             submits: VecDeque::new(),
@@ -145,6 +145,31 @@ fn check_legs_against(b: &BracketSpec, mark: Price) -> Result<(), Reject> {
         )));
     }
     Ok(())
+}
+
+/// What someone else's signed `fill` closes of the agent's signed `mine`, the account holding
+/// `before` (the net of the agent's lots and everyone else's): how much is closed, and how much
+/// of it by the fill's own quantity (for its fee).
+///
+/// - A fill that grows the account, or opens it from flat, closes nothing.
+/// - One that shrinks it closes the others' lots first, then the agent's.
+/// - One that takes it to flat, or through it, closes all the agent has.
+fn others_fill_closes(mine: i64, before: i64, fill: i64) -> (i64, i64) {
+    let closes = |held: i64, fill: i64| {
+        if held.signum() == -fill.signum() {
+            held.abs().min(fill.abs())
+        } else {
+            0
+        }
+    };
+    let off = closes(before, fill);
+    if off == 0 {
+        return (0, 0);
+    }
+    let left = fill.abs() - closes(before - mine, fill);
+    let hit = closes(mine, fill.signum() * left);
+    let closed = if off == before.abs() { mine.abs() } else { hit };
+    (closed, hit)
 }
 
 impl TradingCore {
@@ -279,12 +304,7 @@ impl TradingCore {
             return Err(deny(format!("agent stopped: {reason}")));
         }
 
-        // Roll daily PnL tracker on UTC day change.
-        let today = CivilDate::from_utc(now);
-        if self.agent.day != Some(today) {
-            self.agent.day = Some(today);
-            self.agent.realised_today = Money::ZERO;
-        }
+        self.agent_roll_day(now);
 
         // Check daily loss before accepting new risk.
         if self.agent_total_pnl_today() <= Money(-self.agent.limits.max_daily_loss.0) {
@@ -469,56 +489,49 @@ impl TradingCore {
         }
     }
 
-    /// Attribute a fill on an agent-owned order to daily PnL and auto-trip `StopAgent` if
-    /// `max_daily_loss` is breached (decision 0040 §4).
+    /// Count a fill toward the agent's daily PnL, and auto-trip `StopAgent` if `max_daily_loss`
+    /// is breached (decision 0040 §4).
+    ///
+    /// The agent keeps its own book, apart from everyone else's lots on the account. Its orders
+    /// (a bracket's exits too) fill into it whole. Any other fill, a Flatten's (its own
+    /// included), a person's or a rule's, closes what [`others_fill_closes`] says, at the fill's
+    /// price and with its share of the fee. So a loss counts whoever closes it.
     pub(super) fn agent_on_fill(
         &mut self,
         order: &crate::order::Order,
         price: Price,
         qty: Qty,
-        realised: Money,
         fee: Money,
+        after: i64,
         now: UtcMillis,
     ) {
-        if !self.agent.orders.contains(&order.id) {
+        let key = (order.account.clone(), order.contract);
+        let owned = self.agent.orders.contains(&order.id)
+            || order.parent.is_some_and(|p| self.agent.orders.contains(&p));
+        if !owned && !self.agent.positions.contains_key(&key) {
             return;
         }
-        let today = CivilDate::from_utc(now);
-        if self.agent.day != Some(today) {
-            self.agent.day = Some(today);
-            self.agent.realised_today = Money::ZERO;
-        }
-        self.agent.realised_today = Money(self.agent.realised_today.0 + realised.0 - fee.0);
-
-        // Track net agent position & average entry price for unrealised PnL calculation.
-        let key = (order.account.clone(), order.contract);
-        let signed = match order.side {
-            Side::Buy => qty.0,
-            Side::Sell => -qty.0,
+        self.agent_roll_day(now);
+        let Some(spec) = self.specs.get(&order.contract) else {
+            return;
         };
-        let cur = self.agent.net_qty.get(&key).copied().unwrap_or(0);
-        let next = cur + signed;
-        if next == 0 {
-            self.agent.net_qty.remove(&key);
-            self.agent.avg_price.remove(&key);
+        let pos = self.agent.positions.entry(key.clone()).or_default();
+        let mut realised = Money::ZERO;
+        if owned {
+            realised += spec.money(pos.apply_fill(order.side, price, qty), 1) - fee;
         } else {
-            let prev_avg = self
-                .agent
-                .avg_price
-                .get(&key)
-                .copied()
-                .unwrap_or(price.0 as f64);
-            let new_avg = if cur == 0 || cur.signum() != next.signum() {
-                price.0 as f64
-            } else if cur.signum() == signed.signum() {
-                (prev_avg * cur.abs() as f64 + price.0 as f64 * signed.abs() as f64)
-                    / next.abs() as f64
-            } else {
-                prev_avg
-            };
-            self.agent.net_qty.insert(key.clone(), next);
-            self.agent.avg_price.insert(key, new_avg);
+            let (mine, fill) = (pos.qty(), order.side.sign() * qty.0);
+            let (closed, hit) = others_fill_closes(mine, after - fill, fill);
+            if closed > 0 {
+                let side = if mine > 0 { Side::Sell } else { Side::Buy };
+                realised += spec.money(pos.apply_fill(side, price, Qty(closed)), 1);
+                realised -= Money(fee.0 * hit as i128 / qty.0.max(1) as i128);
+            }
         }
+        if pos.is_flat() {
+            self.agent.positions.remove(&key);
+        }
+        self.agent.realised_today += realised;
 
         if !self.agent.stopped
             && self.agent_total_pnl_today() <= Money(-self.agent.limits.max_daily_loss.0)
@@ -531,37 +544,46 @@ impl TradingCore {
         }
     }
 
-    fn agent_total_pnl_today(&self) -> Money {
-        let mut total = self.agent.realised_today.0;
-        for ((_, contract), &qty) in &self.agent.net_qty {
-            if qty == 0 {
-                continue;
+    /// A paper reset takes the account's positions away with no fill: what the agent still has
+    /// there (only beside a person's equal opposite lots, the account being flat) is realised at
+    /// the mark, so a reset never erases its loss or leaves it a position.
+    pub(super) fn agent_settle(&mut self, now: UtcMillis, account: &AccountId) {
+        self.agent_roll_day(now);
+        let (marks, specs) = (&self.marks, &self.specs);
+        let mut realised = Money::ZERO;
+        self.agent.positions.retain(|(a, k), pos| {
+            if a != account {
+                return true;
             }
-            let Some(&avg) = self.agent.avg_price.get(&(
-                self.agent
-                    .net_qty
-                    .keys()
-                    .find(|(_, c)| c == contract)
-                    .map(|(a, _)| a.clone())
-                    .unwrap_or_else(|| AccountId::new("")),
-                *contract,
-            )) else {
-                continue;
-            };
-            let Some(last) = self.marks.get(contract).and_then(|m| m.price()) else {
-                continue;
-            };
-            let Some(prod) = lines_feed::catalog::get(contract.product) else {
-                continue;
-            };
-            let diff_px = (last.0 as f64 - avg) * prod.price.scale.num() as f64
-                / prod.price.scale.den().max(1) as f64;
-            let pv = prod.point_value.num as f64 / prod.point_value.den.max(1) as f64;
-            let qty_f = qty as f64 / 10f64.powi(prod.qty.decimals as i32);
-            let unrealised_dollars = diff_px * pv * qty_f;
-            total += (unrealised_dollars * Money::UNITS_PER_WHOLE as f64).round() as i128;
+            if let (Some(mark), Some(spec)) = (marks.get(k).and_then(|m| m.price()), specs.get(k)) {
+                realised += spec.money(pos.unrealised(mark), 1);
+            }
+            false
+        });
+        self.agent.realised_today += realised;
+    }
+
+    /// Roll the daily PnL on a UTC day change.
+    fn agent_roll_day(&mut self, now: UtcMillis) {
+        let today = CivilDate::from_utc(now);
+        if self.agent.day != Some(today) {
+            self.agent.day = Some(today);
+            self.agent.realised_today = Money::ZERO;
         }
-        Money(total)
+    }
+
+    /// Realised today plus open on every position the agent holds, each at its own prices.
+    fn agent_total_pnl_today(&self) -> Money {
+        let mut total = self.agent.realised_today;
+        for ((_, contract), pos) in &self.agent.positions {
+            if let (Some(mark), Some(spec)) = (
+                self.marks.get(contract).and_then(|m| m.price()),
+                self.specs.get(contract),
+            ) {
+                total += spec.money(pos.unrealised(mark), 1);
+            }
+        }
+        total
     }
 
     /// Trip the agent kill switch, cancel all open agent orders, and optionally flatten
@@ -587,11 +609,13 @@ impl TradingCore {
             cancelled.push(order);
         }
         if flatten {
+            // Only where the account is on the agent's side: against a person's larger opposite
+            // position, a Flatten would close theirs.
             let positions: Vec<(AccountId, ContractKey)> = self
                 .agent
-                .net_qty
+                .positions
                 .iter()
-                .filter(|(_, q)| **q != 0)
+                .filter(|((a, k), p)| self.position(a, *k).signum() == p.qty().signum())
                 .map(|(k, _)| k.clone())
                 .collect();
             for (account, contract) in positions {
@@ -606,5 +630,35 @@ impl TradingCore {
             }
         }
         cancelled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::others_fill_closes;
+
+    #[test]
+    fn someone_elses_fill_closes_the_agents_lots_only_with_the_accounts() {
+        for (mine, before, fill, want, why) in [
+            (1, 1, -1, (1, 1), "the agent alone, closed"),
+            (2, 2, -1, (1, 1), "the agent alone, reduced"),
+            (1, 1, -2, (1, 1), "reversed"),
+            (1, 1, 1, (0, 0), "added beside it"),
+            (1, 3, -1, (0, 0), "theirs first"),
+            (1, 3, -2, (0, 0), "theirs exactly"),
+            (1, 3, -3, (1, 1), "theirs, then the agent's"),
+            (1, 0, -1, (0, 0), "opened from an offset flat"),
+            (1, 0, 1, (0, 0), "their offset bought back"),
+            (1, -1, -1, (0, 0), "their short grown"),
+            (1, -2, 1, (0, 0), "their short reduced"),
+            (1, -1, 1, (1, 0), "flat by closing theirs: all of it"),
+            (1, -1, 2, (1, 0), "through flat"),
+            (3, 2, -1, (1, 1), "the agent reduced, their short kept"),
+            (3, 2, -2, (3, 2), "flat beside their short"),
+        ] {
+            assert_eq!(others_fill_closes(mine, before, fill), want, "{why}");
+            let mirrored = others_fill_closes(-mine, -before, -fill);
+            assert_eq!(mirrored, want, "{why}, mirrored");
+        }
     }
 }
