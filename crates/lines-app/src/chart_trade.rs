@@ -593,11 +593,11 @@ pub enum Release {
 }
 
 /// A position-line release with several working exits of that kind: which one is the trader's
-/// choice, on its own tag.
-pub const SEVERAL_STOPS: &str = "several stops on this position: drag a stop's own tag";
-pub const SEVERAL_TARGETS: &str = "several targets on this position: drag a target's own tag";
+/// choice. It names no other way: stops at one price share a tag, which only lists them.
+pub const SEVERAL_STOPS: &str = "this position has several stops: none moved";
+pub const SEVERAL_TARGETS: &str = "this position has several targets: none moved";
 /// On a group the line stands for every member's position, an exit for one member's only.
-pub const EXIT_ON_GROUP: &str = "not on a group yet: drag an exit's own tag, or pick one account";
+pub const EXIT_ON_GROUP: &str = "not on a group yet: pick one account";
 
 /// The position's working exits of one kind.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -2655,14 +2655,16 @@ mod tests {
         }
     }
 
-    /// Open code review, finding 3: a bracket still waiting for its entry isn't the open
-    /// position's, so a drag of the position line places the position's own exit and never
-    /// moves the waiting one.
-    #[test]
-    fn a_waiting_brackets_legs_are_not_the_positions_exits() {
-        use PositionExit::{None as No, One, Several};
-        use lines_trading::{Order, OrderState};
-        let order = |id, role, side, stop, state, parent: Option<u64>| Order {
+    /// A one-lot order on the ES contract: a stop at 5800.00 or a limit at 5820.00.
+    fn order(
+        id: u64,
+        role: Role,
+        side: Side,
+        stop: bool,
+        state: lines_trading::OrderState,
+        parent: Option<u64>,
+    ) -> lines_trading::Order {
+        lines_trading::Order {
             id: OrderId(id),
             account: AccountId::new("paper"),
             contract: es_contract(),
@@ -2684,7 +2686,93 @@ mod tests {
             updated: lines_core::UtcMillis(0),
             reduce_only: false,
             overfill: Qty(0),
+        }
+    }
+
+    /// Through the trading cache, as a frame reads it: a long beside a bracket whose entry has no
+    /// fill has no exits, so both drags place its own; from the entry's first fill the bracket's
+    /// legs are the position's, acknowledged or working; another bracket's make it several.
+    #[test]
+    fn a_frame_reads_the_positions_exits_from_the_cache() {
+        use PositionExit::{None as No, One, Several};
+        use lines_trading::{Event, Order, OrderState};
+        let account = AccountId::new("paper");
+        let exits = |entry: Order, legs: OrderState, more: Vec<Order>, qty: i64| {
+            let mut events = vec![Event::Position(lines_trading::PositionView {
+                account: account.clone(),
+                contract: es_contract(),
+                qty,
+                avg_price: (qty != 0).then_some(581_000.0),
+                unrealised: lines_trading::Money::ZERO,
+                marked_at: None,
+            })];
+            let mut orders = vec![
+                entry,
+                order(
+                    2,
+                    Role::TakeProfit,
+                    Side::Sell,
+                    false,
+                    legs.clone(),
+                    Some(1),
+                ),
+                order(3, Role::StopLoss, Side::Sell, true, legs, Some(1)),
+            ];
+            orders.extend(more);
+            events.extend(orders.into_iter().map(Event::Order));
+            let cache = TradeCache::for_test(events);
+            let mut ct = ChartTradeState::default();
+            ct.prepare(&cache, std::slice::from_ref(&account), Some(es_contract()));
+            (ct.pos_exits, ct.exits())
         };
+        let entry = |state, qty, filled| Order {
+            qty: Qty(qty),
+            filled: Qty(filled),
+            ..order(1, Role::Entry, Side::Buy, false, state, None)
+        };
+        let waiting = || entry(OrderState::Working, 2, 0);
+        let part = || entry(OrderState::PartiallyFilled, 2, 1);
+        let own = [One(OrderId(2)), One(OrderId(3))];
+        assert_eq!(
+            exits(waiting(), OrderState::Acked, vec![], 1),
+            ([No, No], (false, false)),
+            "a waiting bracket: the handles show and a drag places"
+        );
+        for legs in [OrderState::Acked, OrderState::Working] {
+            assert_eq!(exits(part(), legs, vec![], 1), (own, (true, true)));
+        }
+        let filled = entry(OrderState::Filled, 2, 2);
+        assert_eq!(
+            exits(filled, OrderState::Acked, vec![], 2),
+            (own, (true, true)),
+            "the entry is gone from the open orders"
+        );
+        let other = order(
+            9,
+            Role::StopLoss,
+            Side::Sell,
+            true,
+            OrderState::Working,
+            None,
+        );
+        assert_eq!(
+            exits(part(), OrderState::Working, vec![other], 2).0,
+            [One(OrderId(2)), Several]
+        );
+        assert_eq!(
+            exits(part(), OrderState::Working, vec![], 0),
+            ([No, No], (false, false)),
+            "flat"
+        );
+    }
+
+    /// Open code review, finding 3: a bracket still waiting for its entry isn't the open
+    /// position's, so a drag of the position line places the position's own exit and never
+    /// moves the waiting one.
+    #[test]
+    fn a_waiting_brackets_legs_are_not_the_positions_exits() {
+        use PositionExit::{None as No, One, Several};
+        use lines_trading::{Order, OrderState};
         let legs = |state: OrderState, parent| {
             vec![
                 order(
