@@ -665,30 +665,28 @@ pub(crate) struct Recorder {
     writer: Option<Writer<std::io::BufWriter<std::fs::File>>>,
     /// `--record-levels` (see [`recorder_slot`]).
     pinned: bool,
-    /// Logged that another contract's recorder holds the file ([`files_open`]).
+    /// Logged that another contract claimed the file ([`file_claims`]).
     shared_warned: bool,
 }
 
-/// Level files with a writer open. The file is named by source and product only (a replay
-/// looks it up by the chart's symbol), so two contracts of one product would share it: the
-/// first to write keeps it until it stops; the other records nothing meanwhile.
-fn files_open() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
-    static F: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+/// Which contract each level file was claimed by this run. The file is named by source and
+/// product only (a replay looks it up by the chart's symbol), so two contracts of one product
+/// would share it: the first to write keeps it for the run (it may start it over, as a
+/// restart into the same folder does); another contract never writes it, even after the
+/// first stops, so it never replaces that contract's levels with its own.
+fn file_claims() -> &'static Mutex<HashMap<PathBuf, Option<ContractKey>>> {
+    static F: OnceLock<Mutex<HashMap<PathBuf, Option<ContractKey>>>> = OnceLock::new();
     F.get_or_init(Default::default)
-}
-
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        if self.writer.take().is_some() {
-            files_open().lock().remove(&self.path);
-        }
-    }
 }
 
 impl Recorder {
     fn write(&mut self, time: UtcMillis, frames: &[LevelFrame]) {
         if self.writer.is_none() {
-            if !files_open().lock().insert(self.path.clone()) {
+            let claimed = *file_claims()
+                .lock()
+                .entry(self.path.clone())
+                .or_insert(self.header.contract);
+            if claimed != self.header.contract {
                 if !self.shared_warned {
                     self.shared_warned = true;
                     tracing::warn!(
@@ -703,7 +701,6 @@ impl Recorder {
             match Writer::create(&self.path, &self.header) {
                 Ok(w) => self.writer = Some(w),
                 Err(e) => {
-                    files_open().lock().remove(&self.path);
                     tracing::warn!("levels: can't record to {}: {e}", self.path.display());
                     return;
                 }

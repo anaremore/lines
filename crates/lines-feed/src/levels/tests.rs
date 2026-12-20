@@ -481,8 +481,8 @@ fn a_recording_started_mid_session_begins_with_the_newest_batch() {
 }
 
 /// OCR finding 28: two contract months of one product share the product's file name; the
-/// first to record keeps the file, the second never truncates or interleaves it, and takes
-/// it once the first stops.
+/// first to record keeps the file for the run, and the second never truncates, interleaves
+/// or replaces it, even after the first stops. The first may start it over.
 #[test]
 fn two_contracts_of_one_product_never_write_one_file_at_once() {
     let dir = lines_core::scratch::Scratch::new("levels-two-months");
@@ -511,12 +511,23 @@ fn two_contracts_of_one_product_never_write_one_file_at_once() {
     runtime::begin(&rec_h, &last, Some(&dir), "demo", &hh);
     assert_eq!(contract(&path), z26.contract, "the first keeps the file");
     assert_eq!(read_recording(&path, "demo", "ES").unwrap().len(), 1);
-    // The first stops: the second's next batch starts the file over for its contract.
+    // The first stops (its chart closed): the second still leaves the file alone.
     runtime::begin(&rec_z, &last, None, "demo", &hz);
+    drop(rec_z);
     runtime::begin(&rec_h, &last, Some(&dir), "demo", &hh);
-    assert_eq!(contract(&path), h27.contract);
+    assert_eq!(
+        contract(&path),
+        z26.contract,
+        "never replaced by another month"
+    );
     assert_eq!(read_recording(&path, "demo", "ES").unwrap().len(), 1);
     runtime::begin(&rec_h, &last, None, "demo", &hh);
+    // The first contract again (a restart into the folder): it may.
+    let rec_z = runtime::recorder_slot(&*src, &z26, None, false);
+    runtime::begin(&rec_z, &last, Some(&dir), "demo", &hz);
+    assert_eq!(contract(&path), z26.contract);
+    assert_eq!(read_recording(&path, "demo", "ES").unwrap().len(), 1);
+    runtime::begin(&rec_z, &last, None, "demo", &hz);
 }
 
 #[test]
@@ -956,12 +967,17 @@ fn a_failed_refresh_after_refused_levels_is_stale() {
                 rec,
                 Default::default(),
             ));
-            while !cell
-                .read()
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("service down"))
-            {
+            // Read before the 1 s reconnect backoff ends (a new transport would send the
+            // refused map again); bounded, so a regression fails rather than hangs.
+            for _ in 0..5_000 {
+                if cell
+                    .read()
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("service down"))
+                {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             task.abort();

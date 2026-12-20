@@ -367,6 +367,8 @@ fn days_before(
             OlderFor::Minutes => *d <= own,
             OlderFor::Trades(_) => *d < own,
         })
+        // Coverage, not trades: a covered stretch with no trades (a closed market the feed
+        // stayed connected across) still counts, and a step of only such dates reads nothing.
         .filter(|&d| {
             let (open, close) = partition::trade_date_span(product, d);
             covered.overlaps(open.0, close.0.min(oldest.0) - 1)
