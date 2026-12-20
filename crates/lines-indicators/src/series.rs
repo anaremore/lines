@@ -69,12 +69,14 @@ impl Sums {
         if self.v <= 0 {
             return None;
         }
-        let var = match (
-            self.p2v9.checked_mul(self.v),
-            self.pv3.checked_mul(self.pv3),
-        ) {
-            (Some(a), Some(b)) => (a - b).max(0) as f64 / (9.0 * (self.v as f64).powi(2)),
-            _ => {
+        let exact = self
+            .p2v9
+            .checked_mul(self.v)
+            .zip(self.pv3.checked_mul(self.pv3))
+            .and_then(|(a, b)| a.checked_sub(b));
+        let var = match exact {
+            Some(d) => d.max(0) as f64 / (9.0 * (self.v as f64).powi(2)),
+            None => {
                 let m = self.pv3 as f64 / (3.0 * self.v as f64);
                 (self.p2v9 as f64 / (9.0 * self.v as f64) - m * m).max(0.0)
             }
@@ -645,6 +647,13 @@ mod tests {
         let b = Bar::from_trade(UtcMillis(0), Price(i64::MAX), Qty(i64::MAX));
         let s = Sums::bar(&b);
         assert_eq!((s.pv3, s.p2v9), (i128::MAX, i128::MAX));
+        // A saturated sum's deviation falls back to floats, never overflows.
+        let s = Sums {
+            pv3: 1,
+            p2v9: i128::MIN,
+            v: 1,
+        };
+        assert!(s.std_dev().is_some());
         // Ordinary values stay exact.
         let s = Sums::trade(Price(600_000), Qty(3));
         assert_eq!(
