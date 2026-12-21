@@ -611,7 +611,8 @@ pub enum PositionExit {
 /// The exits of a signed `position` among its contract's open `orders`: `[target, stop]`. Only
 /// orders that close this position now: on its closing side, with something left, and not a
 /// bracket's leg still waiting for its entry's first fill (`waits`: whether that entry is). Such
-/// a leg protects what the entry will open, never what is already held.
+/// a leg protects what the entry will open, never what is already held. A plain working stop
+/// that protects the position (`trade_bar::protects`) is a stop too.
 pub fn position_exits<'a>(
     orders: impl Iterator<Item = &'a lines_trading::Order>,
     position: i64,
@@ -628,6 +629,9 @@ pub fn position_exits<'a>(
         let slot = match order_mark(o).map(|m| MarkRole::of(&m)) {
             Some(MarkRole::Target) => &mut out[0],
             Some(MarkRole::Stop) => &mut out[1],
+            // A plain stop that protects the position (placed on the DOM, no larger than it)
+            // is its stop, as BE and the position card count it (`trade_bar::protects`).
+            Some(MarkRole::Entry) if crate::trade_bar::protects(o, position) => &mut out[1],
             Some(MarkRole::Entry) | None => continue,
         };
         *slot = match slot {
@@ -1718,7 +1722,22 @@ impl ChartTradeState {
     pub fn feed_changed(&mut self) -> Option<&'static str> {
         self.strip_pick = None;
         self.group_menu = None;
+        // A drag in progress belongs to the old market: its release would modify that order at a
+        // price read from the new axis.
+        self.abort_drags();
         self.discard(DISCARDED_SYMBOL)
+    }
+
+    /// End every order drag (a tag, a stack, a handle, the position line) and a pressed ×,
+    /// nothing sent.
+    pub fn abort_drags(&mut self) {
+        self.drag = None;
+        self.drag_stack.clear();
+        self.stack_tag = None;
+        self.adding = None;
+        self.pos_drag = false;
+        self.add_from = None;
+        self.closing = None;
     }
 
     /// Drop the staged order (and a drag of it), nothing sent: `why` if one was staged.
@@ -2813,7 +2832,27 @@ mod tests {
         let mut done = legs(OrderState::Working, 1);
         done[1].filled = Qty(1);
         assert_eq!(exits(&done, 1), [One(OrderId(2)), No]);
-        // A reduce-only exit counts once sent; a plain order never does.
+        // A plain working stop on the closing side, no larger than the position, is its stop
+        // (as BE and the position card count it); one larger than the position, or a plain
+        // limit, isn't.
+        let plain = order(9, Role::Single, Side::Sell, true, OrderState::Working, None);
+        assert_eq!(
+            exits(std::slice::from_ref(&plain), 1),
+            [No, One(OrderId(9))]
+        );
+        let mut big = plain.clone();
+        big.qty = Qty(2);
+        assert_eq!(exits(std::slice::from_ref(&big), 1), [No, No]);
+        let limit = order(
+            10,
+            Role::Single,
+            Side::Sell,
+            false,
+            OrderState::Working,
+            None,
+        );
+        assert_eq!(exits(std::slice::from_ref(&limit), 1), [No, No]);
+        // A reduce-only exit counts once sent; a plain order not yet working never does.
         let mut single = order(
             8,
             Role::Single,
@@ -2828,6 +2867,31 @@ mod tests {
             exits(std::slice::from_ref(&single), 1),
             [No, One(OrderId(8))]
         );
+    }
+
+    /// A symbol change ends any order drag in progress (its release would modify the old
+    /// market's order at a price read from the new axis) and a pressed ×.
+    #[test]
+    fn a_symbol_change_ends_order_drags() {
+        let mut ct = ChartTradeState::default();
+        ct.drag = Some(crate::dom_orders::DragOrder::new(
+            OrderId(1),
+            p(5800.0),
+            [None; 2],
+        ));
+        ct.drag_stack = vec![OrderId(1), OrderId(2)];
+        ct.stack_tag = Some((1, 10.0));
+        ct.adding = Some(AddExit {
+            target: false,
+            to: p(5790.0),
+        });
+        ct.pos_drag = true;
+        ct.add_from = Some(p(5800.0));
+        ct.closing = Some(1);
+        ct.feed_changed();
+        assert!(ct.drag.is_none() && ct.drag_stack.is_empty() && ct.stack_tag.is_none());
+        assert!(ct.adding.is_none() && !ct.pos_drag && ct.add_from.is_none());
+        assert!(ct.closing.is_none());
     }
 
     /// A chart shows no switch: its exits go out only through a linked DOM's switch, on the
