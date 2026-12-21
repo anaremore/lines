@@ -2710,14 +2710,17 @@ impl Render for JournalView {
     }
 }
 
-/// A plain click on a row: it becomes the one selected trade, unless `keep` (a click on Tags
-/// inside the selection, which edits the whole selection) leaves the selection as it is.
+/// A plain click on a row: it becomes the one selected trade. With `keep` (a click on Tags
+/// inside the selection, which edits the whole selection) the others stay selected with it; it
+/// still leads, so the tag editor opens under it.
 fn plain_click(selected: &mut Option<String>, also: &mut Vec<String>, id: &str, keep: bool) {
+    let led = selected.replace(id.to_owned());
     if keep {
-        return;
+        also.retain(|x| x != id);
+        also.extend(led.filter(|x| x != id));
+    } else {
+        also.clear();
     }
-    also.clear();
-    *selected = Some(id.to_owned());
 }
 
 #[cfg(test)]
@@ -3334,8 +3337,11 @@ mod tests {
         let mut selected = Some("t0".to_owned());
         let mut also = vec!["t1".to_owned(), "t2".to_owned()];
         plain_click(&mut selected, &mut also, "t1", true);
-        assert_eq!(selected.as_deref(), Some("t0"));
-        assert_eq!(also, ["t1", "t2"]);
+        assert_eq!(selected.as_deref(), Some("t1"), "the clicked row leads");
+        assert_eq!(also, ["t2", "t0"]);
+        plain_click(&mut selected, &mut also, "t1", true);
+        assert_eq!(selected.as_deref(), Some("t1"));
+        assert_eq!(also, ["t2", "t0"]);
         plain_click(&mut selected, &mut also, "t2", false);
         assert_eq!(selected.as_deref(), Some("t2"));
         assert!(also.is_empty());

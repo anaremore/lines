@@ -1818,68 +1818,64 @@ fn session_levels_add_edit_and_remove() {
     assert!(set.indicators.is_empty());
 }
 
-/// Removing an earlier indicator moves the open editor with its study, never onto the one
-/// that took its index; a template closes it.
+/// However the chart's studies change (the menu, the legend, an undo, another chart), the open
+/// editor stays on its own study or closes; it never lands on the one that took its index.
 #[test]
-fn the_editor_follows_its_study_when_an_earlier_one_goes() {
-    let mut m = StudyMenu {
-        editing: Some(StudyRef::Vwap(1)),
-        ..StudyMenu::default()
-    };
-    assert!(
-        m.local(MenuCmd::Set(StudyAction::Remove(StudyRef::Vwap(0))))
-            .is_some()
-    );
-    assert_eq!(m.editing, Some(StudyRef::Vwap(0)));
-    // A later one, or footprint, leaves it where it is.
-    let _ = m.local(MenuCmd::Set(StudyAction::Remove(StudyRef::Ma(3))));
-    let _ = m.local(MenuCmd::Set(StudyAction::Remove(StudyRef::Footprint)));
-    assert_eq!(m.editing, Some(StudyRef::Vwap(0)));
-    // Its own removal closes it.
-    let _ = m.local(MenuCmd::Set(StudyAction::Remove(StudyRef::Vwap(0))));
-    assert_eq!(m.editing, None);
-    m.editing = Some(StudyRef::Ma(2));
-    assert!(m.local(MenuCmd::ApplyTemplate("t".into())).is_some());
-    assert_eq!(m.editing, None);
-}
-
-/// A draft reopened after its chart's indicators changed (a study removed from the legend or
-/// another chart, an undo) closes its editor: the index may name another study now. Unchanged,
-/// restyled (Esc from the style editor) or hidden, it reopens where it was.
-#[test]
-fn a_draft_reopened_on_other_studies_closes_its_editor() {
+fn the_editor_follows_its_study_or_closes() {
     let vwap = |r: &str| -> IndicatorConfig {
         serde_json::from_str(&format!(
             r#"{{"kind": "vwap", "reset": "{r}", "bands": 0}}"#
         ))
         .unwrap()
     };
-    let three = vec![vwap("eth"), vwap("rth"), vwap("eth")];
-    let mut m = StudyMenu {
-        editing: Some(StudyRef::Vwap(1)),
-        ..StudyMenu::default()
+    let after = |old: &[IndicatorConfig], new: &[IndicatorConfig], at: StudyRef| {
+        let mut m = StudyMenu {
+            editing: Some(at),
+            ..StudyMenu::default()
+        };
+        m.studies_changed(old, new);
+        m.editing
     };
-    m.shut_over(&three);
-    m.reopened_on(&three);
-    assert_eq!(m.editing, Some(StudyRef::Vwap(1)));
+    let (eth, rth) = (vwap("eth"), vwap("rth"));
+    let two = [eth.clone(), rth.clone()];
+    let three = [eth.clone(), rth.clone(), eth.clone()];
+    let at = |i| Some(StudyRef::Vwap(i));
+    // Nothing changed; then its own look and options, set in place.
+    assert_eq!(after(&three, &three, StudyRef::Vwap(1)), at(1));
     let mut restyled = three.clone();
     if let IndicatorConfig::Vwap { color, .. } = &mut restyled[1] {
         *color = 3;
     }
-    restyled[0].display_mut().hidden = true;
-    m.shut_over(&three);
-    m.reopened_on(&restyled);
-    assert_eq!(m.editing, Some(StudyRef::Vwap(1)));
-    let moved = vec![vwap("rth"), vwap("eth"), vwap("eth")];
-    for changed in [&three[1..], &moved] {
-        let mut m = m.clone();
-        m.shut_over(&three);
-        m.reopened_on(changed);
-        assert_eq!(m.editing, None);
-        // An editor without an index has nothing to go stale.
-        m.editing = Some(StudyRef::Profile);
-        m.shut_over(&three);
-        m.reopened_on(changed);
-        assert_eq!(m.editing, Some(StudyRef::Profile));
-    }
+    assert_eq!(after(&three, &restyled, StudyRef::Vwap(1)), at(1));
+    // An earlier one removed (and put back by an undo), a later one, its own.
+    assert_eq!(after(&three, &three[1..], StudyRef::Vwap(1)), at(0));
+    assert_eq!(after(&three[1..], &three, StudyRef::Vwap(0)), at(1));
+    assert_eq!(after(&three, &two, StudyRef::Vwap(1)), at(1));
+    assert_eq!(after(&two, &two[..1], StudyRef::Vwap(1)), None);
+    // Moved, looks alone apart: never onto the other one.
+    let swapped = [rth.clone(), eth.clone()];
+    assert_eq!(after(&two, &swapped, StudyRef::Vwap(0)), None);
+    let looks = [restyled[1].clone(), rth.clone()];
+    let looks_swapped = [rth.clone(), restyled[1].clone()];
+    assert_eq!(after(&looks, &looks_swapped, StudyRef::Vwap(0)), None);
+    // Another kind in its place.
+    let ma: IndicatorConfig = IndicatorConfig::Ma {
+        spec: Default::default(),
+        color: 0,
+        display: Default::default(),
+        style: Default::default(),
+    };
+    assert_eq!(after(&two, &[eth, ma], StudyRef::Vwap(1)), None);
+    // An editor without an index has nothing to go stale.
+    assert_eq!(
+        after(&three, &[], StudyRef::Profile),
+        Some(StudyRef::Profile)
+    );
+    // A template closes any.
+    let mut m = StudyMenu {
+        editing: at(0),
+        ..StudyMenu::default()
+    };
+    assert!(m.local(MenuCmd::ApplyTemplate("t".into())).is_some());
+    assert_eq!(m.editing, None);
 }

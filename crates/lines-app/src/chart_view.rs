@@ -1389,6 +1389,10 @@ impl ChartView {
         self.separate_studies = on;
         self.synced_studies = None;
         if !on {
+            // The symbol's studies replace this chart's: no editor stays on an index.
+            for m in self.study_menu.iter_mut().chain(&mut self.study_draft) {
+                m.close_editor();
+            }
             self.join_symbol_studies(false, cx);
         }
         self.seen_levels = u64::MAX;
@@ -1447,8 +1451,13 @@ impl ChartView {
         if !self.legend_hover_pinned && self.legend_hover.as_ref().is_some_and(|r| !s.lists(r)) {
             self.legend_hover = None;
         }
+        // The Studies menu's editor, open or kept as a draft, stays on its study.
+        let old = self.studies.configs();
+        for m in self.study_menu.iter_mut().chain(&mut self.study_draft) {
+            m.studies_changed(&old, &s.indicators);
+        }
         // A restyle keeps the studies' engine nodes; anything else builds them anew.
-        if s.indicators != self.studies.configs() && !self.studies.restyle(&s.indicators) {
+        if s.indicators != old && !self.studies.restyle(&s.indicators) {
             self.set_indicator_configs(s.indicators);
         }
         self.set_study_styles(&s.styles);
@@ -1583,7 +1592,6 @@ impl ChartView {
         self.close_popover(Kind::Timeframe, cx);
         self.close_popover(Kind::Account, cx);
         let mut m = popover::reopen(&mut self.study_draft);
-        m.reopened_on(&self.studies.configs());
         let items = self.menu_items(&m, cx);
         m.clamp(&items);
         self.study_menu = Some(m);
@@ -1602,10 +1610,8 @@ impl ChartView {
         match kind {
             Kind::Studies => {
                 // The draft keeps the editor, not an open list (its rows could be stale).
-                let indicators = self.studies.configs();
                 if let Some(m) = self.study_menu.as_mut() {
                     m.drop = None;
-                    m.shut_over(&indicators);
                 }
                 if !popover::shut(&mut self.study_menu, &mut self.study_draft) {
                     return;
@@ -12991,6 +12997,52 @@ mod symbol_studies_tests {
         sync(&c, cx);
         assert!(!c.read_with(cx, |c, _| c.separate_studies));
         assert_eq!(indicators(&c, cx), vec![vwap("rth")]);
+    }
+
+    /// The Studies menu's editor through the chart's own paths: a study removed in the open
+    /// menu or while the menu is a draft moves it with its study, and going back to the
+    /// symbol's studies closes it (its index would name the symbol's study).
+    #[gpui::test]
+    fn the_studies_editor_never_lands_on_another_study(cx: &mut TestAppContext) {
+        let _serial = serial();
+        cx.update(|cx| {
+            cx.set_global(crate::picker_view::AppSettings::ephemeral());
+            crate::symbol_studies::publish(
+                cx,
+                catalog::MES.0,
+                StudySet {
+                    indicators: vec![vwap("eth"), vwap("eth")],
+                    ..Default::default()
+                },
+            );
+        });
+        let c = chart(catalog::MES, cx);
+        c.update(cx, |c, cx| {
+            c.join_symbol_studies(false, cx);
+            c.set_separate_studies(true, cx);
+            let mut s = c.study_set();
+            s.indicators = vec![vwap("eth"), vwap("eth"), vwap("eth"), vwap("rth")];
+            c.set_study_set(s);
+            let mut m = StudyMenu {
+                editing: Some(StudyRef::Vwap(3)),
+                ..Default::default()
+            };
+            c.study_menu = Some(m.clone());
+            let remove = |i| MenuCmd::Set(StudyAction::Remove(StudyRef::Vwap(i)));
+            c.run_menu(Some(remove(0)), cx);
+            m = c.study_menu.take().unwrap();
+            assert_eq!(m.editing, Some(StudyRef::Vwap(2)));
+            c.study_draft = Some(m);
+            let mut s = c.study_set();
+            s.apply(&StudyAction::Remove(StudyRef::Vwap(0)));
+            c.set_study_set(s);
+            m = c.study_draft.take().unwrap();
+            assert_eq!(m.editing, Some(StudyRef::Vwap(1)));
+            c.study_menu = Some(m);
+            c.run_menu(Some(MenuCmd::ToggleSeparate), cx);
+            assert_eq!(c.studies.configs(), vec![vwap("eth"), vwap("eth")]);
+            assert_eq!(c.study_menu.as_ref().unwrap().editing, None);
+        });
     }
 
     /// The legend's actions act on the set the chart uses (decision 0039): on a symbol's,

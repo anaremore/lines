@@ -91,6 +91,12 @@ impl StudyRef {
         }
     }
 
+    /// The study it names is one of `indicators`, and of its kind (`true` without an index).
+    fn names(&self, indicators: &[IndicatorConfig]) -> bool {
+        self.indicator_index()
+            .is_none_or(|i| indicators.get(i).is_some_and(|c| study_ref(i, c) == *self))
+    }
+
     /// The same kind of study at index `i` of the indicators.
     fn at_index(&self, i: usize) -> StudyRef {
         match self {
@@ -1215,9 +1221,6 @@ pub struct StudyMenu {
     pub typing: Option<Typing>,
     /// A plugin switch's question, asked before it turns on: (source, key).
     pub asking: Option<(String, &'static str)>,
-    /// Kept as a draft: the chart's indicators when it closed, so a reopen can tell whether
-    /// `editing`'s index still names its study ([`StudyMenu::reopened_on`]).
-    pub shut_on: Option<Vec<IndicatorConfig>>,
 }
 
 pub fn reset_label(r: Reset) -> String {
@@ -1279,6 +1282,28 @@ pub fn study_ref(i: usize, c: &IndicatorConfig) -> StudyRef {
         IndicatorConfig::Ma { .. } => StudyRef::Ma(i),
         IndicatorConfig::SessionLevels { .. } => StudyRef::Session(i),
     }
+}
+
+/// Where the study at `i` of `old` is in `new`, when the change says so: options or looks set
+/// in place, one study removed, one added. `None` when it is gone or can't be told.
+fn follow_index(old: &[IndicatorConfig], new: &[IndicatorConfig], i: usize) -> Option<usize> {
+    let changed = old.iter().zip(new).filter(|(a, b)| a != b).count();
+    if old.len() == new.len() {
+        return (changed <= 1 || old.get(i) == new.get(i)).then_some(i);
+    }
+    // Where the lists part: a study removed or added there leaves the rest as it was.
+    let k = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if old.len() == new.len() + 1 && old[k + 1..] == new[k..] {
+        return match k.cmp(&i) {
+            std::cmp::Ordering::Less => Some(i - 1),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(i),
+        };
+    }
+    if new.len() == old.len() + 1 && new[k + 1..] == old[k..] {
+        return Some(if k <= i { i + 1 } else { i });
+    }
+    (i < k).then_some(i)
 }
 
 /// The Add catalog: `(label, command)`.
@@ -2689,38 +2714,27 @@ impl StudyMenu {
         }
     }
 
-    /// Closing into a draft over these indicators.
-    pub fn shut_over(&mut self, indicators: &[IndicatorConfig]) {
-        self.shut_on = Some(indicators.to_vec());
+    /// Close the open editor, with what was typed or asked in it.
+    pub fn close_editor(&mut self) {
+        self.editing = None;
+        self.typing = None;
+        self.asking = None;
     }
 
-    /// Reopening a draft over these indicators: the editor stays on its study, and closes when
-    /// its index may name another one (a study removed, moved or replaced since). A restyle
-    /// or a hide moves nothing, so Esc from the style editor still comes back to it.
-    pub fn reopened_on(&mut self, indicators: &[IndicatorConfig]) {
-        let before = self.shut_on.take();
-        let (Some(before), Some(i)) = (
-            before,
-            self.editing.as_ref().and_then(StudyRef::indicator_index),
-        ) else {
+    /// The chart's indicators change from `old` to `new`, however (this menu, the legend, an
+    /// undo, another chart of the symbol): the open editor stays on its study
+    /// ([`follow_index`]) or closes, and never lands on another one.
+    pub fn studies_changed(&mut self, old: &[IndicatorConfig], new: &[IndicatorConfig]) {
+        let Some((r, i)) = self
+            .editing
+            .as_ref()
+            .and_then(|r| Some((r, r.indicator_index()?)))
+        else {
             return;
         };
-        let same = |a: &IndicatorConfig, b: &IndicatorConfig| {
-            let mut a = a.clone();
-            *a.display_mut() = *b.display();
-            a.same_but_style(b)
-        };
-        let stays = i < before.len()
-            && indicators.len() >= before.len()
-            && before
-                .iter()
-                .zip(indicators)
-                .take(i + 1)
-                .all(|(a, b)| same(a, b));
-        if !stays {
-            self.editing = None;
-            self.typing = None;
-            self.asking = None;
+        match follow_index(old, new, i).map(|at| r.at_index(at)) {
+            Some(to) if to.names(new) => self.editing = Some(to),
+            _ => self.close_editor(),
         }
     }
 
@@ -2771,22 +2785,9 @@ impl StudyMenu {
                 self.asking = None;
                 Some(cmd)
             }
-            // An earlier indicator removed: the one being edited moves up one place, and the
-            // editor follows it (never onto the study that took its old index).
-            MenuCmd::Set(StudyAction::Remove(ref r)) => {
-                if let Some(e) = &self.editing
-                    && let (Some(at), Some(gone)) = (e.indicator_index(), r.indicator_index())
-                    && at > gone
-                {
-                    self.editing = Some(e.at_index(at - 1));
-                }
-                Some(cmd)
-            }
             // A template replaces every study: no editor stays open on an index.
             MenuCmd::ApplyTemplate(_) => {
-                self.editing = None;
-                self.typing = None;
-                self.asking = None;
+                self.close_editor();
                 Some(cmd)
             }
             other => Some(other),
