@@ -1676,7 +1676,11 @@ impl ChartTradeState {
                 s.order(entry)
                     .is_some_and(|e| e.is_open() && e.filled.0 == 0)
             },
-            |a| s.position(a, contract).map_or(0, |p| p.qty),
+            // No key built (paint path).
+            |a| {
+                s.position_in(std::slice::from_ref(a), contract)
+                    .map_or(0, |p| p.qty)
+            },
         );
         self.resize_grows = self
             .resize_hover

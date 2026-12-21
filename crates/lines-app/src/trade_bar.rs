@@ -9812,7 +9812,10 @@ mod exit_tests {
         /// A pane long 2 ES on the paper account.
         fn long_two(cx: &mut TestAppContext) -> Entity<Pane> {
             let mut setup = TradingSetup::manual();
-            setup.accounts = Some(vec![AccountConfig::paper("paper", 50_000)]);
+            setup.accounts = Some(vec![
+                AccountConfig::paper("paper", 50_000),
+                AccountConfig::paper("paper-eval", 50_000),
+            ]);
             let base = FeedConfig::new(FeedSource::Replay {
                 path: "unused.lfr".into(),
                 speed: 0.0,
@@ -9858,6 +9861,37 @@ mod exit_tests {
                 let t = Trading::try_global(cx).unwrap();
                 t.settle();
                 market(t, ms);
+            });
+        }
+
+        /// A group with a long and a short member: the panel's data says mixed, not flat.
+        #[gpui::test]
+        fn a_group_with_opposite_positions_reads_mixed(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            let (paper, eval) = (AccountId::new("paper"), AccountId::new("paper-eval"));
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                t.submit(
+                    Source::Dom,
+                    Instant::now(),
+                    TradeCommand::PlaceOrder(lines_trading::OrderSpec {
+                        account: eval.clone(),
+                        contract: es(12),
+                        side: Side::Sell,
+                        qty: Qty(1),
+                        kind: lines_trading::OrderKind::Market,
+                    }),
+                );
+            });
+            settle(2_000, cx);
+            p.update(cx, |v, _| {
+                v.pt.group = Some(("Mix".to_owned(), vec![paper, eval]));
+            });
+            p.read_with(cx, |v, cx| {
+                let data = gather(v, &v.product, cx).expect("the panel's data");
+                assert!(data.mixed);
+                assert_eq!(data.position, None);
+                assert_eq!(no_position_word(data.mixed), MIXED);
             });
         }
 
