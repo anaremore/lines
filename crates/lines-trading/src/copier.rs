@@ -150,6 +150,8 @@ impl CopyOrder {
 /// A leader order mirrored to a follower (working-orders mode).
 #[derive(Clone, Debug)]
 struct Link {
+    /// The leader's contract.
+    contract: ContractKey,
     follower_order: Option<OrderId>,
     /// The follower's mirror filled: the leader's order still counts on both sides (the
     /// follower's position holds it) until it ends, and nothing more is sent for it.
@@ -222,6 +224,23 @@ impl Outside {
         let age = |at: UtcMillis| now.0.saturating_sub(at.0);
         self.moves.retain(|m| age(m.1) < EXTERNAL_FILL_WAIT_MS);
         self.fills.retain(|f| age(f.1) < LATE_SNAPSHOT_MS);
+        // Old fills that cancel out were between two snapshots: no move of theirs will come.
+        let old = self.fills.iter().take_while(|f| !recent(now, f.1)).count();
+        for from in 0..old {
+            let mut sum = 0;
+            for to in from..old {
+                sum += self.fills[to].0;
+                if sum == 0 {
+                    self.fills.drain(from..=to);
+                    return self.expire(now);
+                }
+            }
+        }
+    }
+
+    /// A fill recent enough to copy waits for its move.
+    fn waiting(&self, now: UtcMillis) -> bool {
+        self.fills.iter().any(|f| recent(now, f.1))
     }
 
     /// An outside fill (signed). True: the moves already seen have it, so the position is
@@ -229,30 +248,31 @@ impl Outside {
     fn fill(&mut self, now: UtcMillis, delta: i64) -> bool {
         self.expire(now);
         self.fills.push((delta, now));
-        if pair(&mut self.fills, &mut self.moves).is_some() {
+        if pair(&mut self.fills, &mut self.moves) {
             self.unsynced = Some(now);
         }
-        let left: i64 = self
-            .fills
-            .iter()
-            .filter(|f| recent(now, f.1))
-            .map(|f| f.0)
-            .sum();
-        if left != 0 || !self.unsynced.is_some_and(|at| recent(now, at)) {
+        // With an older fill whose snapshot hadn't come, or without it.
+        let sum = |all: bool| -> i64 {
+            let part = self.fills.iter().filter(|f| all || recent(now, f.1));
+            part.map(|f| f.0).sum()
+        };
+        let all = sum(true) == 0;
+        if !(all || sum(false) == 0) || !self.unsynced.is_some_and(|at| recent(now, at)) {
             return false;
         }
-        self.fills.retain(|f| !recent(now, f.1));
+        self.fills.retain(|f| !all && !recent(now, f.1));
         self.unsynced = None;
         true
     }
 
-    /// A position move no Lines fill made (signed, not 0). True: it completes recent outside
-    /// fills', so followers sync. A late snapshot's move is explained but not copied.
+    /// A position move no Lines fill made (signed, not 0). True: it completes outside fills'
+    /// while a recent one waits, so followers sync (which of two alike it was can't be told).
+    /// A late snapshot's move, with none waiting, is explained but not copied.
     fn moved(&mut self, now: UtcMillis, delta: i64) -> bool {
         self.expire(now);
         self.moves.push((delta, now));
-        let copy = pair(&mut self.moves, &mut self.fills)
-            .is_some_and(|fills| fills.iter().any(|f| recent(now, f.1)));
+        let waiting = self.waiting(now);
+        let copy = pair(&mut self.moves, &mut self.fills) && waiting;
         if copy {
             self.unsynced = None;
         }
@@ -274,11 +294,8 @@ fn recent(now: UtcMillis, at: UtcMillis) -> bool {
 }
 
 /// Take the shortest run ending at `new`'s newest entry that sums to a run of `other` (its
-/// oldest, shortest first) out of both lists: `other`'s part.
-fn pair(
-    new: &mut Vec<(i64, UtcMillis)>,
-    other: &mut Vec<(i64, UtcMillis)>,
-) -> Option<Vec<(i64, UtcMillis)>> {
+/// oldest, shortest first) out of both lists. False: there is none.
+fn pair(new: &mut Vec<(i64, UtcMillis)>, other: &mut Vec<(i64, UtcMillis)>) -> bool {
     let mut sum = 0;
     for from in (0..new.len()).rev() {
         sum += new[from].0;
@@ -291,12 +308,13 @@ fn pair(
                 run += other[end].0;
                 if run == sum {
                     new.truncate(from);
-                    return Some(other.drain(start..=end).collect());
+                    other.drain(start..=end);
+                    return true;
                 }
             }
         }
     }
-    None
+    false
 }
 
 /// How long an outside fill waits to be copied when the leader's position reaches it, and how
@@ -452,11 +470,13 @@ impl CopierEngine {
             let to = |g: &AccountGroup, c| Self::contracts(g, f, c).ok().map(|x| x.0);
             // By the leader's contract.
             let stale = |c: ContractKey| now.is_none_or(|g| to(g, c) != to(was, c));
-            for (order, copy) in &st.copies {
+            for (order, copy) in &mut st.copies {
                 if let Some((lo, c)) = copy.mirrors
                     && copy.signed_remaining() != 0
                     && stale(c)
                 {
+                    // Once: a later change of the group sends no second cancel.
+                    copy.mirrors = None;
                     cancel.push((*id, f.clone(), *order, lo));
                 }
             }
@@ -469,9 +489,7 @@ impl CopierEngine {
                     self.orphans.insert(*origin);
                 }
             }
-            let orders = &self.leader_orders;
-            st.links
-                .retain(|lo, _| orders.get(lo).is_some_and(|o| !stale(o.contract)));
+            st.links.retain(|_, l| !stale(l.contract));
         }
         for (id, follower, order, lo) in cancel {
             let g = &old[&id];
@@ -1733,6 +1751,7 @@ impl CopierEngine {
         f.links.insert(
             o.id,
             Link {
+                contract: o.contract,
                 follower_order: None,
                 done: false,
                 size,

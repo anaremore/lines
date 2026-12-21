@@ -417,6 +417,11 @@ fn outside_fill(side: Side, qty: i64, at: UtcMillis) -> Event {
     })
 }
 
+fn outside(delta: i64, at: UtcMillis) -> Event {
+    let side = if delta > 0 { Side::Buy } else { Side::Sell };
+    outside_fill(side, delta.abs(), at)
+}
+
 fn leader_position(qty: i64) -> Event {
     position_of("l", qty)
 }
@@ -785,7 +790,10 @@ fn outside_fills_both_ways_are_each_followed() {
 
 /// Every order two or three outside fills and their snapshots can come in (each snapshot the
 /// position after some of the fills, in order, the last always there): the followers end with
-/// the leader, and are never sent past the positions it had.
+/// the leader, and are never sent past the positions it had. The same after an earlier round
+/// trip no snapshot showed, and after a fill whose snapshot came late or not yet (that fill
+/// alone isn't copied, so fills after it that cancel out may leave the followers where they
+/// were).
 #[test]
 fn outside_fills_and_snapshots_in_any_order_end_with_the_leader() {
     let sizes = [-2_i64, -1, 1, 2];
@@ -796,47 +804,69 @@ fn outside_fills_and_snapshots_in_any_order_end_with_the_leader() {
             fills.extend([-1, 1].map(|c| vec![a, b, c]));
         }
     }
+    // Outside fills 11 s or more before, and whether their snapshot came by then.
+    let befores: [(&[i64], bool); 4] = [
+        (&[], false),
+        (&[-1, 1], false),
+        (&[-1], true),
+        (&[-1], false),
+    ];
     let (mut n, mut bad) = (0, Vec::new());
-    for f in &fills {
-        let steps = f.len();
-        // Which snapshots come (bit i: the one after fill i + 1), and the interleaving.
-        for keep in (1_u32 << (steps - 1))..(1 << steps) {
-            let mut at = 3;
-            let mut had = vec![3];
-            let mut snaps = Vec::new();
-            for (i, d) in f.iter().enumerate() {
-                at += d;
-                had.push(at);
-                if keep & (1 << i) != 0 {
-                    snaps.push(at);
+    for (before, shown) in befores {
+        for f in fills.iter().filter(|f| before.is_empty() || f.len() == 2) {
+            let steps = f.len();
+            // Which snapshots come (bit i: the one after fill i + 1), and the interleaving.
+            for keep in (1_u32 << (steps - 1))..(1 << steps) {
+                let start = 3 + before.iter().sum::<i64>();
+                let mut at = start;
+                let mut had = vec![3, start];
+                let mut snaps = Vec::new();
+                for (i, d) in f.iter().enumerate() {
+                    at += d;
+                    had.push(at);
+                    if keep & (1 << i) != 0 {
+                        snaps.push(at);
+                    }
                 }
-            }
-            let total = steps + snaps.len();
-            for order in 0_u32..(1 << total) {
-                if order.count_ones() as usize != snaps.len() {
-                    continue;
-                }
-                n += 1;
-                let mut r = Rig::new(copy_group(&[]));
-                r.leader_market(Side::Buy, 3);
-                let (mut fi, mut si) = (f.iter(), snaps.iter());
-                let mut seen = vec![3];
-                for k in 0..total {
-                    let (now, date) = (r.now(), r.date);
-                    let e = if order & (1 << k) != 0 {
-                        leader_position(*si.next().unwrap())
-                    } else {
-                        let d = *fi.next().unwrap();
-                        let side = if d > 0 { Side::Buy } else { Side::Sell };
-                        outside_fill(side, d.abs(), now)
-                    };
-                    r.engine.on_event(now, date, &e);
-                    r.pump();
-                    r.wait();
-                    seen.push(r.pos("f", nq()));
-                }
-                if r.pos("f", nq()) != at || seen.iter().any(|q| !had.contains(q)) {
-                    bad.push(format!("{f:?} snaps {snaps:?} order {order:b}: {seen:?}"));
+                let total = steps + snaps.len();
+                for order in 0_u32..(1 << total) {
+                    if order.count_ones() as usize != snaps.len() {
+                        continue;
+                    }
+                    n += 1;
+                    let mut r = Rig::new(copy_group(&[]));
+                    r.leader_market(Side::Buy, 3);
+                    for d in before {
+                        let (now, date) = (r.now(), r.date);
+                        r.engine.on_event(now, date, &outside(*d, now));
+                    }
+                    r.t += 11_000;
+                    if shown {
+                        let (now, date) = (r.now(), r.date);
+                        r.engine.on_event(now, date, &leader_position(start));
+                    }
+                    r.t += 9_000 * i64::from(before.len() == 2 || shown);
+                    let (mut fi, mut si) = (f.iter(), snaps.iter());
+                    let mut seen = vec![3];
+                    for k in 0..total {
+                        let (now, date) = (r.now(), r.date);
+                        let e = if order & (1 << k) != 0 {
+                            leader_position(*si.next().unwrap())
+                        } else {
+                            outside(*fi.next().unwrap(), now)
+                        };
+                        r.engine.on_event(now, date, &e);
+                        r.pump();
+                        r.wait();
+                        seen.push(r.pos("f", nq()));
+                    }
+                    let end = r.pos("f", nq());
+                    let late = before.len() == 1 && f.iter().sum::<i64>() == 0 && end == 3;
+                    if (end != at && !late) || seen.iter().any(|q| !had.contains(q)) {
+                        bad.push(format!(
+                            "{before:?} {shown} {f:?} snaps {snaps:?} order {order:b}: {seen:?}"
+                        ));
+                    }
                 }
             }
         }
@@ -1668,6 +1698,68 @@ fn a_group_change_cancels_the_mirrors_it_leaves() {
     r.pump();
     r.wait();
     assert_eq!(r.core.open_orders(&id("f")).count(), 0, "deleted: canceled");
+}
+
+/// The leader cancels while the mirror's place is unanswered, then the group changes in a way
+/// that keeps the mirror (another follower paused): it is still canceled at its answer.
+#[test]
+fn a_group_change_keeps_a_waiting_cancel() {
+    let mut r = Rig::new(working_group());
+    r.submit(Command::PlaceOrder(OrderSpec {
+        account: id("l"),
+        contract: nq(),
+        side: Side::Buy,
+        qty: Qty(1),
+        kind: OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    }));
+    r.feed();
+    for a in r.engine.take_actions() {
+        let cid = r
+            .core
+            .submit(r.now(), a.source(), Instant::now(), a.command());
+        r.engine.sent(a.origin, cid);
+    }
+    let lo = r.core.open_orders(&id("l")).next().unwrap().id;
+    let mut o = leader_filled(&r, lo);
+    if let Event::Order(o) = &mut o {
+        o.filled = Qty(0);
+        o.state = OrderState::Cancelled;
+    }
+    let (now, date) = (r.now(), r.date);
+    r.engine.on_event(now, date, &o);
+    let mut g = working_group();
+    g.sizing.insert(id("f"), MemberSize { num: 2, den: 1 });
+    r.engine.set_groups(&[g]);
+    r.submit(Command::CancelOrder {
+        account: id("l"),
+        order: lo,
+    });
+    r.pump();
+    r.wait();
+    assert_eq!(r.core.open_orders(&id("f")).count(), 0);
+}
+
+/// Two changes in a row send one cancel for a mirror, not one each.
+#[test]
+fn a_second_group_change_sends_no_second_cancel() {
+    let mut r = Rig::new(working_group());
+    r.leader(
+        Side::Buy,
+        1,
+        OrderKind::Limit {
+            price: px(20_990.0),
+        },
+    );
+    r.wait();
+    let mut g = working_group();
+    g.copy = Some(CopyMode::Fills);
+    r.engine.set_groups(&[g.clone()]);
+    let cancels = r.engine.take_actions().len();
+    assert!(cancels > 0);
+    r.engine.set_groups(&[g]);
+    assert!(r.engine.take_actions().is_empty());
 }
 
 /// The leader's order as it stood, now filled (a venue leader fills on a touch, the paper
