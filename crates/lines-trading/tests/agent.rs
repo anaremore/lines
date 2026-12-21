@@ -241,6 +241,106 @@ fn max_order_qty_max_position_max_notional_and_rate_limits_enforce() {
     assert!(err.message.contains("max_submits_per_min"), "{err:?}");
 }
 
+/// Growing a resting order is checked like placing what it adds: five 1-lot buys reach
+/// max_position 5, and growing one to 5 lots (within max_order_qty) is refused; a quantity-only
+/// change is checked against max_notional at the order's own price.
+#[test]
+fn an_agent_modify_never_grows_past_max_position_or_notional() {
+    let (mut core, acct, contract, t0) = es_setup();
+    let limits = |notional: i64| AgentLimits {
+        allowed_products: vec![catalog::ES],
+        max_order_qty: 5,
+        max_position: 5,
+        max_notional: Money::whole(notional),
+        max_submits_per_min: 100,
+        max_modifies_per_min: 100,
+        ..AgentLimits::default()
+    };
+    send(
+        &mut core,
+        t0,
+        Source::Dom,
+        Command::SetAgentLimits {
+            limits: limits(10_000_000),
+        },
+    );
+    let _ = core.drain();
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        send(
+            &mut core,
+            UtcMillis(t0.0 + i),
+            Source::Agent(AgentId(1)),
+            buy_limit(&acct, contract, 1, 599_000 - i * 25),
+        );
+        ids.extend(core.drain().into_iter().find_map(|e| match e {
+            lines_trading::Event::Command { result: Ok(o), .. } => Some(o[0]),
+            _ => None,
+        }));
+    }
+    assert_eq!(ids.len(), 5, "five 1-lot buys reach max_position");
+    let grow = |order, qty| Command::ModifyOrder {
+        account: acct.clone(),
+        order,
+        qty: Some(Qty(qty)),
+        price: None,
+        move_bracket: false,
+    };
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 10),
+        Source::Agent(AgentId(1)),
+        grow(ids[0], 5),
+    );
+    let err = last_err(&mut core);
+    assert_eq!(err.code, RejectCode::Agent);
+    assert!(err.message.contains("max_position"), "{err:?}");
+    // With the others cancelled, growing the one left to 5 fits max_position...
+    for id in &ids[1..] {
+        send(
+            &mut core,
+            UtcMillis(t0.0 + 20),
+            Source::Agent(AgentId(1)),
+            Command::CancelOrder {
+                account: acct.clone(),
+                order: *id,
+            },
+        );
+    }
+    let _ = core.drain();
+    // ...but not a notional cap of $1,000,000 (5 × 5990 × $50 = $1,497,500), judged at the
+    // order's own price though only its size changes.
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 30),
+        Source::Dom,
+        Command::SetAgentLimits {
+            limits: limits(1_000_000),
+        },
+    );
+    let _ = core.drain();
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 40),
+        Source::Agent(AgentId(1)),
+        grow(ids[0], 5),
+    );
+    let err = last_err(&mut core);
+    assert!(err.message.contains("max_notional"), "{err:?}");
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 50),
+        Source::Agent(AgentId(1)),
+        grow(ids[0], 3),
+    );
+    assert!(
+        core.drain()
+            .into_iter()
+            .any(|e| matches!(e, lines_trading::Event::Command { result: Ok(_), .. })),
+        "3 lots fit both"
+    );
+}
+
 #[test]
 fn daily_loss_breach_trips_stop_agent_and_blocks_new_orders() {
     let (mut core, acct, contract, t0) = es_setup();

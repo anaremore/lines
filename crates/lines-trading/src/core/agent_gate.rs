@@ -18,6 +18,16 @@ use crate::types::{AccountId, Money, OrderId, OrderKind, Side};
 
 const RATE_WINDOW_MS: i64 = 60_000;
 
+/// The price an order's notional is judged at (none for a market order: the mark).
+fn order_ref_price(kind: OrderKind) -> Option<Price> {
+    match kind {
+        OrderKind::Limit { price } => Some(price),
+        OrderKind::Stop { trigger } => Some(trigger),
+        OrderKind::StopLimit { limit, .. } => Some(limit),
+        OrderKind::Market => None,
+    }
+}
+
 fn deny(message: impl Into<String>) -> Reject {
     Reject::new(RejectCode::Agent, message)
 }
@@ -353,8 +363,23 @@ impl TradingCore {
                             new_qty.0, self.agent.limits.max_order_qty
                         )));
                     }
-                    if let Some(p) = price {
-                        self.check_agent_notional(existing.contract, new_qty, Some(*p))?;
+                    // Grown: the projected position as a new order of what is left would be
+                    // (this order's own remainder left out), so growing resting orders can't
+                    // pass max_position.
+                    if new_qty > existing.qty {
+                        let left = (new_qty.0 - existing.filled.0).max(0);
+                        self.check_agent_position(
+                            account,
+                            existing.contract,
+                            existing.side,
+                            left,
+                            Some(existing.id),
+                        )?;
+                    }
+                    // The notional at the new price, or at the order's own for a size change.
+                    if price.is_some() || qty.is_some() {
+                        let at = price.or_else(|| order_ref_price(existing.kind));
+                        self.check_agent_notional(existing.contract, new_qty, at)?;
                     }
                 }
             }
@@ -410,26 +435,41 @@ impl TradingCore {
                 spec.qty.0, self.agent.limits.max_order_qty
             )));
         }
-        // Worst-case position check: current signed position + open working orders on same side + new qty.
+        self.check_agent_position(account, spec.contract, spec.side, spec.qty.0, None)?;
+        self.check_agent_notional(spec.contract, spec.qty, order_ref_price(spec.kind))?;
+        Ok(())
+    }
+
+    /// Worst-case position check: current signed position + open orders on the same side
+    /// (`except` one being modified) + `qty` more on `side`.
+    fn check_agent_position(
+        &self,
+        account: &AccountId,
+        contract: ContractKey,
+        side: Side,
+        qty: i64,
+        except: Option<OrderId>,
+    ) -> Result<(), Reject> {
         let cur_pos = self
             .accounts
             .get(account)
-            .and_then(|a| a.positions.get(&spec.contract))
+            .and_then(|a| a.positions.get(&contract))
             .map_or(0, |p| p.qty());
         let open_same_side: i64 = self
             .orders
             .values()
             .filter(|o| {
                 o.is_open()
+                    && Some(o.id) != except
                     && &o.account == account
-                    && o.contract == spec.contract
-                    && o.side == spec.side
+                    && o.contract == contract
+                    && o.side == side
             })
             .map(|o| o.remaining().0)
             .sum();
-        let projected = match spec.side {
-            Side::Buy => (cur_pos + open_same_side + spec.qty.0).abs(),
-            Side::Sell => (cur_pos - open_same_side - spec.qty.0).abs(),
+        let projected = match side {
+            Side::Buy => (cur_pos + open_same_side + qty).abs(),
+            Side::Sell => (cur_pos - open_same_side - qty).abs(),
         };
         if projected > self.agent.limits.max_position {
             return Err(deny(format!(
@@ -437,13 +477,6 @@ impl TradingCore {
                 self.agent.limits.max_position
             )));
         }
-        let ref_price = match spec.kind {
-            crate::types::OrderKind::Limit { price } => Some(price),
-            crate::types::OrderKind::Stop { trigger } => Some(trigger),
-            crate::types::OrderKind::StopLimit { limit, .. } => Some(limit),
-            crate::types::OrderKind::Market => None,
-        };
-        self.check_agent_notional(spec.contract, spec.qty, ref_price)?;
         Ok(())
     }
 
