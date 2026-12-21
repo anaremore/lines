@@ -399,27 +399,40 @@ impl ProfileRows {
 
     /// The smallest grouping that is at least `wanted` and fits a profile spanning
     /// `[lo, hi]` into `capacity` rows: `wanted`, else the DOM presets, then ×10 steps of 25.
-    pub fn fit_grouping(wanted: u32, tick: i64, lo: Price, hi: Price, capacity: usize) -> u32 {
+    /// `None` when none up to `u32::MAX` ticks fits (absurd prices from a corrupt file): no
+    /// profile, never an endless loop or rows past the buffer.
+    pub fn fit_grouping(
+        wanted: u32,
+        tick: i64,
+        lo: Price,
+        hi: Price,
+        capacity: usize,
+    ) -> Option<u32> {
         let fits = |g: u32| {
-            let u = (g as i64 * tick).max(1);
-            row_of(hi, u) - row_of(lo, u) < capacity.max(1) as i64
+            let u = (g as i64).saturating_mul(tick).max(1);
+            row_of(hi, u).saturating_sub(row_of(lo, u)) < capacity.max(1) as i64
         };
         let wanted = wanted.max(1);
         if fits(wanted) {
-            return wanted;
+            return Some(wanted);
         }
-        let mut g = GROUPING_PRESETS
+        if let Some(g) = GROUPING_PRESETS
             .iter()
             .copied()
-            .find(|&g| g > wanted && fits(g));
-        let mut step = 250;
-        while g.is_none() {
+            .find(|&g| g > wanted && fits(g))
+        {
+            return Some(g);
+        }
+        let mut step = 250u32;
+        loop {
             if fits(step) {
-                g = Some(step);
+                return Some(step);
+            }
+            if step == u32::MAX {
+                return None;
             }
             step = step.saturating_mul(10);
         }
-        g.unwrap_or(u32::MAX)
     }
 
     /// Group `levels` into rows of `row_units` and compute POC and value area. `levels` is

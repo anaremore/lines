@@ -439,7 +439,7 @@ impl Transport for ReplayTransport {
             }
         } else if self.speed > 0.0 {
             let (at, _, _) = self.pending.as_ref().expect("set above");
-            tokio::time::sleep_until(self.started + at.div_f64(self.speed)).await;
+            tokio::time::sleep_until(self.started + paced_delay(*at, self.speed)).await;
         }
         Ok(self.pending.take().map(|(_, wall, f)| {
             self.clock = Some(UtcMillis(wall));
@@ -454,6 +454,14 @@ impl Transport for ReplayTransport {
     fn clock(&self) -> Option<UtcMillis> {
         self.clock
     }
+}
+
+/// How long after the replay's start a frame recorded `at` into it is due at `speed` (> 0):
+/// at most a year, as in `replay_control` (a tiny `--speed` or a corrupt offset would
+/// overflow `Duration` or `Instant`).
+fn paced_delay(at: Duration, speed: f64) -> Duration {
+    const YEAR_S: f64 = 31_536_000.0;
+    Duration::from_secs_f64((at.as_secs_f64() / speed).clamp(0.0, YEAR_S))
 }
 
 #[cfg(test)]
@@ -641,5 +649,29 @@ mod recording_tests {
         let last = index_recording_within(&big, 64).unwrap();
         assert_eq!(last, Some(1_700_000_000_000 + 250 + 49 * 137));
         assert!(!deliveries(&big, None).1, "over the budget: not held");
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    /// OCR finding 50: a tiny speed or a corrupt offset is a wait of at most a year, never an
+    /// overflow panic.
+    #[test]
+    fn paced_delays_are_bounded() {
+        assert_eq!(
+            paced_delay(Duration::from_secs(10), 2.0),
+            Duration::from_secs(5)
+        );
+        let year = Duration::from_secs(31_536_000);
+        assert_eq!(paced_delay(Duration::from_secs(1), 1e-30), year);
+        assert_eq!(paced_delay(Duration::MAX, 0.001), year);
+        assert_eq!(
+            paced_delay(Duration::from_secs(1), f64::INFINITY),
+            Duration::ZERO
+        );
+        // Due times stay representable.
+        let _ = Instant::now() + paced_delay(Duration::MAX, f64::MIN_POSITIVE);
     }
 }

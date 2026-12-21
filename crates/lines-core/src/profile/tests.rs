@@ -379,11 +379,28 @@ fn footprint_range_and_bound() {
 #[test]
 fn grouping_fits_the_buffer() {
     let (lo, hi) = (Price(0), Price(999 * TICK)); // 1000 ticks
-    assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 1000), 1);
-    assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 999), 2);
-    assert_eq!(ProfileRows::fit_grouping(3, TICK, lo, hi, 300), 5);
-    assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 30), 250);
-    assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 3), 2500);
+    assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 1000), Some(1));
+    assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 999), Some(2));
+    assert_eq!(ProfileRows::fit_grouping(3, TICK, lo, hi, 300), Some(5));
+    assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 30), Some(250));
+    assert_eq!(ProfileRows::fit_grouping(1, TICK, lo, hi, 3), Some(2500));
+}
+
+/// OCR finding 42: a span no grouping fits (absurd prices from a corrupt file) has none,
+/// instead of looping forever (or a grouping whose rows overflow the buffer); nothing
+/// overflows on the way.
+#[test]
+fn an_absurd_span_has_no_grouping() {
+    let (lo, hi) = (Price(0), Price(20_000_000_000_000_000));
+    assert_eq!(ProfileRows::fit_grouping(1, 1, lo, hi, 4096), None);
+    let (lo, hi) = (Price(i64::MIN), Price(i64::MAX));
+    assert_eq!(ProfileRows::fit_grouping(1, i64::MAX, lo, hi, 1), None);
+    // The widest that still fits takes the coarsest step.
+    let (lo, hi) = (Price(0), Price(4000 * u32::MAX as i64));
+    assert_eq!(
+        ProfileRows::fit_grouping(1, 1, lo, hi, 4096),
+        Some(u32::MAX)
+    );
 }
 
 /// Trade times come from untrusted files (replays, fuzzing): any `i64` must be accepted

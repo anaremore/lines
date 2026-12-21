@@ -205,7 +205,8 @@ impl CqgSession {
                 meta.contract_symbol
             )));
         }
-        let conv = UnitConverter::new(cqg_scale, self.product.price.scale);
+        let conv = UnitConverter::try_new(cqg_scale, self.product.price.scale)
+            .map_err(|e| bad(format!("correct_price_scale {e}")))?;
         let tick = self
             .product
             .price

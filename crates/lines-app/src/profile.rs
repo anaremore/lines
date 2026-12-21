@@ -467,9 +467,16 @@ impl VolumeProfileLayer {
             self.rows.build(tick, 70, std::iter::empty);
             return;
         };
-        let g = ProfileRows::fit_grouping(wanted, tick, lo, hi, MAX_ROWS);
-        self.rows
-            .build(i64::from(g) * tick, self.config.value_area(), levels);
+        // No grouping fits (absurd prices from a corrupt file): no profile.
+        let Some(g) = ProfileRows::fit_grouping(wanted, tick, lo, hi, MAX_ROWS) else {
+            self.rows.build(tick, 70, std::iter::empty);
+            return;
+        };
+        self.rows.build(
+            i64::from(g).saturating_mul(tick),
+            self.config.value_area(),
+            levels,
+        );
     }
 }
 

@@ -523,6 +523,26 @@ fn extend_left_and_right_reach_the_plot_edges() {
     assert_eq!(pz.prices, [Price(600_100), Price(600_300)]);
 }
 
+/// OCR finding 44: a horizontal ray extended left whose anchor is panned past the right edge
+/// still crosses the whole plot; not extended, it is off the plot.
+#[test]
+fn a_left_extended_ray_anchored_right_of_the_plot_is_drawn() {
+    let s = series();
+    let axis = TimeAxis::new(BarsView::fixed(s.bars(), M));
+    let mut view = vp();
+    view.right_index -= 200.0; // panned back: the anchor is 1200 px right of where it was
+    let a = Anchor {
+        time: t("2026-11-05T15:00:00Z"),
+        price: Price(600_100),
+    };
+    let mut r = Drawing::new(Tool::HRay, a, a, Style::DEFAULT);
+    assert!(project(&r, &axis, &view).is_none());
+    r.style.extend_left = true;
+    let p = project(&r, &axis, &view).expect("drawn");
+    assert!(p.handles[0].0 > 800.0, "{p:?}");
+    assert_eq!((p.p0.0, p.p1.0), (0.0, 800.0));
+}
+
 #[test]
 fn tool_capabilities() {
     assert!(Tool::Rect.has_fill() && Tool::Measure.has_fill() && !Tool::Trend.has_fill());
