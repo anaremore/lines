@@ -396,9 +396,11 @@ pub struct Columns {
     /// The DOM Volume column's header when it isn't plain "Vol" (the window it counts:
     /// "Vol sess", "Vol 15m"; [`Columns::set_volume_header`]).
     volume_header: &'static str,
-    /// The UI zoom factor `set`'s widths are in (`crate::zoom::get` when they were loaded or
-    /// last rescaled): a zoom change rescales them ([`Columns::follow_zoom`]) and saving
-    /// divides by this, never by a zoom they weren't taken at.
+    /// Each column's set width in 100 % units: the truth `set`'s widths are drawn from at the
+    /// current zoom (`set` clamps to a column's least and the cap, so rescaling `set` itself
+    /// would lose width). Saved as it is.
+    base: [Option<f32>; MAX_COLS],
+    /// The UI zoom factor `set`'s widths are drawn at ([`Columns::follow_zoom`]).
     widths_at: f32,
 }
 
@@ -442,29 +444,36 @@ impl Columns {
             drag: None,
             time_header: String::with_capacity(TIME_HEADER_CAP),
             volume_header: "",
+            base: [None; MAX_COLS],
             widths_at: crate::zoom::get(),
         }
     }
 
-    /// Keep the set's widths at the current UI zoom: after a zoom change they are rescaled
-    /// from the zoom they were taken at, so a column keeps its size relative to its text and
-    /// saves the same 100 % width. Called before every layout and width command.
+    /// Keep the set's widths at the current UI zoom: after a zoom change they are drawn again
+    /// from their 100 % widths, so a column keeps its size relative to its text and saves the
+    /// same 100 % width. Called before every layout and width command.
     pub fn follow_zoom(&mut self) {
         self.rescale_to(crate::zoom::get());
     }
 
     fn rescale_to(&mut self, z: f32) {
-        if z == self.widths_at || !(z > 0.0) || !(self.widths_at > 0.0) {
+        if z == self.widths_at || !(z > 0.0) {
             return;
         }
         let specs = self.specs();
         for i in 0..self.set.len() {
-            if let Some(w) = self.set.width(i) {
-                self.set
-                    .restore(specs, i, Some(w * z / self.widths_at), None);
+            if let Some(b) = self.base[i] {
+                self.set.restore(specs, i, Some(b * z), None);
             }
         }
         self.widths_at = z;
+    }
+
+    /// After a command changed `set`'s widths (drawn at `widths_at`): their 100 % widths.
+    fn widths_changed(&mut self) {
+        for i in 0..self.set.len() {
+            self.base[i] = self.set.width(i).map(|w| w / self.widths_at);
+        }
     }
 
     /// Title the DOM's Volume column with the window it counts (`""`: plain "Vol"). The
@@ -657,6 +666,9 @@ impl Columns {
                 let i = col(c)?;
                 self.set.set_width(specs, i, f32::from(w), &self.needed);
             }
+        }
+        if !matches!(cmd, ColumnCmd::Toggle(_)) {
+            self.widths_changed();
         }
         Ok(())
     }
@@ -878,9 +890,8 @@ impl Columns {
             .filter_map(|(i, c)| {
                 let d = ColumnDoc {
                     // Saved in 100 % units (`crate::zoom`), so a width dragged at 150 % reads
-                    // back the same size at 100 %: divided by the zoom the widths are in, which
-                    // a zoom change since the last layout hasn't moved yet.
-                    width: self.set.width(i).map(|w| w / self.widths_at),
+                    // back the same size at 100 %.
+                    width: self.base[i],
                     shown: (self.set.is_shown(i) != specs[i].shown_by_default)
                         .then_some(self.set.is_shown(i)),
                 };
@@ -894,12 +905,14 @@ impl Columns {
     }
 
     fn load_at<C: Copy + Ord>(&mut self, all: &[C], doc: &BTreeMap<C, ColumnDoc>, z: f32) {
-        // Widths already set are brought to this zoom first, so every width is in one zoom.
+        // Widths already set are drawn at this zoom first, so every width is in one zoom.
         self.rescale_to(z);
         let specs = self.specs();
         for (i, c) in all.iter().enumerate() {
             if let Some(d) = doc.get(c) {
                 self.set.restore(specs, i, d.width.map(|w| w * z), d.shown);
+                // The saved 100 % width as it is (unless unusable), not what the clamp drew.
+                self.base[i] = d.width.filter(|_| self.set.width(i).is_some());
             }
         }
         // A file can't hide every column: keep the price column in that case.
@@ -1251,6 +1264,26 @@ mod tests {
         d.rescale_to(1.0);
         assert_eq!(d.set.width(bid), Some(120.0));
         assert_eq!(d.save(&DomCol::ALL)[&DomCol::Bid].width, Some(120.0));
+        // A width at the column's least, zoomed down (drawn clamped) and back: nothing grows.
+        let least = DOM_SPECS[bid].min_w;
+        let mut e = Columns::new(Table::Dom);
+        e.load_at(&DomCol::ALL, &BTreeMap::new(), 1.0);
+        e.apply(ColumnCmd::Width(Column::Dom(DomCol::Bid), least as u16))
+            .unwrap();
+        e.rescale_to(0.8);
+        assert_eq!(e.set.width(bid), Some(least), "drawn at its least");
+        assert_eq!(e.save(&DomCol::ALL)[&DomCol::Bid].width, Some(least));
+        e.rescale_to(1.0);
+        assert_eq!(e.set.width(bid), Some(least));
+        // Near the cap, zoomed up and back: the same.
+        let mut f = Columns::new(Table::Dom);
+        f.load_at(&DomCol::ALL, &BTreeMap::new(), 1.0);
+        f.apply(ColumnCmd::Width(Column::Dom(DomCol::Bid), 600))
+            .unwrap();
+        f.rescale_to(1.5);
+        f.rescale_to(1.0);
+        assert_eq!(f.set.width(bid), Some(600.0));
+        assert_eq!(f.save(&DomCol::ALL)[&DomCol::Bid].width, Some(600.0));
     }
 
     #[test]

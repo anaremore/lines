@@ -7013,14 +7013,24 @@ impl Meta {
     }
 
     fn apply(self, cx: &mut App) {
+        // Taken apart whole: a field added to `Meta` and not applied doesn't compile.
+        let Meta {
+            name,
+            crosshair_sync,
+            crosshair_sync_price,
+            hidden_links,
+            hidden_links_unknown,
+            show_perf_stats,
+            show_latency_hud,
+        } = self;
         let ws = cx.global_mut::<Workspace>();
-        ws.name = self.name;
-        ws.crosshair_sync = self.crosshair_sync;
-        ws.crosshair_sync_price = self.crosshair_sync_price;
-        ws.hidden_links = self.hidden_links;
-        ws.hidden_links_unknown = self.hidden_links_unknown;
-        ws.show_perf_stats = self.show_perf_stats;
-        set_show_latency_hud(self.show_latency_hud, cx);
+        ws.name = name;
+        ws.crosshair_sync = crosshair_sync;
+        ws.crosshair_sync_price = crosshair_sync_price;
+        ws.hidden_links = hidden_links;
+        ws.hidden_links_unknown = hidden_links_unknown;
+        ws.show_perf_stats = show_perf_stats;
+        set_show_latency_hud(show_latency_hud, cx);
     }
 }
 
@@ -7212,12 +7222,15 @@ fn dock_target(last_chart: Option<PaneId>, id: PaneId) -> Option<PaneId> {
 /// A detached pane docked beside the chart that last had focus (right of it), wherever that
 /// is; it leaves its old spot. Falls back to re-attaching.
 pub(crate) fn dock_beside_chart(id: PaneId, cx: &mut App) {
-    let chart = dock_target(cx.global::<Workspace>().last_chart, id);
+    let last = cx.global::<Workspace>().last_chart;
+    let chart = dock_target(last, id);
     let (Some(chart), Some(from)) = (chart, window_with(id, cx)) else {
-        notice(
-            "no chart to dock beside yet: re-attached instead".into(),
-            cx,
-        );
+        let why = if last == Some(id) {
+            "this chart had the focus last, no other chart: re-attached instead"
+        } else {
+            "no chart to dock beside yet: re-attached instead"
+        };
+        notice(why.into(), cx);
         reattach_pane(id, cx);
         return;
     };
