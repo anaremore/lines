@@ -1443,6 +1443,7 @@ impl ChartView {
     /// Make one named change to this chart's studies (the menu, the legend, a command). What is
     /// open on a study stays on it, moved with it, or closes with it (`StudySet::follow`).
     pub fn change_studies(&mut self, a: &StudyAction, cx: &mut Context<Self>) {
+        self.drop_study_presses();
         let mut s = self.study_set();
         let follow = |r: &StudyRef| s.follow(a, r);
         for m in self.study_menu.iter_mut().chain(&mut self.study_draft) {
@@ -1490,15 +1491,22 @@ impl ChartView {
             m.close_editor();
         }
         self.menu_study = None;
-        // Del and a button's release act on these: found again on the next pointer move.
+        // Del acts on it: found again on the next pointer move.
         if !self.legend_hover_pinned {
             self.legend_hover = None;
         }
-        self.legend_press = None;
+        self.drop_study_presses();
         if matches!(self.anchoring, Some(Some(_))) {
             self.anchoring = None;
         }
         self.drop_study_style(cx);
+    }
+
+    /// A study's button held down while the studies change does nothing on release: a legend
+    /// row's or a lower pane's place may be another study's by then.
+    fn drop_study_presses(&mut self) {
+        self.legend_press = None;
+        self.pane_closing = None;
     }
 
     /// Close a study's style editor without another word to its study (gone, or another one at
@@ -13092,12 +13100,13 @@ mod symbol_studies_tests {
         }
         c.legend_hover = Some(r.clone());
         c.legend_press = Some((r.clone(), crate::commands::StudyCmd::Remove));
+        c.pane_closing = Some((0, LowerButton::Close));
         c.menu_study = Some(r);
     }
 
     /// The legend row under the pointer, or pressed, is let go too (Del and a release act on it).
     fn legend_let_go(c: &ChartView) -> bool {
-        c.legend_hover.is_none() && c.legend_press.is_none()
+        c.legend_hover.is_none() && c.legend_press.is_none() && c.pane_closing.is_none()
     }
 
     /// What everything opened by [`hold`] names now; `None` once all of it is closed. The
@@ -13133,6 +13142,7 @@ mod symbol_studies_tests {
             hold(c, StudyRef::Vwap(2));
             let set = |a| Some(MenuCmd::Set(a));
             c.run_menu(set(StudyAction::SetReset(2, Reset::Weekly)), cx);
+            assert!(c.legend_press.is_none(), "no button waits for its release");
             assert_eq!(held(c), Some(StudyRef::Vwap(2)), "its own option");
             c.legend_action(StudyRef::Vwap(2), StudyCmd::ToggleHidden, cx);
             c.place_volume(true, cx);
