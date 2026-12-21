@@ -5683,14 +5683,13 @@ impl ChartView {
                 Some(k) => d.ticks.prepended(k),
                 None => d.series.prepended(),
             };
-            // (Not while the higher timeframe waits for room: its bars are the old ones, so
-            // the landing is taken on the frame that rebuilds them.)
-            if prepended != self.older_seen && !behind {
-                if self.older_seen != u64::MAX && self.tf_anchor.is_none() {
-                    self.tf_anchor = self.view_time;
-                }
-                self.older_seen = prepended;
-            }
+            note_landing(
+                &mut self.older_seen,
+                &mut self.tf_anchor,
+                self.view_time,
+                prepended,
+                behind,
+            );
             keep_view(
                 &mut self.vp,
                 &mut self.series_trimmed,
@@ -11867,6 +11866,25 @@ fn restored_tick_mode_picks_the_series() {
     );
 }
 
+/// Older history landed in front (`prepended` moved past `older_seen`): anchor the view on
+/// the time in the plot's middle (`view_time`). Not while the higher timeframe waits for room
+/// (`behind`): its bars are the old ones, so the landing is taken on the frame that rebuilds
+/// them.
+fn note_landing(
+    older_seen: &mut u64,
+    tf_anchor: &mut Option<(UtcMillis, f64)>,
+    view_time: Option<(UtcMillis, f64)>,
+    prepended: u64,
+    behind: bool,
+) {
+    if prepended != *older_seen && !behind {
+        if *older_seen != u64::MAX && tf_anchor.is_none() {
+            *tf_anchor = view_time;
+        }
+        *older_seen = prepended;
+    }
+}
+
 /// A higher timeframe's bars can't take the 1-minute series yet: older history outgrew its
 /// buffer and the tick hasn't given it room (never in paint).
 fn derived_behind(derived: &Option<Derived>, series: &lines_core::BarSeries) -> bool {
@@ -13329,10 +13347,31 @@ mod older_history_tests {
                 .collect();
             c.store.update_derived(|d| d.series.extend_back(&older));
             assert!(derived_behind(&c.derived, &c.store.read().series));
+            // A frame while behind takes no landing: the anchor waits for the rebuilt bars.
+            let mid = (UtcMillis(1_794_060_000_000), 400.0);
+            (c.older_seen, c.tf_anchor, c.view_time) = (0, None, Some(mid));
+            let prepended = c.store.read().series.prepended();
+            note_landing(
+                &mut c.older_seen,
+                &mut c.tf_anchor,
+                c.view_time,
+                prepended,
+                true,
+            );
+            assert_eq!((c.older_seen, c.tf_anchor), (0, None));
             c.rates_changed = false;
             c.on_tick();
             assert!(c.rates_changed, "the tick asks for a repaint");
             assert!(!derived_behind(&c.derived, &c.store.read().series));
+            // The frame that rebuilds them takes it.
+            note_landing(
+                &mut c.older_seen,
+                &mut c.tf_anchor,
+                c.view_time,
+                prepended,
+                false,
+            );
+            assert_eq!((c.older_seen, c.tf_anchor), (prepended, Some(mid)));
         });
     }
 }
