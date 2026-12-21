@@ -197,29 +197,97 @@ struct InFlight {
     leader_order: Option<OrderId>,
 }
 
-/// Leader fills made outside Lines whose position hasn't all come yet.
-#[derive(Clone, Debug)]
+/// A leader's position on one contract against its fills made outside Lines: the fill and the
+/// broker's snapshot that carries it come apart, in either order.
+#[derive(Clone, Debug, Default)]
 struct Outside {
-    /// Where they leave the leader's position (the broker's snapshots move it there, maybe
-    /// in steps, maybe later than position events still showing the old one).
-    expected: i64,
-    /// The newest one's time.
-    at: UtcMillis,
+    /// Fills whose position move hasn't come yet, summed (signed), and the newest one's time.
+    owed: i64,
+    owed_at: UtcMillis,
+    /// Moves no fill explains yet, oldest first, all one way (an opposite one cancels them).
+    moves: Vec<(i64, UtcMillis)>,
 }
 
-/// A leader's position move with no fill waiting: maybe the snapshot of an outside fill still
-/// to come.
-#[derive(Clone, Debug)]
-struct Unexplained {
-    /// The position before the first such move.
-    from: i64,
-    at: UtcMillis,
+impl Outside {
+    fn expire(&mut self, now: UtcMillis) {
+        let age = |at: UtcMillis| now.0.saturating_sub(at.0);
+        self.moves.retain(|m| age(m.1) < EXTERNAL_FILL_WAIT_MS);
+        if age(self.owed_at) >= LATE_SNAPSHOT_MS {
+            self.owed = 0;
+        }
+    }
+
+    /// Fills recent enough to copy still wait for their move.
+    fn waiting(&self, now: UtcMillis) -> bool {
+        self.owed != 0 && now.0.saturating_sub(self.owed_at.0) < EXTERNAL_FILL_WAIT_MS
+    }
+
+    /// An outside fill (signed). True: the moves already seen are exactly it, so the position
+    /// now has it and followers sync. A move that doesn't fit is never taken for the fill's.
+    fn fill(&mut self, now: UtcMillis, delta: i64) -> bool {
+        self.expire(now);
+        for end in (1..=self.moves.len()).rev() {
+            let mut sum = 0;
+            for start in (0..end).rev() {
+                sum += self.moves[start].0;
+                if sum == delta {
+                    self.moves.drain(start..end);
+                    return !self.waiting(now);
+                }
+            }
+        }
+        let total: i64 = self.moves.iter().map(|m| m.0).sum();
+        if total.signum() == delta.signum() && total.abs() > delta.abs() {
+            // One of several fills a snapshot carried: synced when the last of them comes.
+            self.moved_back(-delta);
+            return false;
+        }
+        self.owed += delta;
+        self.owed_at = now;
+        false
+    }
+
+    /// A position move no Lines fill made (signed, not 0). True: it is (a step of) recent
+    /// outside fills', so followers sync. A late snapshot's move is explained but not copied.
+    fn moved(&mut self, now: UtcMillis, delta: i64) -> bool {
+        self.expire(now);
+        let copy = self.waiting(now) && self.owed.signum() == delta.signum();
+        let mut rest = delta;
+        if self.owed.signum() == delta.signum() {
+            let take = delta.signum() * delta.abs().min(self.owed.abs());
+            self.owed -= take;
+            rest -= take;
+        }
+        let rest = self.moved_back(rest);
+        if rest != 0 {
+            self.moves.push((rest, now));
+        }
+        copy
+    }
+
+    /// Take `delta` off the moves that go the other way, oldest first; what is left of it.
+    fn moved_back(&mut self, delta: i64) -> i64 {
+        let mut left = delta;
+        for m in &mut self.moves {
+            if m.0.signum() == -left.signum() {
+                let n = m.0.abs().min(left.abs()) * left.signum();
+                m.0 += n;
+                left -= n;
+            }
+        }
+        self.moves.retain(|m| m.0 != 0);
+        left
+    }
 }
 
-/// How long outside fills wait for the leader's position to reach where they leave it, and how
-/// long a move with no fill waiting counts as the snapshot of one still to come (the app
-/// rebuilds a venue's positions every 500 ms).
+/// How long an outside fill waits to be copied when the leader's position reaches it, and how
+/// long a move with no fill counts as the snapshot of one still to come (the app rebuilds a
+/// venue's positions every 500 ms).
 pub const EXTERNAL_FILL_WAIT_MS: i64 = 10_000;
+
+/// How long an outside fill's move is still known as its own when it comes late: not copied,
+/// and never taken for a later fill's.
+const LATE_SNAPSHOT_MS: i64 = 60_000;
 
 /// The copier (module docs).
 pub struct CopierEngine {
@@ -243,11 +311,8 @@ pub struct CopierEngine {
     /// Leader (account, contract)s a Lines order filled on since their last position event,
     /// with the newest fill's order.
     filled: BTreeMap<(AccountId, ContractKey), OrderId>,
-    /// Leader (account, contract)s with an outside fill waiting for its position.
+    /// Leader (account, contract)s with outside fills or unexplained moves.
     outside: BTreeMap<(AccountId, ContractKey), Outside>,
-    /// Leader (account, contract)s whose position moved with no fill waiting, and when (a
-    /// snapshot that came before its outside fill).
-    unexplained: BTreeMap<(AccountId, ContractKey), Unexplained>,
     next_origin: u64,
     in_flight: BTreeMap<OriginId, InFlight>,
     /// Mirror places in flight whose group changed so they can't be followed: canceled when
@@ -280,7 +345,6 @@ impl CopierEngine {
             views: BTreeMap::new(),
             filled: BTreeMap::new(),
             outside: BTreeMap::new(),
-            unexplained: BTreeMap::new(),
             next_origin: first_origin,
             in_flight: BTreeMap::new(),
             orphans: BTreeSet::new(),
@@ -352,8 +416,8 @@ impl CopierEngine {
     }
 
     /// Mirrors the changed groups can no longer follow (the group gone or renamed, the follower
-    /// removed, the leader changed, or working orders switched off) are canceled, never left
-    /// working unlinked; one whose place is still unanswered is canceled when it is.
+    /// removed or mapped to another contract, the leader changed, or working orders switched
+    /// off) are canceled, never left working unlinked; one whose place is still unanswered is canceled when it is.
     fn end_stale_mirrors(&mut self, old: &BTreeMap<CopyGroupId, AccountGroup>) {
         let mut stale: Vec<(CopyGroupId, AccountId, OrderId)> = Vec::new();
         for ((id, f), st) in &self.followers {
@@ -365,9 +429,18 @@ impl CopierEngine {
                     && g.copy_leader() == was.copy_leader()
                     && g.followers().any(|x| x == f)
             });
-            if !follows {
-                stale.extend(st.links.keys().map(|lo| (*id, f.clone(), *lo)));
-            }
+            let to = |g: &AccountGroup, c| Self::contracts(g, f, c).ok().map(|x| x.0);
+            stale.extend(
+                st.links
+                    .keys()
+                    .filter(|lo| {
+                        !follows
+                            || self.leader_orders.get(lo).is_some_and(|o| {
+                                to(&self.groups[id], o.contract) != to(was, o.contract)
+                            })
+                    })
+                    .map(|lo| (*id, f.clone(), *lo)),
+            );
         }
         for (id, follower, lo) in stale {
             let g = &old[&id];
@@ -460,62 +533,32 @@ impl CopierEngine {
                     if f.order != crate::core::EXTERNAL_ORDER {
                         self.filled.insert(key, f.order);
                     } else {
-                        self.outside_fill(now, key, f.side.sign() * f.qty.0);
+                        let delta = f.side.sign() * f.qty.0;
+                        if self.outside.entry(key).or_default().fill(now, delta) {
+                            self.leader_moved(&f.account, f.contract, None);
+                        }
                     }
                 }
             }
             Event::Position(p) => {
                 let key = (p.account.clone(), p.contract);
-                let was = self
-                    .positions
-                    .get(&key)
-                    .copied()
-                    .or(self.loaded.contains(&p.account).then_some(0));
+                // The first position seen is where the account stood, never a move.
+                let was = self.positions.insert(key.clone(), p.qty);
                 self.loaded.insert(p.account.clone());
-                self.positions.insert(key.clone(), p.qty);
                 let lines = self.filled.remove(&key);
-                let moved = was.is_some_and(|q| q != p.qty);
+                let delta = was.map_or(0, |q| p.qty - q);
                 let mut outside = false;
-                if self
-                    .outside
-                    .get(&key)
-                    .is_some_and(|o| now.0.saturating_sub(o.at.0) >= EXTERNAL_FILL_WAIT_MS)
-                {
-                    // Waited long enough: an old wait never syncs a later, unrelated move.
-                    self.outside.remove(&key);
-                }
-                if let Some(o) = self.outside.get_mut(&key) {
-                    if lines.is_some() {
-                        // A Lines order's fill moved it: the outside fills still wait, shifted.
-                        o.expected += p.qty - was.unwrap_or(0);
-                    } else {
-                        // A snapshot carrying (some of) them: sync on each move.
-                        outside = moved;
-                    }
-                    if p.qty == o.expected {
-                        self.outside.remove(&key);
-                    }
-                }
                 if lines.is_some() {
-                    // Explained: an earlier move with no fill isn't an outside fill's base now.
-                    self.unexplained.remove(&key);
+                    // The Lines fill's move: outside fills still wait for theirs, and an earlier
+                    // move with no fill is no outside fill's now.
+                    if let Some(o) = self.outside.get_mut(&key) {
+                        o.moves.clear();
+                    }
+                } else if delta != 0 && self.is_leader(&p.account) {
+                    outside = self.outside.entry(key).or_default().moved(now, delta);
                 }
                 if lines.is_some() || outside {
                     self.leader_moved(&p.account, p.contract, lines);
-                } else if moved && self.is_leader(&p.account) && !self.outside.contains_key(&key) {
-                    let fresh = self
-                        .unexplained
-                        .get(&key)
-                        .is_some_and(|u| now.0.saturating_sub(u.at.0) < EXTERNAL_FILL_WAIT_MS);
-                    if !fresh {
-                        self.unexplained.insert(
-                            key,
-                            Unexplained {
-                                from: was.unwrap_or(0),
-                                at: now,
-                            },
-                        );
-                    }
                 }
                 self.settle(&p.account);
             }
@@ -773,35 +816,6 @@ impl CopierEngine {
     }
 
     // ---- internals ----------------------------------------------------------------------
-
-    /// A leader fill made outside Lines (signed `delta`): no position change comes with it,
-    /// the broker's snapshots bring it, before or after. Followers sync on each move the
-    /// snapshots make until the position reaches where the fills leave it, never on a position
-    /// not moved yet (a drifted follower would be sent a round trip the leader never made).
-    fn outside_fill(&mut self, now: UtcMillis, key: (AccountId, ContractKey), delta: i64) {
-        let pos = self.positions.get(&key).copied().unwrap_or(0);
-        let fresh = |at: UtcMillis| now.0.saturating_sub(at.0) < EXTERNAL_FILL_WAIT_MS;
-        let base = match self.outside.get(&key) {
-            Some(o) if fresh(o.at) => o.expected,
-            _ => match self.unexplained.remove(&key) {
-                // Moves with no fill waiting came just before: this fill's snapshot.
-                Some(u) if fresh(u.at) => u.from,
-                _ => pos,
-            },
-        };
-        let expected = base + delta;
-        // What the snapshots already moved is synced now.
-        let came = pos != base && self.outside.get(&key).is_none_or(|o| !fresh(o.at));
-        if pos == expected {
-            self.outside.remove(&key);
-        } else {
-            self.outside
-                .insert(key.clone(), Outside { expected, at: now });
-        }
-        if came {
-            self.leader_moved(&key.0, key.1, None);
-        }
-    }
 
     fn is_leader(&self, account: &AccountId) -> bool {
         self.groups

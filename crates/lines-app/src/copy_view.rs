@@ -327,12 +327,15 @@ pub(crate) fn match_target(v: Option<&FollowerView>) -> Result<ContractKey, &'st
 /// Why Match leader's figure differs from the drift beside it.
 const SIZE_CHANGED: &str = "Size changed: Drift is at the old size, Match leader at the new";
 
-/// Match leader would send another order than the drift shown: the copies open are at a size no
-/// longer in force.
+/// Match leader is offered and would send another order than the drift shown: the copies open
+/// are at a size no longer in force.
 fn size_changed(v: &FollowerView) -> bool {
-    v.drift.iter().any(|d| {
-        matches!((d.view.drift, d.matched), (Drift::Exact(shown), Drift::Exact(sent)) if shown != sent)
-    })
+    !v.ceiling_paused()
+        && match_target(Some(v)).is_ok_and(|c| {
+            v.drift
+                .iter()
+                .any(|d| d.leader == c && d.view.drift != d.matched)
+        })
 }
 
 /// Match leader's label: the order it would send on `target` (the drift at the size in force
@@ -1901,6 +1904,13 @@ mod tests {
         assert!(size_changed(&v), "the card says why the two differ");
         let same = drifting(Drift::Exact(2), false);
         assert!(!size_changed(&same));
+        // Not offered (copies still working, or Resume… in its place): no figure to explain.
+        let mut busy = v.clone();
+        busy.drift[0].busy = true;
+        assert!(!size_changed(&busy));
+        let mut paused = v.clone();
+        paused.status.ceiling_paused = true;
+        assert!(!size_changed(&paused));
         assert_eq!(match_label(Some(&same), Some(&c), true), "Match leader");
         let mut larger = drifting(Drift::Exact(1), false);
         larger.drift[0].matched = Drift::Exact(3);

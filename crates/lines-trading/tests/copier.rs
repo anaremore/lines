@@ -418,8 +418,12 @@ fn outside_fill(side: Side, qty: i64, at: UtcMillis) -> Event {
 }
 
 fn leader_position(qty: i64) -> Event {
+    position_of("l", qty)
+}
+
+fn position_of(account: &str, qty: i64) -> Event {
     Event::Position(PositionView {
-        account: id("l"),
+        account: id(account),
         contract: nq(),
         qty,
         avg_price: None,
@@ -612,6 +616,130 @@ fn an_outside_close_after_its_position_is_copied_once() {
         sent.extend(r.engine.take_actions());
     }
     assert_eq!(sells_sent(&sent), vec![(id("f"), 2), (id("g"), 2)]);
+}
+
+/// A rig whose engine has just started: every account loaded, no position seen yet.
+fn just_loaded() -> Rig {
+    let mut r = Rig::new(copy_group(&[]));
+    let (now, date) = (r.now(), r.date);
+    r.engine = CopierEngine::new(1);
+    r.engine.set_groups(&[copy_group(&[])]);
+    let accounts: Vec<Event> = r
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Account(_)))
+        .cloned()
+        .collect();
+    assert!(!accounts.is_empty());
+    for e in &accounts {
+        r.engine.on_event(now, date, e);
+    }
+    r
+}
+
+/// A leader already long when its account loads: that position is no move. An outside close
+/// whose fill comes before its snapshot sends a flat follower nothing.
+#[test]
+fn a_position_loaded_is_never_an_outside_fills_move() {
+    let mut r = just_loaded();
+    let (now, date) = (r.now(), r.date);
+    r.engine.on_event(now, date, &leader_position(2));
+    r.engine.on_event(
+        UtcMillis(now.0 + 100),
+        date,
+        &outside_fill(Side::Sell, 2, now),
+    );
+    r.engine
+        .on_event(UtcMillis(now.0 + 500), date, &leader_position(0));
+    assert!(r.engine.take_actions().is_empty());
+}
+
+/// The same start with followers long: the close is copied when its snapshot comes first.
+#[test]
+fn an_outside_close_just_after_loading_is_copied() {
+    let mut r = just_loaded();
+    let (now, date) = (r.now(), r.date);
+    for a in ["l", "f", "g"] {
+        r.engine.on_event(now, date, &position_of(a, 2));
+    }
+    r.engine
+        .on_event(UtcMillis(now.0 + 100), date, &leader_position(0));
+    r.engine.on_event(
+        UtcMillis(now.0 + 200),
+        date,
+        &outside_fill(Side::Sell, 2, now),
+    );
+    assert_eq!(
+        sells_sent(&r.engine.take_actions()),
+        vec![(id("f"), 2), (id("g"), 2)]
+    );
+}
+
+/// A snapshot later than its fill's wait is still that fill's: a second outside fill waits for
+/// its own, and the followers end flat with the leader.
+#[test]
+fn a_late_snapshot_is_never_the_next_fills() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    let (now, date) = (r.now(), r.date);
+    let at = |ms: i64| UtcMillis(now.0 + ms);
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 1, now));
+    r.engine.on_event(at(11_000), date, &leader_position(1));
+    assert!(r.engine.take_actions().is_empty(), "too late to copy");
+    r.engine
+        .on_event(at(11_100), date, &outside_fill(Side::Sell, 1, at(11_100)));
+    assert!(
+        r.engine.take_actions().is_empty(),
+        "its position hasn't come"
+    );
+    r.engine.on_event(at(11_500), date, &leader_position(0));
+    assert_eq!(
+        sells_sent(&r.engine.take_actions()),
+        vec![(id("f"), 2), (id("g"), 2)]
+    );
+}
+
+/// A move that doesn't fit the fill isn't its snapshot: nothing is sent at the fill, and the
+/// fill's own move is copied when it comes.
+#[test]
+fn a_move_that_doesnt_fit_is_never_the_fills() {
+    for (first, side, qty, last) in [(3, Side::Sell, 3, 0), (1, Side::Sell, 2, -1)] {
+        let mut r = Rig::new(copy_group(&[]));
+        r.leader_market(Side::Buy, 2);
+        let (now, date) = (r.now(), r.date);
+        r.engine.on_event(now, date, &leader_position(first));
+        r.engine.on_event(now, date, &outside_fill(side, qty, now));
+        assert!(r.engine.take_actions().is_empty(), "{first}: not moved yet");
+        r.engine
+            .on_event(UtcMillis(now.0 + 500), date, &leader_position(last));
+        assert_eq!(
+            sells_sent(&r.engine.take_actions())
+                .iter()
+                .filter(|(a, _)| *a == id("f"))
+                .map(|(_, q)| q)
+                .sum::<i64>(),
+            2 - last,
+            "{first}"
+        );
+    }
+}
+
+/// One snapshot carrying two outside fills, before either: copied once, at the second.
+#[test]
+fn a_snapshot_before_its_two_fills_is_copied_once() {
+    let mut r = Rig::new(copy_group(&[]));
+    r.leader_market(Side::Buy, 2);
+    let (now, date) = (r.now(), r.date);
+    r.engine.on_event(now, date, &leader_position(0));
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 1, now));
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Sell, 1, now));
+    assert_eq!(
+        sells_sent(&r.engine.take_actions()),
+        vec![(id("f"), 2), (id("g"), 2)]
+    );
 }
 
 /// Drift shows a follower out of line, with the copy's failure; Match leader closes it
@@ -1370,7 +1498,7 @@ fn working_group() -> AccountGroup {
 #[test]
 fn a_group_change_cancels_the_mirrors_it_leaves() {
     type Change = (&'static str, fn(&mut AccountGroup));
-    let changes: [Change; 5] = [
+    let changes: [Change; 6] = [
         ("renamed", |g| g.name = "Copy 2".into()),
         ("fills", |g| g.copy = Some(CopyMode::Fills)),
         ("removed", |g| g.members = vec![id("l"), id("g")]),
@@ -1378,6 +1506,12 @@ fn a_group_change_cancels_the_mirrors_it_leaves() {
         ("another leader", |g| {
             g.members = vec![id("l"), id("f"), id("g")];
             g.leader = Some(id("g"));
+        }),
+        ("mapped to another contract", |g| {
+            g.maps.insert(
+                id("f"),
+                ContractMap([("NQ".to_owned(), "MNQ".to_owned())].into()),
+            );
         }),
     ];
     for (what, change) in changes {
@@ -1396,7 +1530,10 @@ fn a_group_change_cancels_the_mirrors_it_leaves() {
         r.engine.set_groups(&[g]);
         r.pump();
         r.wait();
-        assert_eq!(r.core.open_orders(&id("f")).count(), 0, "{what}: canceled");
+        assert!(
+            !r.core.open_orders(&id("f")).any(|o| o.contract == nq()),
+            "{what}: canceled"
+        );
     }
     // Deleted.
     let mut r = Rig::new(working_group());
