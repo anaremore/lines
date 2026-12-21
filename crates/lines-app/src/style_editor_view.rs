@@ -363,6 +363,15 @@ impl EditorScroll {
         WarnSlot { drawn, room }
     }
 
+    /// Drop a drag that is no longer live: its press holds the warnings slot until the release
+    /// or the picker's close (Esc or Enter with the button still down), so without one a move
+    /// over a picker opened later would set a color nobody chose.
+    fn settle_drag(&self, e: &StyleEditor) {
+        if e.warn_slot.is_none() {
+            self.picker_drag.set(None);
+        }
+    }
+
     /// Scroll the editor's focus into view if a key moved it (row or column) since the last
     /// follow. The offset comes from the last frame's layout (a focus move doesn't move rows),
     /// so the scrollbar drawn at render shows it; a row that fits is also asked of GPUI
@@ -567,6 +576,7 @@ fn picker(
     use crate::color_picker::{Zone, from_hsv};
     use gpui::{MouseMoveEvent, canvas, linear_color_stop, linear_gradient, relative};
     use lines_core::style::Rgb;
+    es.settle_drag(e);
     // The gradients are the colors being picked (user data, decision 0026), not the UI's.
     let white = Rgb {
         r: 255,
@@ -598,6 +608,7 @@ fn picker(
     let pointer =
         |el: gpui::Stateful<gpui::Div>, part: PickerPart, k: usize, cx: &mut Context<ChartView>| {
             let (down, drag) = (es.picker.clone(), es.picker_drag.clone());
+            let released = drag.clone();
             el.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view: &mut ChartView, ev: &MouseDownEvent, _, cx| {
@@ -606,6 +617,14 @@ fn picker(
                     view.picker_drag(true, cx);
                     let (x, y) = frac(down.borrow()[k], ev.position);
                     view.picker_at(part, x, y, cx);
+                }),
+            )
+            // A click released before the frame that follows the drag (`follow`).
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |view: &mut ChartView, _, _, cx| {
+                    released.set(None);
+                    view.picker_drag(false, cx);
                 }),
             )
         };
@@ -2137,5 +2156,22 @@ mod tests {
         );
         assert_eq!(drag_move(square, false), DragMove::End);
         assert_eq!(drag_move(None, true), DragMove::None);
+        // Esc closes the picker with the button still down: the drag is over, so a picker
+        // opened next takes no color from the pointer.
+        let es = EditorScroll::default();
+        let mut e = StyleEditor::for_drawing(
+            lines_core::drawings::Tool::Trend,
+            &lines_core::drawings::Style::DEFAULT,
+        );
+        let rgb = lines_core::style::Rgb::hex(0x808080);
+        e.open_custom(false, rgb);
+        es.picker_drag.set(square);
+        e.warn_slot = Some(es.warn_slot());
+        es.settle_drag(&e);
+        assert_eq!(es.picker_drag.get(), square, "held");
+        e.keep_custom();
+        e.open_custom(false, rgb);
+        es.settle_drag(&e);
+        assert_eq!(es.picker_drag.get(), None);
     }
 }
