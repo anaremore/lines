@@ -332,10 +332,16 @@ const SIZE_CHANGED: &str = "Size changed: Drift is at the old size, Match leader
 fn size_changed(v: &FollowerView) -> bool {
     !v.ceiling_paused()
         && match_target(Some(v)).is_ok_and(|c| {
-            v.drift
-                .iter()
-                .any(|d| d.leader == c && d.view.drift != d.matched)
+            shown_drift(v).is_some_and(|d| d.leader == c && d.view.drift != d.matched)
         })
+}
+
+/// The contract whose drift the card shows: the first out of line.
+fn shown_drift(v: &FollowerView) -> Option<&crate::copier_host::ContractDrift> {
+    v.drift
+        .iter()
+        .find(|x| x.view.drift != Drift::Exact(0))
+        .or(v.drift.first())
 }
 
 /// Match leader's label: the order it would send on `target` (the drift at the size in force
@@ -345,6 +351,11 @@ pub(crate) fn match_label(
     target: Option<&ContractKey>,
     narrow: bool,
 ) -> String {
+    // Another contract than the drift beside it: narrow names it too.
+    let elsewhere = target.is_some_and(|c| {
+        v.and_then(shown_drift)
+            .is_some_and(|shown| shown.leader != *c)
+    });
     let acting = target.and_then(|c| {
         v?.drift
             .iter()
@@ -362,7 +373,7 @@ pub(crate) fn match_label(
     });
     let sign = |x: i64| if x > 0 { "+" } else { "\u{2212}" };
     match acting {
-        Some((x, sym, _)) if !narrow => {
+        Some((x, sym, _)) if !narrow || elsewhere => {
             format!("Match leader ({}{} {sym} MKT)", sign(x), x.unsigned_abs())
         }
         Some((x, _, true)) => {
@@ -1325,17 +1336,10 @@ fn follower(
     let state = state_line(v);
     let offline = v.is_some_and(|v| !v.connected);
     // Line 1: kind, name, state (the cause clips first, and goes when narrow), drift, action.
-    let drift = v
-        .and_then(|v| {
-            v.drift
-                .iter()
-                .find(|x| x.view.drift != Drift::Exact(0))
-                .or(v.drift.first())
-        })
-        .map(|x| {
-            let sym = lines_feed::catalog::get(x.follower.product).map_or("", |p| p.symbol);
-            (x.view.drift, drift_text(&x.view.drift, sym))
-        });
+    let drift = v.and_then(shown_drift).map(|x| {
+        let sym = lines_feed::catalog::get(x.follower.product).map_or("", |p| p.symbol);
+        (x.view.drift, drift_text(&x.view.drift, sym))
+    });
     let (drift_d, drift_s) = match (offline, drift) {
         (true, _) => (Drift::Unknown, "unknown".to_owned()),
         (false, Some(x)) => x,
@@ -1904,6 +1908,24 @@ mod tests {
         assert!(size_changed(&v), "the card says why the two differ");
         let same = drifting(Drift::Exact(2), false);
         assert!(!size_changed(&same));
+        // Another contract's drift is shown (its copies still working): the label names its own,
+        // narrow too, and the note says nothing.
+        let mut two = drifting(Drift::Exact(1), true);
+        let mut nq = drifting(Drift::Exact(0), false).drift.remove(0);
+        nq.leader = ContractKey::monthly(
+            lines_feed::catalog::NQ,
+            2026,
+            lines_core::Month::new(12).unwrap(),
+        );
+        nq.follower = nq.leader;
+        nq.matched = Drift::Exact(2);
+        two.drift.push(nq);
+        let target = match_target(Some(&two)).unwrap();
+        assert_eq!(
+            match_label(Some(&two), Some(&target), true),
+            "Match leader (+2 NQ MKT)"
+        );
+        assert!(!size_changed(&two));
         // Not offered (copies still working, or Resume… in its place): no figure to explain.
         let mut busy = v.clone();
         busy.drift[0].busy = true;

@@ -18,8 +18,8 @@ use lines_trading::rules::{DrawdownMode, RulePreset, TrailingDrawdown};
 use lines_trading::{
     AccountConfig, AccountId, Broker, BrokerCaps, BrokerEvent, BrokerRequest, BrokerSnapshot,
     Command, CopierPermissions, CopyGroupId, Event, FillEvent, FillModel, MarketInput, Money,
-    OrderId, OrderKind, OrderSpec, PaperBroker, PaperConfig, PositionView, RejectCode, Side,
-    Source, TradingCore,
+    OrderId, OrderKind, OrderSpec, OrderState, PaperBroker, PaperConfig, PositionView, RejectCode,
+    Side, Source, TradingCore,
 };
 
 const LAT: i64 = 20;
@@ -432,6 +432,16 @@ fn position_of(account: &str, qty: i64) -> Event {
     })
 }
 
+fn buys_sent(actions: &[CopierAction]) -> Vec<(AccountId, i64)> {
+    actions
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActionKind::Place(s) if s.side == Side::Buy => Some((a.follower.clone(), s.qty.0)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn sells_sent(actions: &[CopierAction]) -> Vec<(AccountId, i64)> {
     actions
         .iter()
@@ -723,6 +733,115 @@ fn a_move_that_doesnt_fit_is_never_the_fills() {
             "{first}"
         );
     }
+}
+
+/// A contract the leader has never held: its first position, after the fill, is the entry.
+#[test]
+fn a_first_outside_entry_is_copied() {
+    let mut r = just_loaded();
+    let (now, date) = (r.now(), r.date);
+    r.engine
+        .on_event(now, date, &outside_fill(Side::Buy, 1, now));
+    r.engine
+        .on_event(UtcMillis(now.0 + 500), date, &leader_position(1));
+    assert_eq!(
+        buys_sent(&r.engine.take_actions()),
+        vec![(id("f"), 1), (id("g"), 1)]
+    );
+}
+
+/// Outside fills both ways, their snapshots in steps or at once: followers end where the
+/// leader does.
+#[test]
+fn outside_fills_both_ways_are_each_followed() {
+    use Side::{Buy, Sell};
+    type Case = (i64, [(Side, i64); 2], &'static [i64], i64);
+    let cases: [Case; 4] = [
+        (2, [(Sell, 2), (Buy, 1)], &[0, 1], 1),
+        (2, [(Sell, 2), (Buy, 1)], &[1], 1),
+        (1, [(Buy, 2), (Sell, 1)], &[3, 2], 2),
+        (1, [(Buy, 2), (Sell, 1)], &[2], 2),
+    ];
+    for (start, fills, snapshots, end) in cases {
+        let mut r = Rig::new(copy_group(&[]));
+        r.leader_market(Buy, start);
+        let (now, date) = (r.now(), r.date);
+        for (side, qty) in fills {
+            r.engine.on_event(now, date, &outside_fill(side, qty, now));
+        }
+        for q in snapshots {
+            let at = r.now();
+            r.engine.on_event(at, date, &leader_position(*q));
+            r.pump();
+            r.wait();
+        }
+        assert_eq!(
+            (r.pos("f", nq()), r.pos("g", nq())),
+            (end, end),
+            "{fills:?} {snapshots:?}"
+        );
+    }
+}
+
+/// Every order two or three outside fills and their snapshots can come in (each snapshot the
+/// position after some of the fills, in order, the last always there): the followers end with
+/// the leader, and are never sent past the positions it had.
+#[test]
+fn outside_fills_and_snapshots_in_any_order_end_with_the_leader() {
+    let sizes = [-2_i64, -1, 1, 2];
+    let mut fills: Vec<Vec<i64>> = Vec::new();
+    for a in sizes {
+        for b in sizes {
+            fills.push(vec![a, b]);
+            fills.extend([-1, 1].map(|c| vec![a, b, c]));
+        }
+    }
+    let (mut n, mut bad) = (0, Vec::new());
+    for f in &fills {
+        let steps = f.len();
+        // Which snapshots come (bit i: the one after fill i + 1), and the interleaving.
+        for keep in (1_u32 << (steps - 1))..(1 << steps) {
+            let mut at = 3;
+            let mut had = vec![3];
+            let mut snaps = Vec::new();
+            for (i, d) in f.iter().enumerate() {
+                at += d;
+                had.push(at);
+                if keep & (1 << i) != 0 {
+                    snaps.push(at);
+                }
+            }
+            let total = steps + snaps.len();
+            for order in 0_u32..(1 << total) {
+                if order.count_ones() as usize != snaps.len() {
+                    continue;
+                }
+                n += 1;
+                let mut r = Rig::new(copy_group(&[]));
+                r.leader_market(Side::Buy, 3);
+                let (mut fi, mut si) = (f.iter(), snaps.iter());
+                let mut seen = vec![3];
+                for k in 0..total {
+                    let (now, date) = (r.now(), r.date);
+                    let e = if order & (1 << k) != 0 {
+                        leader_position(*si.next().unwrap())
+                    } else {
+                        let d = *fi.next().unwrap();
+                        let side = if d > 0 { Side::Buy } else { Side::Sell };
+                        outside_fill(side, d.abs(), now)
+                    };
+                    r.engine.on_event(now, date, &e);
+                    r.pump();
+                    r.wait();
+                    seen.push(r.pos("f", nq()));
+                }
+                if r.pos("f", nq()) != at || seen.iter().any(|q| !had.contains(q)) {
+                    bad.push(format!("{f:?} snaps {snaps:?} order {order:b}: {seen:?}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of {n}:\n{}", bad.len(), bad.join("\n"));
 }
 
 /// One snapshot carrying two outside fills, before either: copied once, at the second.
@@ -1497,7 +1616,6 @@ fn working_group() -> AccountGroup {
 /// position the leader never had.
 #[test]
 fn a_group_change_cancels_the_mirrors_it_leaves() {
-    type Change = (&'static str, fn(&mut AccountGroup));
     let changes: [Change; 6] = [
         ("renamed", |g| g.name = "Copy 2".into()),
         ("fills", |g| g.copy = Some(CopyMode::Fills)),
@@ -1550,6 +1668,104 @@ fn a_group_change_cancels_the_mirrors_it_leaves() {
     r.pump();
     r.wait();
     assert_eq!(r.core.open_orders(&id("f")).count(), 0, "deleted: canceled");
+}
+
+/// The leader's order as it stood, now filled (a venue leader fills on a touch, the paper
+/// mirror still rests).
+fn leader_filled(r: &Rig, lo: OrderId) -> Event {
+    let mut o = r
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Order(o) if o.id == lo => Some(o.clone()),
+            _ => None,
+        })
+        .expect("the leader's order");
+    o.filled = o.qty;
+    o.state = OrderState::Filled;
+    Event::Order(o)
+}
+
+type Change = (&'static str, fn(&mut AccountGroup));
+
+/// Changes that drop a follower's state, or its contract.
+fn dropping_changes() -> [Change; 3] {
+    [
+        ("renamed", |g| g.name = "Copy 2".into()),
+        ("removed", |g| g.members = vec![id("l"), id("g")]),
+        ("mapped to another contract", |g| {
+            g.maps.insert(
+                id("f"),
+                ContractMap([("NQ".to_owned(), "MNQ".to_owned())].into()),
+            );
+        }),
+    ]
+}
+
+/// A mirror still resting after its leader order filled has no link: a change that drops the
+/// follower, or its contract, cancels it as well, placed or not answered yet.
+#[test]
+fn a_group_change_cancels_a_filled_leaders_mirror() {
+    for (what, change) in dropping_changes() {
+        for answered in [true, false] {
+            let mut r = Rig::new(working_group());
+            let limit = OrderKind::Limit {
+                price: px(20_990.0),
+            };
+            let lo = if answered {
+                let lo = r.leader(Side::Buy, 1, limit);
+                r.wait();
+                lo
+            } else {
+                r.submit(Command::PlaceOrder(OrderSpec {
+                    account: id("l"),
+                    contract: nq(),
+                    side: Side::Buy,
+                    qty: Qty(1),
+                    kind: limit,
+                }));
+                r.feed();
+                for a in r.engine.take_actions() {
+                    let cid = r
+                        .core
+                        .submit(r.now(), a.source(), Instant::now(), a.command());
+                    r.engine.sent(a.origin, cid);
+                }
+                r.core.open_orders(&id("l")).next().unwrap().id
+            };
+            let (now, date) = (r.now(), r.date);
+            let filled = leader_filled(&r, lo);
+            r.engine.on_event(now, date, &leader_position(0));
+            r.engine.on_event(now, date, &filled);
+            let mut g = working_group();
+            change(&mut g);
+            r.engine.set_groups(&[g]);
+            r.pump();
+            r.wait();
+            // The first mirror (a renamed group may mirror the leader's order again).
+            let last = |order: OrderId| {
+                r.events.iter().rev().find_map(|e| match e {
+                    Event::Order(o) if o.id == order => Some(o.state.clone()),
+                    _ => None,
+                })
+            };
+            let mirror = r
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Order(o) if o.account == id("f") => Some(o.id),
+                    _ => None,
+                })
+                .min()
+                .expect("mirrored");
+            assert_eq!(
+                last(mirror),
+                Some(OrderState::Cancelled),
+                "{what}, answered {answered}"
+            );
+        }
+    }
 }
 
 /// The same while the mirror's place is still unanswered: it is canceled when its answer
