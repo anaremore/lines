@@ -2976,7 +2976,7 @@ impl ChartView {
 
     /// Something of the chart's own is open over its plot: what's drawn over the chart gives way.
     pub fn overlay_open(&self) -> bool {
-        self.takes_text() || self.tf_menu
+        self.editing_open() || self.tf_menu
     }
 
     /// No smallest price range yet: setting one refits, even under a hold.
@@ -8893,9 +8893,15 @@ impl ChartView {
         crate::layout_rec::line(window, line, at, px(label_px() * 1.3), "");
     }
 
-    /// Takes typed text now (symbol search, a timeframe, a note, a menu's filter): the
-    /// workspace leaves plain and Alt keys to it (`commands::runs_while_typing`).
+    /// Takes typed text now (symbol search, a timeframe, a note, a menu's filter, the trading
+    /// strip's Qty or a size field): the workspace leaves plain and Alt keys to it
+    /// (`commands::runs_while_typing`).
     pub fn takes_text(&self) -> bool {
+        self.editing_open() || self.trade.takes_text()
+    }
+
+    /// Something typed in or edited is open over the plot (the trading strip's fields aren't).
+    fn editing_open(&self) -> bool {
         self.picker.is_open()
             || self.tf_entry.is_some()
             || self.drawings.typing()
@@ -9731,7 +9737,7 @@ impl ChartView {
             || self.ct.strip_pick.is_some()
             || self.anchoring.is_some()
             || self.drawings.active()
-            || self.takes_text())
+            || self.editing_open())
     }
 
     /// The hovered trade marker's text, beside it.
@@ -9903,7 +9909,7 @@ impl ChartView {
             || self.ct.strip_pick.is_some()
             || self.anchoring.is_some()
             || self.drawings.active()
-            || self.takes_text()
+            || self.editing_open()
         {
             return None;
         }
@@ -12818,7 +12824,7 @@ mod tests {
 /// Studies per symbol (decision 0039) on real charts: GPUI's test platform (`screenshot` builds
 /// it): `cargo test -p lines-app --features screenshot --lib chart_view::symbol_studies_tests`.
 #[cfg(all(test, feature = "screenshot"))]
-mod symbol_studies_tests {
+pub(crate) mod symbol_studies_tests {
     use gpui::{AppContext, Entity, TestAppContext};
     use lines_feed::catalog;
     use lines_feed::cqg::mock::MockConfig;
@@ -12828,7 +12834,7 @@ mod symbol_studies_tests {
     use super::*;
     use crate::wsdoc::TargetDoc;
 
-    fn feed(product: lines_core::ProductId) -> PaneFeed {
+    pub(crate) fn feed(product: lines_core::ProductId) -> PaneFeed {
         let config = FeedConfig::new(Source::CqgMock(MockConfig::default()));
         let avail = lines_feed::availability::availability(&config.source).unwrap();
         let target = TargetDoc {
@@ -12886,6 +12892,21 @@ mod symbol_studies_tests {
             let mut s = c.study_set();
             s.indicators.push(add);
             c.set_study_set(s);
+        });
+    }
+
+    /// The chart takes typed text while its trading strip's Qty field is typed in, so the
+    /// workspace leaves the replay's keys to it; what is drawn over the plot stays up.
+    #[gpui::test]
+    fn a_chart_takes_text_while_a_size_is_typed(cx: &mut TestAppContext) {
+        let _serial = serial();
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let c = chart(catalog::ES, cx);
+        c.update(cx, |c, _| {
+            assert!(!c.takes_text());
+            c.trade.qty_edit = Some("3".into());
+            assert!(c.takes_text());
+            assert!(!c.overlay_open());
         });
     }
 

@@ -2042,3 +2042,25 @@ mod tests {
         assert_eq!(next_grouping(10, true), 5);
     }
 }
+
+#[cfg(all(test, feature = "screenshot"))]
+mod typing_tests {
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+
+    /// The DOM takes typed text while its panel's Qty field is typed in, so the workspace
+    /// leaves the replay's keys to it.
+    #[gpui::test]
+    fn a_dom_takes_text_while_a_size_is_typed(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let feed = crate::chart_view::symbol_studies_tests::feed(lines_feed::catalog::ES);
+        let theme = Theme::dark(Default::default());
+        let d = cx.new(|cx| DomView::new(feed, theme, true, Default::default(), cx));
+        d.update(cx, |d, _| {
+            assert!(!d.takes_text());
+            d.trade.qty_edit = Some("3".into());
+            assert!(d.takes_text());
+        });
+    }
+}
