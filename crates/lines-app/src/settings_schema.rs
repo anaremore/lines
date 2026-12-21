@@ -1297,7 +1297,7 @@ fn table() -> Vec<Setting> {
                 "general.agent_paper_trading",
                 Sec::General,
                 "Agent paper trading",
-                "Stage paper orders with in-app approval (never live).",
+                "Stage paper orders with in-app approval (never Sim or live).",
                 Scope::App,
                 Normal,
                 Toggle,
