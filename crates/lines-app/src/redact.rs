@@ -5,8 +5,8 @@
 //! purpose; this is the second line of defence:
 //! - JSON (settings, workspaces): the value of any key that names a secret or an identity
 //!   (password, token, API key, account, user, email, …) is replaced, whatever its type;
-//!   maps keyed by account (`guardrails`, `bracket_presets`, `prop_rules`) get their keys
-//!   replaced too, and every other key is redacted as text.
+//!   maps keyed by account (`guardrails`, `bracket_presets`, `prop_rules`,
+//!   `max_order_qty`) get their keys replaced too, and every other key is redacted as text.
 //! - Text (logs): `key=value` and `key: value` for those keys (an `Authorization` header to
 //!   the end of its line), e-mail addresses, long token-like strings and the user's name in
 //!   home-folder paths are replaced.
@@ -57,7 +57,12 @@ const NOT_SECRET: &[&str] = &["hotkey", "design", "monkey", "turnkey", "assign"]
 const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "digest"];
 
 /// Settings maps keyed by account name or id: their keys are identities.
-const ACCOUNT_KEYED: &[&str] = &["guardrails", "bracket_presets", "prop_rules"];
+const ACCOUNT_KEYED: &[&str] = &[
+    "guardrails",
+    "bracket_presets",
+    "prop_rules",
+    "max_order_qty",
+];
 
 fn normalise(key: &str) -> String {
     key.chars()
@@ -430,11 +435,11 @@ mod tests {
     #[test]
     fn account_keyed_maps_lose_their_keys() {
         let v: Value = serde_json::from_str(
-            r#"{"guardrails":{"PA-123456":{"max_trades_per_day":3},"Rithmic 50K":{}},"bracket_presets":{"PA-123456":{}},"prop_rules":{"PA-9":{"preset":"50K"}},"drawing_styles":{"trend":{}}}"#,
+            r#"{"guardrails":{"PA-123456":{"max_trades_per_day":3},"Rithmic 50K":{}},"bracket_presets":{"PA-123456":{}},"prop_rules":{"PA-9":{"preset":"50K"}},"max_order_qty":{"PA-77":5},"drawing_styles":{"trend":{}}}"#,
         )
         .unwrap();
         let s = json(&v).to_string();
-        for id in ["PA-123456", "Rithmic 50K", "PA-9"] {
+        for id in ["PA-123456", "Rithmic 50K", "PA-9", "PA-77"] {
             assert!(!s.contains(id), "{id} survived: {s}");
         }
         assert!(s.contains("[redacted-account-2]") && s.contains("max_trades_per_day"));

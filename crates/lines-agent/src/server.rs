@@ -47,13 +47,13 @@ impl AgentServer {
         control: Arc<ControlLayer>,
         gate: Arc<ConnectionGate>,
     ) -> Result<Self> {
-        let token_file = TokenFile::create(cfg.token_path.clone())?;
         let endpoint = cfg.endpoint.clone();
         let token_path = cfg.token_path.clone();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
 
         let ep_for_thread = endpoint.clone();
+        let token_path_for_thread = token_path.clone();
         let gate_for_thread = gate.clone();
         let thread = std::thread::Builder::new()
             .name("lines-agent".into())
@@ -69,10 +69,23 @@ impl AgentServer {
                     }
                 };
                 rt.block_on(async move {
+                    // Bind first: a second instance (or any run that loses the endpoint)
+                    // must fail here, before it touches the token file the running
+                    // instance's clients read. Writing the token after a failed bind would
+                    // replace that file, and dropping it would delete it. The cost: a client
+                    // in the moment between bind and write reads no token (or a crashed run's
+                    // stale one) and is refused; it connects on a retry.
                     let mut listener = match Listener::bind(&ep_for_thread) {
-                        Ok(l) => {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let token_file = match TokenFile::create(token_path_for_thread) {
+                        Ok(t) => {
                             let _ = ready_tx.send(Ok(()));
-                            l
+                            t
                         }
                         Err(e) => {
                             let _ = ready_tx.send(Err(e));

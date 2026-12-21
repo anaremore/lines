@@ -266,4 +266,26 @@ mod tests {
             "session token file must be deleted on server drop"
         );
     }
+
+    /// A second server on a taken endpoint (a second instance, a replay window) fails without
+    /// touching the running server's token file, so its clients keep connecting.
+    #[test]
+    fn second_server_leaves_the_running_token_alone() {
+        let (endpoint, token_path, _dir) = test_paths("second");
+        let cfg = || ServerConfig {
+            endpoint: endpoint.clone(),
+            token_path: token_path.clone(),
+        };
+        let ctl = || Arc::new(ControlLayer::new(AppMeta::current("0.3.31-test")));
+        let first = AgentServer::start(cfg(), ctl()).expect("start the first server");
+        let token = std::fs::read_to_string(&token_path).unwrap();
+        assert!(AgentServer::start(cfg(), ctl()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&token_path).ok().as_deref(),
+            Some(token.as_str()),
+            "the running server's token was replaced or deleted"
+        );
+        drop(first);
+        assert!(!token_path.exists());
+    }
 }

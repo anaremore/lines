@@ -1424,6 +1424,9 @@ pub struct AgentRuntime {
     charts: Arc<RwLock<Vec<lines_agent::ChartIndicators>>>,
     endpoint_override: Option<String>,
     last_error: Option<String>,
+    /// A replay window (`--replay-window`): never serves agents. The first window owns the
+    /// endpoint and `agent.token`, and Settings › Agent access here must not start a server.
+    replay_window: bool,
 }
 
 impl Global for AgentRuntime {}
@@ -1463,7 +1466,10 @@ impl AgentRuntime {
             cache: trading.cache.clone(),
         });
         let order_gate = Arc::new(OrderApprovalGate::require_approval());
-        let audit = crate::data_dir::root()
+        // Unit tests never write the user's data folder.
+        let audit = (!cfg!(test))
+            .then(crate::data_dir::root)
+            .flatten()
             .and_then(|dir| AuditLog::open(default_audit_path(&dir)).ok())
             .map(Arc::new)
             .unwrap_or_else(|| Arc::new(AuditLog::noop()));
@@ -1490,7 +1496,13 @@ impl AgentRuntime {
             charts: charts_slot,
             endpoint_override,
             last_error: None,
+            replay_window: false,
         }
+    }
+
+    /// Mark this run a replay window: [`Self::set_enabled`] then refuses to start a server.
+    pub fn set_replay_window(&mut self) {
+        self.replay_window = true;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1596,6 +1608,11 @@ impl AgentRuntime {
         if self.server.is_some() {
             return Ok(());
         }
+        if self.replay_window {
+            let e = anyhow!("a replay window serves no agents: agent access is the first window's");
+            self.last_error = Some(e.to_string());
+            return Err(e);
+        }
         let dir = crate::data_dir::root()
             .ok_or_else(|| anyhow!("cannot determine Lines data directory for agent access"))?;
         let endpoint = match self.endpoint_override.as_deref() {
@@ -1687,6 +1704,25 @@ mod tests {
         // Rebuilt after an allowed-products change from the same sizes: unchanged.
         let again = agent_limits(vec![catalog::MES, catalog::ES], (Some(10), Some(20)));
         assert_eq!((again.max_order_qty, again.max_position), (10, 20));
+    }
+
+    /// A replay window never starts the agent server, from startup or Settings › Agent access.
+    #[test]
+    fn a_replay_window_starts_no_agent_server() {
+        let source = lines_feed::Source::Replay {
+            path: "unused.lfr".into(),
+            speed: 0.0,
+            stop_at: None,
+        };
+        let setup = crate::trading::TradingSetup::for_live(None, &source);
+        let base = lines_feed::FeedConfig::new(source);
+        let trading = Trading::start(setup, FeedRegistry::new(), base);
+        let mut rt = AgentRuntime::new(&trading, FeedRegistry::new(), None, None);
+        rt.set_replay_window();
+        assert!(rt.set_enabled(true).is_err());
+        assert!(!rt.is_enabled() && rt.last_error().is_some());
+        // Turning it off stays harmless.
+        assert!(rt.set_enabled(false).is_ok());
     }
 
     #[test]
