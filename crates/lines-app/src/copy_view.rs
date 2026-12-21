@@ -324,6 +324,17 @@ pub(crate) fn match_target(v: Option<&FollowerView>) -> Result<ContractKey, &'st
     })
 }
 
+/// Why Match leader's figure differs from the drift beside it.
+const SIZE_CHANGED: &str = "Size changed: Drift is at the old size, Match leader at the new";
+
+/// Match leader would send another order than the drift shown: the copies open are at a size no
+/// longer in force.
+fn size_changed(v: &FollowerView) -> bool {
+    v.drift.iter().any(|d| {
+        matches!((d.view.drift, d.matched), (Drift::Exact(shown), Drift::Exact(sent)) if shown != sent)
+    })
+}
+
 /// Match leader's label: the order it would send on `target` (the drift at the size in force
 /// now, which can differ in size or direction from the drift shown at a locked size).
 pub(crate) fn match_label(
@@ -351,7 +362,9 @@ pub(crate) fn match_label(
         Some((x, sym, _)) if !narrow => {
             format!("Match leader ({}{} {sym} MKT)", sign(x), x.unsigned_abs())
         }
-        Some((x, _, true)) => format!("Match leader ({}{})", sign(x), x.unsigned_abs()),
+        Some((x, _, true)) => {
+            format!("Match leader ({}{} MKT)", sign(x), x.unsigned_abs())
+        }
         _ => "Match leader".to_owned(),
     }
 }
@@ -1534,6 +1547,10 @@ fn follower(
     // Line 3 (only when it says something): why a policy can't be on, the ceiling's warning
     // or the resume question.
     let mut notes: Vec<(bool, String)> = Vec::new();
+    // Beside its own figure, first: the drift and Match leader name different sizes.
+    if v.is_some_and(size_changed) {
+        notes.push((false, SIZE_CHANGED.into()));
+    }
     // The state's cause (its own line, wrapping; narrow widths drop it, never the state word).
     if let Some(c) = state.cause.clone().filter(|_| !d.narrow) {
         notes.push((false, c));
@@ -1878,16 +1895,18 @@ mod tests {
         );
         assert_eq!(
             match_label(Some(&v), Some(&c), true),
-            "Match leader (\u{2212}1)",
+            "Match leader (\u{2212}1 MKT)",
             "narrow keeps a figure pointing the other way"
         );
+        assert!(size_changed(&v), "the card says why the two differ");
         let same = drifting(Drift::Exact(2), false);
+        assert!(!size_changed(&same));
         assert_eq!(match_label(Some(&same), Some(&c), true), "Match leader");
         let mut larger = drifting(Drift::Exact(1), false);
         larger.drift[0].matched = Drift::Exact(3);
         assert_eq!(
             match_label(Some(&larger), Some(&c), true),
-            "Match leader (+3)",
+            "Match leader (+3 MKT)",
             "narrow keeps a figure of another size"
         );
         let mut v = drifting(Drift::Exact(0), false);
