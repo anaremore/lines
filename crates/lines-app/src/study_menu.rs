@@ -77,40 +77,6 @@ pub enum StudyRef {
     Levels(String),
 }
 
-impl StudyRef {
-    /// Its index into the chart's indicators (`None`: footprint, profile, a level source).
-    fn indicator_index(&self) -> Option<usize> {
-        match self {
-            StudyRef::Vwap(i)
-            | StudyRef::Delta(i)
-            | StudyRef::Volume(i)
-            | StudyRef::External(i)
-            | StudyRef::Ma(i)
-            | StudyRef::Session(i) => Some(*i),
-            StudyRef::Footprint | StudyRef::Profile | StudyRef::Levels(_) => None,
-        }
-    }
-
-    /// The study it names is one of `indicators`, and of its kind (`true` without an index).
-    fn names(&self, indicators: &[IndicatorConfig]) -> bool {
-        self.indicator_index()
-            .is_none_or(|i| indicators.get(i).is_some_and(|c| study_ref(i, c) == *self))
-    }
-
-    /// The same kind of study at index `i` of the indicators.
-    fn at_index(&self, i: usize) -> StudyRef {
-        match self {
-            StudyRef::Vwap(_) => StudyRef::Vwap(i),
-            StudyRef::Delta(_) => StudyRef::Delta(i),
-            StudyRef::Volume(_) => StudyRef::Volume(i),
-            StudyRef::External(_) => StudyRef::External(i),
-            StudyRef::Ma(_) => StudyRef::Ma(i),
-            StudyRef::Session(_) => StudyRef::Session(i),
-            other => other.clone(),
-        }
-    }
-}
-
 /// A change to a chart's studies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StudyAction {
@@ -1282,28 +1248,6 @@ pub fn study_ref(i: usize, c: &IndicatorConfig) -> StudyRef {
         IndicatorConfig::Ma { .. } => StudyRef::Ma(i),
         IndicatorConfig::SessionLevels { .. } => StudyRef::Session(i),
     }
-}
-
-/// Where the study at `i` of `old` is in `new`, when the change says so: options or looks set
-/// in place, one study removed, one added. `None` when it is gone or can't be told.
-fn follow_index(old: &[IndicatorConfig], new: &[IndicatorConfig], i: usize) -> Option<usize> {
-    let changed = old.iter().zip(new).filter(|(a, b)| a != b).count();
-    if old.len() == new.len() {
-        return (changed <= 1 || old.get(i) == new.get(i)).then_some(i);
-    }
-    // Where the lists part: a study removed or added there leaves the rest as it was.
-    let k = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    if old.len() == new.len() + 1 && old[k + 1..] == new[k..] {
-        return match k.cmp(&i) {
-            std::cmp::Ordering::Less => Some(i - 1),
-            std::cmp::Ordering::Equal => None,
-            std::cmp::Ordering::Greater => Some(i),
-        };
-    }
-    if new.len() == old.len() + 1 && new[k + 1..] == old[k..] {
-        return Some(if k <= i { i + 1 } else { i });
-    }
-    (i < k).then_some(i)
 }
 
 /// The Add catalog: `(label, command)`.
@@ -2714,30 +2658,6 @@ impl StudyMenu {
         }
     }
 
-    /// Close the open editor, with what was typed or asked in it.
-    pub fn close_editor(&mut self) {
-        self.editing = None;
-        self.typing = None;
-        self.asking = None;
-    }
-
-    /// The chart's indicators change from `old` to `new`, however (this menu, the legend, an
-    /// undo, another chart of the symbol): the open editor stays on its study
-    /// ([`follow_index`]) or closes, and never lands on another one.
-    pub fn studies_changed(&mut self, old: &[IndicatorConfig], new: &[IndicatorConfig]) {
-        let Some((r, i)) = self
-            .editing
-            .as_ref()
-            .and_then(|r| Some((r, r.indicator_index()?)))
-        else {
-            return;
-        };
-        match follow_index(old, new, i).map(|at| r.at_index(at)) {
-            Some(to) if to.names(new) => self.editing = Some(to),
-            _ => self.close_editor(),
-        }
-    }
-
     /// Run the menu's own part of a command (editor and naming state). Returns the command
     /// for the chart to finish (study changes, anchoring, templates), or `None`.
     pub fn local(&mut self, cmd: MenuCmd) -> Option<MenuCmd> {
@@ -2783,11 +2703,6 @@ impl StudyMenu {
                 self.editing = None;
                 self.typing = None;
                 self.asking = None;
-                Some(cmd)
-            }
-            // A template replaces every study: no editor stays open on an index.
-            MenuCmd::ApplyTemplate(_) => {
-                self.close_editor();
                 Some(cmd)
             }
             other => Some(other),
