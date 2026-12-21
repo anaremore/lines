@@ -339,9 +339,9 @@ pub(crate) fn match_label(
                 Drift::Exact(n) => Some((
                     n,
                     lines_feed::catalog::get(x.follower.product).map_or("", |p| p.symbol),
-                    // The drift shown points the other way (or reads none): narrow keeps the
-                    // signed figure, so the press is never misread as the drift's direction.
-                    !matches!(x.view.drift, Drift::Exact(d) if d.signum() == n.signum()),
+                    // The drift shown is another size or direction: narrow keeps the signed
+                    // figure, so the press is never misread as the drift.
+                    x.view.drift != Drift::Exact(n),
                 )),
                 _ => None,
             })
@@ -1883,6 +1883,13 @@ mod tests {
         );
         let same = drifting(Drift::Exact(2), false);
         assert_eq!(match_label(Some(&same), Some(&c), true), "Match leader");
+        let mut larger = drifting(Drift::Exact(1), false);
+        larger.drift[0].matched = Drift::Exact(3);
+        assert_eq!(
+            match_label(Some(&larger), Some(&c), true),
+            "Match leader (+3)",
+            "narrow keeps a figure of another size"
+        );
         let mut v = drifting(Drift::Exact(0), false);
         v.drift[0].matched = Drift::Exact(2);
         assert_eq!(match_target(Some(&v)), Ok(es()));
