@@ -1689,9 +1689,14 @@ fn leader_filled(r: &Rig, lo: OrderId) -> Event {
 
 type Change = (&'static str, fn(&mut AccountGroup));
 
-/// Changes that drop a follower's state, or its contract.
-fn dropping_changes() -> [Change; 3] {
+/// Changes a mirror can't be followed through.
+fn mirror_ending_changes() -> [Change; 5] {
     [
+        ("fills", |g| g.copy = Some(CopyMode::Fills)),
+        ("another leader", |g| {
+            g.members = vec![id("l"), id("f"), id("g")];
+            g.leader = Some(id("g"));
+        }),
         ("renamed", |g| g.name = "Copy 2".into()),
         ("removed", |g| g.members = vec![id("l"), id("g")]),
         ("mapped to another contract", |g| {
@@ -1703,11 +1708,11 @@ fn dropping_changes() -> [Change; 3] {
     ]
 }
 
-/// A mirror still resting after its leader order filled has no link: a change that drops the
-/// follower, or its contract, cancels it as well, placed or not answered yet.
+/// A mirror still resting after its leader order filled has no link: the same changes cancel it
+/// as well, placed or not answered yet, and before the leader's position is known.
 #[test]
 fn a_group_change_cancels_a_filled_leaders_mirror() {
-    for (what, change) in dropping_changes() {
+    for (what, change) in mirror_ending_changes() {
         for answered in [true, false] {
             let mut r = Rig::new(working_group());
             let limit = OrderKind::Limit {
@@ -1736,7 +1741,6 @@ fn a_group_change_cancels_a_filled_leaders_mirror() {
             };
             let (now, date) = (r.now(), r.date);
             let filled = leader_filled(&r, lo);
-            r.engine.on_event(now, date, &leader_position(0));
             r.engine.on_event(now, date, &filled);
             let mut g = working_group();
             change(&mut g);

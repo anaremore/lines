@@ -136,8 +136,9 @@ struct CopyOrder {
     qty: Qty,
     filled: Qty,
     origin: OriginId,
-    /// The leader order it mirrors (working-orders mode), kept after that order fills.
-    mirrors: Option<OrderId>,
+    /// The leader order it mirrors and its contract (working-orders mode), kept after that
+    /// order fills.
+    mirrors: Option<(OrderId, ContractKey)>,
 }
 
 impl CopyOrder {
@@ -197,6 +198,8 @@ struct InFlight {
     place: Option<(ContractKey, Side, Qty)>,
     /// The leader order a mirror's place or modify follows (working-orders mode).
     leader_order: Option<OrderId>,
+    /// That order and the leader's contract.
+    mirrors: Option<(OrderId, ContractKey)>,
 }
 
 /// A leader's position on one contract against its fills made outside Lines: a fill and the
@@ -431,107 +434,28 @@ impl CopierEngine {
         }
     }
 
-    /// Mirrors the changed groups can no longer follow (the group gone or renamed, the follower
+    /// Mirrors the changed groups no longer follow (the group gone or renamed, the follower
     /// removed or mapped to another contract, the leader changed, or working orders switched
-    /// off) are canceled, never left working unlinked; one whose place is still unanswered is
-    /// canceled when it is. A mirror whose leader order already filled has no link: it goes too
-    /// when the follower's state does, or when it is on a contract no longer mapped to.
+    /// off) are canceled, never left working; one whose place is still unanswered is canceled
+    /// when it is. So are those still resting after their leader order filled (no link then).
     fn end_stale_mirrors(&mut self, old: &BTreeMap<CopyGroupId, AccountGroup>) {
-        let mut stale: Vec<(CopyGroupId, AccountId, OrderId)> = Vec::new();
-        for ((id, f), st) in &self.followers {
+        let mut cancel: Vec<(CopyGroupId, AccountId, OrderId, OrderId)> = Vec::new();
+        for ((id, f), st) in &mut self.followers {
             let Some(was) = old.get(id) else {
                 continue;
             };
-            let follows = self.groups.get(id).is_some_and(|g| {
+            let now = self.groups.get(id).filter(|g| {
                 g.copy.unwrap_or_default() == CopyMode::WorkingOrders
                     && g.copy_leader() == was.copy_leader()
                     && g.followers().any(|x| x == f)
             });
             let to = |g: &AccountGroup, c| Self::contracts(g, f, c).ok().map(|x| x.0);
-            stale.extend(
-                st.links
-                    .keys()
-                    .filter(|lo| {
-                        !follows
-                            || self.leader_orders.get(lo).is_some_and(|o| {
-                                to(&self.groups[id], o.contract) != to(was, o.contract)
-                            })
-                    })
-                    .map(|lo| (*id, f.clone(), *lo)),
-            );
-        }
-        self.end_unlinked_mirrors(old);
-        for (id, follower, lo) in stale {
-            let g = &old[&id];
-            let key = (id, follower.clone());
-            let Some(link) = self
-                .followers
-                .get_mut(&key)
-                .and_then(|f| f.links.remove(&lo))
-            else {
-                continue;
-            };
-            if link.done {
-                continue;
-            }
-            let cause = LeaderCause {
-                account: g.copy_leader().cloned().unwrap_or_else(|| follower.clone()),
-                fill: None,
-                order: Some(lo),
-            };
-            match link.follower_order {
-                Some(order) => {
-                    let name = g.name.clone();
-                    self.emit(
-                        id,
-                        &name,
-                        &follower,
-                        cause,
-                        ActionKind::Cancel { order },
-                        None,
-                    );
-                }
-                None => {
-                    for (origin, x) in &self.in_flight {
-                        if x.group == id
-                            && x.follower == follower
-                            && x.leader_order == Some(lo)
-                            && x.place.is_some()
-                        {
-                            self.orphans.insert(*origin);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The part of [`Self::end_stale_mirrors`] for mirrors whose leader order filled.
-    fn end_unlinked_mirrors(&mut self, old: &BTreeMap<CopyGroupId, AccountGroup>) {
-        let mut cancel: Vec<(CopyGroupId, AccountId, OrderId, OrderId)> = Vec::new();
-        for ((id, f), st) in &self.followers {
-            let Some(was) = old.get(id) else {
-                continue;
-            };
-            let now = self
-                .groups
-                .get(id)
-                .filter(|g| g.followers().any(|x| x == f));
-            let to = |g: &AccountGroup, c| Self::contracts(g, f, c).ok().map(|x| x.0);
-            // The leader holds (or held) what its filled order was on.
-            let left = |fc: ContractKey| {
-                now.is_none_or(|g| {
-                    self.positions
-                        .keys()
-                        .filter(|(a, _)| was.copy_leader() == Some(a))
-                        .any(|(_, c)| to(was, *c) == Some(fc) && to(g, *c) != Some(fc))
-                })
-            };
-            for (order, c) in &st.copies {
-                if let Some(lo) = c.mirrors
-                    && !st.links.contains_key(&lo)
-                    && c.signed_remaining() != 0
-                    && left(c.contract)
+            // By the leader's contract.
+            let stale = |c: ContractKey| now.is_none_or(|g| to(g, c) != to(was, c));
+            for (order, copy) in &st.copies {
+                if let Some((lo, c)) = copy.mirrors
+                    && copy.signed_remaining() != 0
+                    && stale(c)
                 {
                     cancel.push((*id, f.clone(), *order, lo));
                 }
@@ -539,13 +463,15 @@ impl CopierEngine {
             for (origin, x) in &self.in_flight {
                 if x.group == *id
                     && x.follower == *f
-                    && let (Some((fc, ..)), Some(lo)) = (x.place, x.leader_order)
-                    && !st.links.contains_key(&lo)
-                    && left(fc)
+                    && x.place.is_some()
+                    && x.mirrors.is_some_and(|(_, c)| stale(c))
                 {
                     self.orphans.insert(*origin);
                 }
             }
+            let orders = &self.leader_orders;
+            st.links
+                .retain(|lo, _| orders.get(lo).is_some_and(|o| !stale(o.contract)));
         }
         for (id, follower, order, lo) in cancel {
             let g = &old[&id];
@@ -554,10 +480,9 @@ impl CopierEngine {
                 fill: None,
                 order: Some(lo),
             };
-            let name = g.name.clone();
             self.emit(
                 id,
-                &name,
+                &g.name,
                 &follower,
                 cause,
                 ActionKind::Cancel { order },
@@ -1057,6 +982,8 @@ impl CopierEngine {
                 command: None,
                 place,
                 leader_order,
+                mirrors: leader_order
+                    .and_then(|lo| self.leader_orders.get(&lo).map(|o| (lo, o.contract))),
             },
         );
         self.actions.push(CopierAction {
@@ -1315,7 +1242,7 @@ impl CopierEngine {
                                 qty,
                                 filled,
                                 origin,
-                                mirrors: x.leader_order,
+                                mirrors: x.mirrors,
                             },
                         );
                     }
@@ -1357,7 +1284,7 @@ impl CopierEngine {
                                     qty,
                                     filled,
                                     origin,
-                                    mirrors: x.leader_order,
+                                    mirrors: x.mirrors,
                                 },
                             );
                         }
