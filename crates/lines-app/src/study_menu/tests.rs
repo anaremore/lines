@@ -1829,8 +1829,10 @@ fn follow_says_where_each_study_went() {
         display: Default::default(),
         style: Default::default(),
     };
-    let mut set = StudySet::default();
-    set.indicators = vec![vwap(0), vwap(1), vwap(2)];
+    let mut set = StudySet {
+        indicators: vec![vwap(0), vwap(1), vwap(2)],
+        ..Default::default()
+    };
     set.apply(&StudyAction::AddDelta(DeltaReset::Eth));
     set.indicators.push(vwap(3));
     // A second one ("Add to every chart in this tab" can bring it).

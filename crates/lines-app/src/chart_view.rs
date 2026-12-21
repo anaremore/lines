@@ -1490,6 +1490,11 @@ impl ChartView {
             m.close_editor();
         }
         self.menu_study = None;
+        // Del and a button's release act on these: found again on the next pointer move.
+        if !self.legend_hover_pinned {
+            self.legend_hover = None;
+        }
+        self.legend_press = None;
         if matches!(self.anchoring, Some(Some(_))) {
             self.anchoring = None;
         }
@@ -2823,11 +2828,16 @@ impl ChartView {
         }
     }
 
-    fn switch_to(&mut self, target: Target, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        let feed = crate::sources::retarget(&self.feed, target, cx)?;
+    /// Take the feed this chart picked, and tell the linked panes.
+    fn take_own_switch(&mut self, feed: PaneFeed, cx: &mut Context<Self>) {
         self.let_go_of_studies(cx);
         self.switched_own(feed.clone(), cx);
         cx.emit(FeedChanged(feed));
+    }
+
+    fn switch_to(&mut self, target: Target, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let feed = crate::sources::retarget(&self.feed, target, cx)?;
+        self.take_own_switch(feed, cx);
         Ok(())
     }
 
@@ -13080,7 +13090,14 @@ mod symbol_studies_tests {
         if let StudyRef::Vwap(i) = r {
             c.anchoring = Some(Some(i));
         }
+        c.legend_hover = Some(r.clone());
+        c.legend_press = Some((r.clone(), crate::commands::StudyCmd::Remove));
         c.menu_study = Some(r);
+    }
+
+    /// The legend row under the pointer, or pressed, is let go too (Del and a release act on it).
+    fn legend_let_go(c: &ChartView) -> bool {
+        c.legend_hover.is_none() && c.legend_press.is_none()
     }
 
     /// What everything opened by [`hold`] names now; `None` once all of it is closed. The
@@ -13162,7 +13179,10 @@ mod symbol_studies_tests {
         sync(&a, cx);
         assert!(sync(&b, cx));
         assert_eq!(indicators(&b, cx), vec![vwap("weekly")]);
-        b.read_with(cx, |b, _| assert_eq!(held(b), None, "a sync"));
+        b.read_with(cx, |b, _| {
+            assert_eq!(held(b), None, "a sync");
+            assert!(legend_let_go(b));
+        });
         b.update(cx, |b, _| hold(b, one.clone()));
         a.update(cx, |a, cx| {
             a.change_studies(&StudyAction::Remove(StudyRef::Vwap(0)), cx);
@@ -13228,6 +13248,12 @@ mod symbol_studies_tests {
                 c.set_feed(feed(to), cx);
                 assert_eq!(c.study_set().indicators, vec![vwap(reset)]);
                 assert_eq!(held(c), None, "a switch to {reset}");
+                assert!(legend_let_go(c));
+                // By the chart's own picker, before any sync.
+                hold(c, one.clone());
+                c.take_own_switch(feed(to), cx);
+                assert_eq!(held(c), None, "its own switch");
+                assert!(legend_let_go(c));
             });
             sync(&a, cx);
         }
