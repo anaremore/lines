@@ -376,8 +376,9 @@ impl TradingCore {
                             Some(existing.id),
                         )?;
                     }
-                    // The notional at the new price, or at the order's own for a size change.
-                    if price.is_some() || qty.is_some() {
+                    // The notional at the new price, or at the order's own when it grows (a
+                    // shrink only lowers it).
+                    if price.is_some() || new_qty > existing.qty {
                         let at = price.or_else(|| order_ref_price(existing.kind));
                         self.check_agent_notional(existing.contract, new_qty, at)?;
                     }

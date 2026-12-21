@@ -339,6 +339,28 @@ fn an_agent_modify_never_grows_past_max_position_or_notional() {
             .any(|e| matches!(e, lines_trading::Event::Command { result: Ok(_), .. })),
         "3 lots fit both"
     );
+    // A tighter cap after the fact never refuses a shrink (3 lots are over $500,000).
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 60),
+        Source::Dom,
+        Command::SetAgentLimits {
+            limits: limits(500_000),
+        },
+    );
+    let _ = core.drain();
+    send(
+        &mut core,
+        UtcMillis(t0.0 + 70),
+        Source::Agent(AgentId(1)),
+        grow(ids[0], 2),
+    );
+    assert!(
+        core.drain()
+            .into_iter()
+            .any(|e| matches!(e, lines_trading::Event::Command { result: Ok(_), .. })),
+        "a shrink still over the cap goes"
+    );
 }
 
 #[test]
