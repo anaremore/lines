@@ -307,14 +307,12 @@ impl SpotSession {
     }
 
     fn check_metadata(&self, info: &PairInfo) -> Result<(), SessionError> {
-        let tick = info
+        // An omitted tick size is fine (older pairs); one present must parse and match.
+        let tick_off = info
             .tick_size
             .as_deref()
-            .and_then(|t| units(t, self.price_dec));
-        if info.pair_decimals != self.price_dec
-            || info.lot_decimals != self.qty_dec
-            || tick.is_some_and(|t| t != self.spec.price.tick)
-        {
+            .is_some_and(|t| units(t, self.price_dec) != Some(self.spec.price.tick));
+        if info.pair_decimals != self.price_dec || info.lot_decimals != self.qty_dec || tick_off {
             return Err(SessionError::BadMetadata(format!(
                 "Kraken {} has {} price decimals, tick {:?}, {} lot decimals; the catalog's {} has \
                  {}, {} units, {}",
@@ -883,6 +881,33 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SessionError::BadMetadata(_)), "{err:?}");
+        // OCR finding 48: a tick size present but off the grid or unparseable is fatal too.
+        for tick in ["0.05", "abc"] {
+            let mut s = session();
+            s.start(ctx(None), &mut Vec::new());
+            let changed =
+                PAIRS_OK.replace(r#""tick_size":"0.1""#, &format!(r#""tick_size":"{tick}""#));
+            let err = feed(
+                &mut s,
+                http(&format!("{REST}/AssetPairs?pair=XBTUSD"), &changed),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SessionError::BadMetadata(_)),
+                "{tick}: {err:?}"
+            );
+        }
+        // Omitted, it isn't checked.
+        let mut s = session();
+        s.start(ctx(None), &mut Vec::new());
+        let omitted = PAIRS_OK.replace(r#","tick_size":"0.1""#, "");
+        assert!(
+            feed(
+                &mut s,
+                http(&format!("{REST}/AssetPairs?pair=XBTUSD"), &omitted)
+            )
+            .is_ok()
+        );
         let mut s = session();
         s.start(ctx(None), &mut Vec::new());
         let changed = PAIRS_OK.replace(r#""lot_decimals":8"#, r#""lot_decimals":6"#);
