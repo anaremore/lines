@@ -87,6 +87,10 @@ static FAMILY: RwLock<Option<SharedString>> = RwLock::new(None);
 /// The choice last applied (what a trial goes back to).
 static CHOICE: RwLock<Option<UiFont>> = RwLock::new(None);
 
+/// Held by a test that starts or ends a trial (it is app-wide).
+#[cfg(test)]
+pub(crate) static TRIAL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// While a font is being tried (Settings' list): the choice in force before it.
 static TRIAL: RwLock<Option<UiFont>> = RwLock::new(None);
 
@@ -374,9 +378,10 @@ mod tests {
 
     /// Applying another family reshapes text once (the UI zoom's generation, which every
     /// cache of shaped text watches); the same family again changes nothing. The only test
-    /// that applies a font (the family is app-wide), and it puts the default back.
+    /// that applies another font (the family is app-wide), and it puts the default back.
     #[test]
     fn applying_another_family_reshapes_text_once() {
+        let _one = TRIAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let before = crate::zoom::generation();
         assert_eq!(apply(&UiFont::System), None);
         assert_eq!(ui_family().as_ref(), ".SystemUIFont");

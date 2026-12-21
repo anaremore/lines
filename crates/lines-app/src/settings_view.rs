@@ -5508,17 +5508,34 @@ mod tests {
 
 #[cfg(all(test, feature = "screenshot"))]
 mod closing_tests {
-    use gpui::TestAppContext;
+    use super::*;
+    use gpui::{Keystroke, TestAppContext};
 
-    /// However Settings closes (Esc with any modifier included), the window is forgotten and
-    /// the window global cleared.
+    /// Esc closes Settings the same way with any modifier: a font being tried ends, the window
+    /// is forgotten and its global cleared.
     #[gpui::test]
-    fn closing_forgets_the_window(cx: &mut TestAppContext) {
-        let id = gpui::WindowId::from(u64::MAX >> 2);
-        crate::window_size::remember(id, (640.0, 420.0), None, (0.0, 0.0));
-        assert!(crate::window_size::applied(id).is_some());
-        cx.update(|cx| super::closing(id, cx));
-        assert!(crate::window_size::applied(id).is_none());
-        assert!(cx.update(|cx| cx.global::<super::SettingsWindowGlobal>().0.is_none()));
+    fn esc_with_any_modifier_ends_a_font_trial(cx: &mut TestAppContext) {
+        let _one = fonts::TRIAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        for key in ["escape", "shift-escape", "ctrl-escape", "alt-escape"] {
+            let w = cx.add_window(|_, cx| {
+                SettingsWindow::new(Theme::dark(Default::default()), Facts::default(), cx)
+            });
+            let id = w.window_id();
+            crate::window_size::remember(id, (640.0, 420.0), None, (0.0, 0.0));
+            let _ = fonts::try_font(&fonts::UiFont::BuiltIn);
+            w.update(cx, |v, window, cx| {
+                let ev = KeyDownEvent {
+                    keystroke: Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.on_key(&ev, window, cx);
+            })
+            .unwrap();
+            assert!(!fonts::end_trial(false), "{key}: the trial had ended");
+            assert!(crate::window_size::applied(id).is_none(), "{key}");
+            assert!(cx.update(|cx| cx.global::<SettingsWindowGlobal>().0.is_none()));
+        }
     }
 }
