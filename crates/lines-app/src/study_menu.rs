@@ -1215,9 +1215,8 @@ pub struct StudyMenu {
     pub typing: Option<Typing>,
     /// A plugin switch's question, asked before it turns on: (source, key).
     pub asking: Option<(String, &'static str)>,
-    /// Kept as a draft: the chart's indicators when it closed. Reopened on others (a study
-    /// removed from the legend or another chart, an undo), `editing`'s index may name
-    /// another study, so the editor closes ([`StudyMenu::reopened_on`]).
+    /// Kept as a draft: the chart's indicators when it closed, so a reopen can tell whether
+    /// `editing`'s index still names its study ([`StudyMenu::reopened_on`]).
     pub shut_on: Option<Vec<IndicatorConfig>>,
 }
 
@@ -2695,14 +2694,30 @@ impl StudyMenu {
         self.shut_on = Some(indicators.to_vec());
     }
 
-    /// Reopening a draft over these indicators: changed since it closed, the editor closes
-    /// (its index could name another study now).
+    /// Reopening a draft over these indicators: the editor stays on its study, and closes when
+    /// its index may name another one (a study removed, moved or replaced since). A restyle
+    /// or a hide moves nothing, so Esc from the style editor still comes back to it.
     pub fn reopened_on(&mut self, indicators: &[IndicatorConfig]) {
-        if self
-            .shut_on
-            .take()
-            .is_some_and(|before| before.as_slice() != indicators)
-        {
+        let before = self.shut_on.take();
+        let (Some(before), Some(i)) = (
+            before,
+            self.editing.as_ref().and_then(StudyRef::indicator_index),
+        ) else {
+            return;
+        };
+        let same = |a: &IndicatorConfig, b: &IndicatorConfig| {
+            let mut a = a.clone();
+            *a.display_mut() = *b.display();
+            a.same_but_style(b)
+        };
+        let stays = i < before.len()
+            && indicators.len() >= before.len()
+            && before
+                .iter()
+                .zip(indicators)
+                .take(i + 1)
+                .all(|(a, b)| same(a, b));
+        if !stays {
             self.editing = None;
             self.typing = None;
             self.asking = None;

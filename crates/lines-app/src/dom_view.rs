@@ -1729,8 +1729,8 @@ pub fn next_grouping(g: u32, back: bool) -> u32 {
 }
 
 impl DomView {
-    /// Taking typed text now (the symbol picker): the workspace leaves plain and Alt keys
-    /// to it (`commands::runs_while_typing`).
+    /// Taking typed text now (the symbol picker, the bracket editor, a size field): the
+    /// workspace leaves plain and Alt keys to it (`commands::runs_while_typing`).
     pub fn takes_text(&self) -> bool {
         self.picker.is_open() || self.trade.takes_text()
     }

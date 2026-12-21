@@ -1845,7 +1845,7 @@ fn the_editor_follows_its_study_when_an_earlier_one_goes() {
 
 /// A draft reopened after its chart's indicators changed (a study removed from the legend or
 /// another chart, an undo) closes its editor: the index may name another study now. Unchanged,
-/// it reopens where it was.
+/// restyled (Esc from the style editor) or hidden, it reopens where it was.
 #[test]
 fn a_draft_reopened_on_other_studies_closes_its_editor() {
     let vwap = |r: &str| -> IndicatorConfig {
@@ -1862,7 +1862,24 @@ fn a_draft_reopened_on_other_studies_closes_its_editor() {
     m.shut_over(&three);
     m.reopened_on(&three);
     assert_eq!(m.editing, Some(StudyRef::Vwap(1)));
+    let mut restyled = three.clone();
+    if let IndicatorConfig::Vwap { color, .. } = &mut restyled[1] {
+        *color = 3;
+    }
+    restyled[0].display_mut().hidden = true;
     m.shut_over(&three);
-    m.reopened_on(&three[1..]);
-    assert_eq!(m.editing, None);
+    m.reopened_on(&restyled);
+    assert_eq!(m.editing, Some(StudyRef::Vwap(1)));
+    let moved = vec![vwap("rth"), vwap("eth"), vwap("eth")];
+    for changed in [&three[1..], &moved] {
+        let mut m = m.clone();
+        m.shut_over(&three);
+        m.reopened_on(changed);
+        assert_eq!(m.editing, None);
+        // An editor without an index has nothing to go stale.
+        m.editing = Some(StudyRef::Profile);
+        m.shut_over(&three);
+        m.reopened_on(changed);
+        assert_eq!(m.editing, Some(StudyRef::Profile));
+    }
 }
