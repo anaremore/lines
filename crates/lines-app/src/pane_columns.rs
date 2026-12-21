@@ -469,10 +469,22 @@ impl Columns {
         self.widths_at = z;
     }
 
-    /// After a command changed `set`'s widths (drawn at `widths_at`): their 100 % widths.
-    fn widths_changed(&mut self) {
+    fn widths(&self) -> [Option<f32>; MAX_COLS] {
+        let mut widths = [None; MAX_COLS];
+        for (i, w) in widths.iter_mut().enumerate().take(self.set.len()) {
+            *w = self.set.width(i);
+        }
+        widths
+    }
+
+    /// After a command: the 100 % width of each column whose width it changed (drawn at
+    /// `widths_at`). The others keep theirs, which may be drawn clamped now.
+    fn widths_changed(&mut self, before: &[Option<f32>; MAX_COLS]) {
+        let now = self.widths();
         for i in 0..self.set.len() {
-            self.base[i] = self.set.width(i).map(|w| w / self.widths_at);
+            if now[i] != before[i] {
+                self.base[i] = now[i].map(|w| w / self.widths_at);
+            }
         }
     }
 
@@ -626,6 +638,12 @@ impl Columns {
     /// Run a column command. `Err` says why not (inline).
     pub fn apply(&mut self, cmd: ColumnCmd) -> Result<(), &'static str> {
         self.follow_zoom();
+        self.run(cmd)
+    }
+
+    /// [`Columns::apply`] at the zoom the widths are drawn at.
+    fn run(&mut self, cmd: ColumnCmd) -> Result<(), &'static str> {
+        let before = self.widths();
         let specs = self.specs();
         let col = |c: Column| {
             self.index(c).ok_or(match self.table {
@@ -667,9 +685,7 @@ impl Columns {
                 self.set.set_width(specs, i, f32::from(w), &self.needed);
             }
         }
-        if !matches!(cmd, ColumnCmd::Toggle(_)) {
-            self.widths_changed();
-        }
+        self.widths_changed(&before);
         Ok(())
     }
 
@@ -1284,6 +1300,18 @@ mod tests {
         f.rescale_to(1.0);
         assert_eq!(f.set.width(bid), Some(600.0));
         assert_eq!(f.save(&DomCol::ALL)[&DomCol::Bid].width, Some(600.0));
+        // Another column resized while this one is drawn clamped: this one keeps its width.
+        let ask = Column::Dom(DomCol::Ask);
+        for (mut c, zoom, width) in [(e, 0.8, least), (f, 1.5, 600.0)] {
+            c.rescale_to(zoom);
+            assert_ne!(c.set.width(bid), Some(width * zoom), "drawn clamped");
+            c.run(ColumnCmd::Width(ask, 90)).unwrap();
+            assert_eq!(c.save(&DomCol::ALL)[&DomCol::Bid].width, Some(width));
+            c.rescale_to(1.0);
+            assert_eq!(c.set.width(bid), Some(width));
+            c.run(ColumnCmd::Reset).unwrap();
+            assert!(c.save(&DomCol::ALL).is_empty(), "reset forgets every width");
+        }
     }
 
     #[test]

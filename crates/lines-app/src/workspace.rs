@@ -6720,7 +6720,9 @@ fn a_workspace_meta_takes_every_saved_setting() {
     doc.crosshair_sync_price = true;
     doc.show_perf_stats = true;
     doc.show_latency_hud = true;
+    doc.hidden_footer_links = vec!["not-a-link".into()];
     let m = Meta::of(&doc);
+    assert_eq!(m.hidden_links_unknown, ["not-a-link"]);
     assert_eq!(m.name, "desk");
     assert!(m.crosshair_sync && m.crosshair_sync_price);
     assert!(m.show_perf_stats && m.show_latency_hud);
@@ -7001,14 +7003,24 @@ struct Meta {
 
 impl Meta {
     fn of(doc: &WorkspaceDoc) -> Meta {
+        // Taken apart whole: a saved setting that doesn't reach `Meta` doesn't compile.
+        let WorkspaceDoc {
+            name,
+            crosshair_sync,
+            crosshair_sync_price,
+            hidden_footer_links: _, // `hidden_links` and `unknown_links` read it
+            show_perf_stats,
+            show_latency_hud,
+            windows: _,
+        } = doc;
         Meta {
-            name: doc.name.clone(),
-            crosshair_sync: doc.crosshair_sync,
-            crosshair_sync_price: doc.crosshair_sync_price,
+            name: name.clone(),
+            crosshair_sync: *crosshair_sync,
+            crosshair_sync_price: *crosshair_sync_price,
             hidden_links: hidden_links(doc),
             hidden_links_unknown: unknown_links(doc),
-            show_perf_stats: doc.show_perf_stats,
-            show_latency_hud: doc.show_latency_hud,
+            show_perf_stats: *show_perf_stats,
+            show_latency_hud: *show_latency_hud,
         }
     }
 
@@ -7226,7 +7238,7 @@ pub(crate) fn dock_beside_chart(id: PaneId, cx: &mut App) {
     let chart = dock_target(last, id);
     let (Some(chart), Some(from)) = (chart, window_with(id, cx)) else {
         let why = if last == Some(id) {
-            "this chart had the focus last, no other chart: re-attached instead"
+            "this was the last focused chart: re-attached instead"
         } else {
             "no chart to dock beside yet: re-attached instead"
         };
