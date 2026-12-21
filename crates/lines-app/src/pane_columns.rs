@@ -457,7 +457,7 @@ impl Columns {
     }
 
     fn rescale_to(&mut self, z: f32) {
-        if z == self.widths_at || !(z > 0.0) {
+        if z == self.widths_at {
             return;
         }
         let specs = self.specs();
