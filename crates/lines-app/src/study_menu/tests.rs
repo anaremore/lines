@@ -474,10 +474,13 @@ fn editor_controls_are_commands_and_keys_navigate() {
     );
     let del = m.delete(&items, 1).unwrap();
     assert_eq!(m.local(del.clone()), Some(del));
+    let removed = StudyAction::Remove(StudyRef::Vwap(0));
     assert_eq!(
-        m.editing, None,
-        "removing the edited study closes its editor"
+        StudySet::default().follow(&removed, m.editing.as_ref().unwrap()),
+        None,
+        "removing the edited study closes its editor (`ChartView::change_studies`)"
     );
+    m.close_editor();
     m.editing = Some(StudyRef::Vwap(0));
     assert_eq!(m.key(&items, "escape", None), None);
     assert_eq!(m.editing, None);
@@ -641,10 +644,8 @@ fn templates_save_apply_and_round_trip() {
     assert_eq!(back, templates);
     // An empty set writes nothing but its name.
     assert!(json.contains(r#"{"name":"plain","set":{}}"#), "{json}");
-    // Applying a template to a new chart gives exactly its studies.
-    let mut fresh = StudySet::default();
-    fresh.apply(&StudyAction::Replace(Box::new(back[0].set.clone())));
-    assert_eq!(fresh, set);
+    // Applying one gives exactly its studies (`ChartView::replace_studies`).
+    assert_eq!(back[0].set, set);
     // Naming flow: StartSaveTemplate, type, Enter.
     let mut m = StudyMenu::default();
     assert_eq!(m.local(MenuCmd::StartSaveTemplate), None);
@@ -1816,4 +1817,66 @@ fn session_levels_add_edit_and_remove() {
     );
     set.apply(&StudyAction::Remove(StudyRef::Session(0)));
     assert!(set.indicators.is_empty());
+}
+
+/// Every study stays found by [`StudySet::follow`] through each action that moves, adds or
+/// removes one: what it names after is the study itself (each told apart by its color).
+#[test]
+fn follow_says_where_each_study_went() {
+    let vwap = |color: u8| IndicatorConfig::Vwap {
+        spec: Default::default(),
+        color,
+        display: Default::default(),
+        style: Default::default(),
+    };
+    let mut set = StudySet::default();
+    set.indicators = vec![vwap(0), vwap(1), vwap(2)];
+    set.apply(&StudyAction::AddDelta(DeltaReset::Eth));
+    set.indicators.push(vwap(3));
+    let refs: Vec<StudyRef> = (set.indicators.iter().enumerate())
+        .map(|(i, c)| study_ref(i, c))
+        .collect();
+    let mut actions = vec![
+        StudyAction::AddDelta(DeltaReset::Eth),
+        StudyAction::AddVolume,
+        StudyAction::AddVwap(Reset::Eth),
+        StudyAction::ToggleBand(1, 1),
+        StudyAction::Remove(StudyRef::Profile),
+        StudyAction::Remove(StudyRef::Vwap(9)),
+    ];
+    for r in &refs {
+        actions.push(StudyAction::Remove(r.clone()));
+        actions.push(StudyAction::Move(r.clone(), true));
+        actions.push(StudyAction::Move(r.clone(), false));
+    }
+    let color = |c: &IndicatorConfig| match c {
+        IndicatorConfig::Vwap { color, .. } => Some(*color),
+        _ => None,
+    };
+    for a in &actions {
+        let mut after = set.clone();
+        after.apply(a);
+        for r in &refs {
+            let was = &set.indicators[r.indicator_index().unwrap()];
+            let to = set.follow(a, r);
+            let gone = match a {
+                StudyAction::Remove(x) => x == r,
+                // Replaced by the one added.
+                StudyAction::AddDelta(_) => matches!(r, StudyRef::Delta(_)),
+                _ => false,
+            };
+            assert_eq!(to.is_none(), gone, "{a:?} on {r:?}");
+            if let Some(to) = to {
+                let now = &after.indicators[to.indicator_index().unwrap()];
+                assert_eq!(color(now), color(was), "{a:?} on {r:?}");
+                assert_eq!(study_ref(to.indicator_index().unwrap(), now), to);
+            }
+        }
+    }
+    // Studies without an index stay until they are removed themselves.
+    let gone = StudyAction::Remove(StudyRef::Profile);
+    assert_eq!(set.follow(&gone, &StudyRef::Profile), None);
+    let other = StudyAction::Remove(StudyRef::Vwap(0));
+    let kept = set.follow(&other, &StudyRef::Profile);
+    assert_eq!(kept, Some(StudyRef::Profile));
 }

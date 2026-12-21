@@ -77,6 +77,34 @@ pub enum StudyRef {
     Levels(String),
 }
 
+impl StudyRef {
+    /// Its index into the chart's indicators (`None`: footprint, profile, a level source).
+    fn indicator_index(&self) -> Option<usize> {
+        match self {
+            StudyRef::Vwap(i)
+            | StudyRef::Delta(i)
+            | StudyRef::Volume(i)
+            | StudyRef::External(i)
+            | StudyRef::Ma(i)
+            | StudyRef::Session(i) => Some(*i),
+            StudyRef::Footprint | StudyRef::Profile | StudyRef::Levels(_) => None,
+        }
+    }
+
+    /// The same kind of study at index `i` of the indicators.
+    fn at_index(&self, i: usize) -> StudyRef {
+        match self {
+            StudyRef::Vwap(_) => StudyRef::Vwap(i),
+            StudyRef::Delta(_) => StudyRef::Delta(i),
+            StudyRef::Volume(_) => StudyRef::Volume(i),
+            StudyRef::External(_) => StudyRef::External(i),
+            StudyRef::Ma(_) => StudyRef::Ma(i),
+            StudyRef::Session(_) => StudyRef::Session(i),
+            other => other.clone(),
+        }
+    }
+}
+
 /// A change to a chart's studies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StudyAction {
@@ -134,8 +162,6 @@ pub enum StudyAction {
     ToggleProfileLabel(crate::profile::ProfileLabelPart),
     /// Restyle a study: every part's look, in its parts' order (`crate::study_style`).
     SetStyle(StudyRef, Vec<Look>),
-    /// Replace every study with a template's (boxed: a study set is large).
-    Replace(Box<StudySet>),
     /// Draw a study one place earlier (`true`) or later in the chart's list (the legend's
     /// "Move up / down"): only studies in the indicator list move; the others keep their place.
     Move(StudyRef, bool),
@@ -220,7 +246,84 @@ impl StudySet {
         }
     }
 
-    /// Apply one change. Unknown indices are ignored (the menu was stale).
+    /// Where the study `r` names here is once `a` is applied, by what `a` says it does (never
+    /// by comparing the lists: two studies can look the same). `None`: gone or replaced. Every
+    /// action is listed, so a new one has to say whether it moves the others.
+    pub fn follow(&self, a: &StudyAction, r: &StudyRef) -> Option<StudyRef> {
+        let i = match r.indicator_index() {
+            Some(i) => i,
+            // By name, not place: only its own removal ends it.
+            None => {
+                let gone = matches!(a, StudyAction::Remove(x) if x == r);
+                return (!gone).then(|| r.clone());
+            }
+        };
+        let after_removing = |gone: usize| match gone.cmp(&i) {
+            std::cmp::Ordering::Less => Some(i - 1),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(i),
+        };
+        let at = match a {
+            StudyAction::Remove(x) => match x.indicator_index() {
+                Some(gone) => after_removing(gone),
+                None => Some(i),
+            },
+            // One per chart: the one there is taken out and a new one added at the end.
+            StudyAction::AddDelta(_) => {
+                match (self.indicators.iter())
+                    .position(|c| matches!(c, IndicatorConfig::CumDelta { .. }))
+                {
+                    Some(gone) => after_removing(gone),
+                    None => Some(i),
+                }
+            }
+            StudyAction::Move(x, up) => Some(match self.neighbour(x, *up) {
+                Some((from, to)) if i == from => to,
+                Some((from, to)) if from < i && i <= to => i - 1,
+                Some((from, to)) if to <= i && i < from => i + 1,
+                _ => i,
+            }),
+            // Added at the end, or set in place.
+            StudyAction::AddVwap(_)
+            | StudyAction::AnchorAt { .. }
+            | StudyAction::AddProfile(_)
+            | StudyAction::AddVolume
+            | StudyAction::PlaceVolume(_)
+            | StudyAction::AddExternal(..)
+            | StudyAction::SetVolume(..)
+            | StudyAction::AddMa(_)
+            | StudyAction::SetMa(..)
+            | StudyAction::SetMaLength(..)
+            | StudyAction::AddSessionLevels
+            | StudyAction::SetSessionLevels(..)
+            | StudyAction::SetDeltaReset(..)
+            | StudyAction::AddFootprint(_)
+            | StudyAction::SetFootprintMode(_)
+            | StudyAction::SetImbalanceRatio(_)
+            | StudyAction::SetImbalanceMin(_)
+            | StudyAction::SetFootprintGrouping(_)
+            | StudyAction::ToggleHidden(_)
+            | StudyAction::SetReset(..)
+            | StudyAction::ToggleBand(..)
+            | StudyAction::SetColor(..)
+            | StudyAction::SetWidth(..)
+            | StudyAction::ToggleLabel(_)
+            | StudyAction::SetProfileMode(_)
+            | StudyAction::SetProfileSession(_)
+            | StudyAction::ToggleProfileSplit
+            | StudyAction::SetProfileGrouping(_)
+            | StudyAction::ToggleLevelKind(..)
+            | StudyAction::ShowLevelKindUnder(..)
+            | StudyAction::ToggleLevelLabels(_)
+            | StudyAction::SetLabelPlace(_)
+            | StudyAction::ToggleProfileLabel(_)
+            | StudyAction::SetStyle(..) => Some(i),
+        };
+        at.map(|at| r.at_index(at))
+    }
+
+    /// Apply one change. Unknown indices are ignored (the menu was stale). An action that moves
+    /// studies says so in [`StudySet::follow`] too.
     pub fn apply(&mut self, a: &StudyAction) {
         match a {
             StudyAction::AddVwap(reset) => {
@@ -503,7 +606,6 @@ impl StudySet {
                 }
                 StudyRef::Levels(id) => self.styles.set_levels(id, looks),
             },
-            StudyAction::Replace(set) => *self = (**set).clone(),
             StudyAction::Move(r, up) => {
                 // Taken out and put back at its neighbour's place: the studies in between (drawn
                 // in lower panes, not listed) keep their order.
@@ -2658,6 +2760,13 @@ impl StudyMenu {
         }
     }
 
+    /// Close the open editor, with what was typed or asked in it.
+    pub fn close_editor(&mut self) {
+        self.editing = None;
+        self.typing = None;
+        self.asking = None;
+    }
+
     /// Run the menu's own part of a command (editor and naming state). Returns the command
     /// for the chart to finish (study changes, anchoring, templates), or `None`.
     pub fn local(&mut self, cmd: MenuCmd) -> Option<MenuCmd> {
@@ -2698,12 +2807,6 @@ impl StudyMenu {
             MenuCmd::Plugin(PluginCmd::Answer(yes)) => {
                 let (source, key) = self.asking.take()?;
                 yes.then_some(MenuCmd::Plugin(PluginCmd::Confirmed { source, key }))
-            }
-            MenuCmd::Set(StudyAction::Remove(ref r)) if self.editing.as_ref() == Some(r) => {
-                self.editing = None;
-                self.typing = None;
-                self.asking = None;
-                Some(cmd)
             }
             other => Some(other),
         }

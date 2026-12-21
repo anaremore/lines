@@ -1213,7 +1213,7 @@ impl ChartView {
             .set_suppressed(!view.visibility.draws_trades());
         view.apply_timeframe(timeframe);
         if let Some(set) = fixture_studies {
-            view.set_study_set(set);
+            view.replace_studies(set, cx);
         }
         if let Some(spec) = fixture_menu {
             view.open_menu_at(&spec, cx);
@@ -1305,7 +1305,7 @@ impl ChartView {
             if !given.styles.is_empty() {
                 own.styles = given.styles;
             }
-            self.set_study_set(own);
+            self.replace_studies(own, cx);
             self.separate_studies = true;
             cx.notify();
             return;
@@ -1331,7 +1331,7 @@ impl ChartView {
                 ..set
             };
             if set != self.study_set() {
-                self.set_study_set(set);
+                self.replace_studies(set, cx);
             }
         }
         // The next render syncs (and, with no set yet, gives the product this chart's).
@@ -1362,7 +1362,7 @@ impl ChartView {
             _ => match crate::symbol_studies::get(cx, product) {
                 Some(set) => {
                     if set != mine {
-                        self.set_study_set(set);
+                        self.replace_studies(set, cx);
                     }
                     // As this chart holds it (a set's form after applying), so it isn't taken
                     // for a change made here.
@@ -1389,6 +1389,7 @@ impl ChartView {
         self.separate_studies = on;
         self.synced_studies = None;
         if !on {
+            self.let_go_of_studies(cx);
             self.join_symbol_studies(false, cx);
         }
         self.seen_levels = u64::MAX;
@@ -1439,9 +1440,76 @@ impl ChartView {
         self.styles_extra = s.extra.clone();
     }
 
-    /// Replace this chart's studies (a template, the defaults, a menu change).
-    pub fn set_study_set(&mut self, s: StudySet) {
-        // Rows move and their indices change: the hovered row is found again on the next move.
+    /// Make one named change to this chart's studies (the menu, the legend, a command). What is
+    /// open on a study stays on it, moved with it, or closes with it (`StudySet::follow`).
+    pub fn change_studies(&mut self, a: &StudyAction, cx: &mut Context<Self>) {
+        let mut s = self.study_set();
+        let follow = |r: &StudyRef| s.follow(a, r);
+        for m in self.study_menu.iter_mut().chain(&mut self.study_draft) {
+            if let Some(r) = m.editing.take() {
+                match follow(&r) {
+                    Some(r) => m.editing = Some(r),
+                    None => m.close_editor(),
+                }
+            }
+        }
+        self.menu_study = self.menu_study.as_ref().and_then(follow);
+        if let Some(Some(i)) = self.anchoring {
+            self.anchoring = match follow(&StudyRef::Vwap(i)) {
+                Some(StudyRef::Vwap(i)) => Some(Some(i)),
+                _ => None,
+            };
+        }
+        let styled = self.study_style.as_ref().map(|(r, _)| follow(r));
+        match styled {
+            Some(Some(to)) => {
+                if let Some((r, _)) = self.study_style.as_mut() {
+                    *r = to;
+                }
+            }
+            Some(None) => self.drop_study_style(cx),
+            None => {}
+        }
+        s.apply(a);
+        self.write_studies(s);
+    }
+
+    /// Take a whole set of studies (another chart's change, another symbol's, a template, the
+    /// defaults, an undo): nothing says which study became which, so whatever is open on one
+    /// closes, and the menu's draft goes. Closing too often beats editing the wrong study.
+    pub fn replace_studies(&mut self, s: StudySet, cx: &mut Context<Self>) {
+        self.let_go_of_studies(cx);
+        self.write_studies(s);
+    }
+
+    /// Close whatever is open on a study and drop the menu's draft: the studies shown are, or
+    /// now belong to, something else (another symbol's set can look the same as this one's).
+    fn let_go_of_studies(&mut self, cx: &mut Context<Self>) {
+        self.study_draft = None;
+        if let Some(m) = self.study_menu.as_mut() {
+            m.close_editor();
+        }
+        self.menu_study = None;
+        if matches!(self.anchoring, Some(Some(_))) {
+            self.anchoring = None;
+        }
+        self.drop_study_style(cx);
+    }
+
+    /// Close a study's style editor without another word to its study (gone, or another one at
+    /// its place now). What was set in it is already on the chart.
+    fn drop_study_style(&mut self, cx: &mut Context<Self>) {
+        if self.study_style.take().is_some() {
+            crate::eyedropper::arm(false);
+            self.dropper_hover = None;
+            popover::closed(cx, Kind::StyleEditor);
+            cx.notify();
+        }
+    }
+
+    /// Show `s`. Only for [`ChartView::change_studies`] and [`ChartView::replace_studies`]:
+    /// a caller has to say which of the two its change is.
+    fn write_studies(&mut self, s: StudySet) {
         // Rows go or change kind: the hovered row is found again on the next move (a hide or a
         // restyle keeps it, so its buttons stay under the pointer).
         if !self.legend_hover_pinned && self.legend_hover.as_ref().is_some_and(|r| !s.lists(r)) {
@@ -1478,7 +1546,7 @@ impl ChartView {
             }
             // Defaults holding only the trade switch leave the chart's studies (`--vwap`).
             if set.has_studies() {
-                self.set_study_set(set);
+                self.replace_studies(set, cx);
             }
         }
         self.promote_levels(cx);
@@ -1959,11 +2027,7 @@ impl ChartView {
             (c, _) => c,
         };
         match cmd {
-            Some(MenuCmd::Set(a)) => {
-                let mut s = self.study_set();
-                s.apply(&a);
-                self.set_study_set(s);
-            }
+            Some(MenuCmd::Set(a)) => self.change_studies(&a, cx),
             Some(MenuCmd::Plugin(p)) => self.plugin_cmd(p, cx),
             Some(MenuCmd::ToggleSeparate) => {
                 let on = !self.separate_studies;
@@ -1983,9 +2047,7 @@ impl ChartView {
                     .find(|t| t.name == name)
                     .map(|t| t.set.clone());
                 if let Some(set) = t {
-                    let mut s = self.study_set();
-                    s.apply(&StudyAction::Replace(Box::new(set)));
-                    self.set_study_set(s);
+                    self.replace_studies(set, cx);
                 }
             }
             Some(MenuCmd::DeleteTemplate(name)) => {
@@ -2763,6 +2825,7 @@ impl ChartView {
 
     fn switch_to(&mut self, target: Target, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let feed = crate::sources::retarget(&self.feed, target, cx)?;
+        self.let_go_of_studies(cx);
         self.switched_own(feed.clone(), cx);
         cx.emit(FeedChanged(feed));
         Ok(())
@@ -4025,16 +4088,8 @@ impl ChartView {
     ) {
         use crate::commands::StudyCmd;
         match cmd {
-            StudyCmd::ToggleHidden => {
-                let mut s = self.study_set();
-                s.apply(&StudyAction::ToggleHidden(r));
-                self.set_study_set(s);
-            }
-            StudyCmd::Move(up) => {
-                let mut s = self.study_set();
-                s.apply(&StudyAction::Move(r, up));
-                self.set_study_set(s);
-            }
+            StudyCmd::ToggleHidden => self.change_studies(&StudyAction::ToggleHidden(r), cx),
+            StudyCmd::Move(up) => self.change_studies(&StudyAction::Move(r, up), cx),
             StudyCmd::Settings => self.open_study_settings(r, cx),
             StudyCmd::Remove => self.remove_study(r, cx),
             // The workspace's: every chart of the tab (`study_copy`), and the footer's Undo.
@@ -4072,7 +4127,7 @@ impl ChartView {
         self.sync_symbol_studies(cx);
         let mut s = self.study_set();
         if s.add_copy(c) {
-            self.set_study_set(s);
+            self.replace_studies(s, cx);
             // Its symbol's charts at once, though this one may not be drawn (a hidden pane).
             self.sync_symbol_studies(cx);
             cx.notify();
@@ -4085,7 +4140,7 @@ impl ChartView {
         // From the symbol's newest set (this chart may not have rendered since another chart
         // changed it), and published at once (it may close before it renders again).
         self.sync_symbol_studies(cx);
-        if let Some(undo) = self.removal(r) {
+        if let Some(undo) = self.removal(r, cx) {
             self.sync_symbol_studies(cx);
             crate::workspace::offer_study_undo(undo, cx.entity().downgrade(), cx);
         }
@@ -4093,16 +4148,17 @@ impl ChartView {
     }
 
     /// Remove study `r`: the Undo that puts it back, if it was here.
-    fn removal(&mut self, r: StudyRef) -> Option<crate::legend::Undo> {
+    fn removal(&mut self, r: StudyRef, cx: &mut Context<Self>) -> Option<crate::legend::Undo> {
         let before = self.study_set();
         let mut after = before.clone();
-        after.apply(&StudyAction::Remove(r.clone()));
+        let remove = StudyAction::Remove(r.clone());
+        after.apply(&remove);
         if after == before {
             return None;
         }
         let text =
             crate::legend::removed_text(&self.study_name(&before, &r), &self.studies_scope());
-        self.set_study_set(after.clone());
+        self.change_studies(&remove, cx);
         if !self.legend_hover_pinned {
             self.legend_hover = None;
         }
@@ -4129,7 +4185,7 @@ impl ChartView {
         let Some(before) = u.restore(&self.study_set()).cloned() else {
             return Some(false);
         };
-        self.set_study_set(before);
+        self.replace_studies(before, cx);
         // Every chart of the symbol at once, whether or not this one is drawn now.
         self.sync_symbol_studies(cx);
         cx.notify();
@@ -4394,14 +4450,12 @@ impl ChartView {
     /// Volume on the chart or in a pane (command `VolumeOverlay`): moves the chart's Volume,
     /// or adds one there.
     pub fn place_volume(&mut self, overlay: bool, cx: &mut Context<Self>) {
-        let mut s = self.study_set();
-        s.apply(&StudyAction::PlaceVolume(overlay));
-        self.set_study_set(s);
+        self.change_studies(&StudyAction::PlaceVolume(overlay), cx);
         cx.notify();
     }
 
     /// Replace this chart's indicators.
-    pub fn set_indicator_configs(&mut self, configs: Vec<lines_indicators::IndicatorConfig>) {
+    fn set_indicator_configs(&mut self, configs: Vec<lines_indicators::IndicatorConfig>) {
         self.studies = crate::studies::Studies::new(configs);
         self.studies.attach(feed_info(&self.store));
         self.seen_studies = u64::MAX;
@@ -9015,12 +9069,8 @@ impl ChartView {
                         crate::study_style::level_styles_changed();
                         self.seen_levels = u64::MAX;
                     } else {
-                        let mut s = self.study_set();
-                        s.apply(&StudyAction::SetStyle(
-                            r.clone(),
-                            crate::study_style::looks_of(&e),
-                        ));
-                        self.set_study_set(s);
+                        let looks = crate::study_style::looks_of(&e);
+                        self.change_studies(&StudyAction::SetStyle(r.clone(), looks), cx);
                     }
                     self.study_style = Some((r, e));
                 }
@@ -11030,13 +11080,14 @@ impl Pane for ChartView {
         // Another symbol: its studies (decision 0039 §3). This chart's separate studies for the
         // old one are kept (§5: until turned off) and come back with it.
         if self.instrument.id != was {
+            self.let_go_of_studies(cx);
             if self.separate_studies {
                 self.other_separate.insert(was.0, self.study_set());
             }
             match self.other_separate.remove(&self.instrument.id.0) {
                 Some(own) => {
                     self.separate_studies = true;
-                    self.set_study_set(own);
+                    self.replace_studies(own, cx);
                     self.synced_studies = None;
                 }
                 None => {
@@ -12829,7 +12880,7 @@ mod symbol_studies_tests {
     use lines_feed::catalog;
     use lines_feed::cqg::mock::MockConfig;
     use lines_feed::{FeedConfig, Source};
-    use lines_indicators::IndicatorConfig;
+    use lines_indicators::{IndicatorConfig, Reset};
 
     use super::*;
     use crate::wsdoc::TargetDoc;
@@ -12888,10 +12939,10 @@ mod symbol_studies_tests {
     }
 
     fn edit(c: &Entity<ChartView>, add: IndicatorConfig, cx: &mut TestAppContext) {
-        c.update(cx, |c, _| {
+        c.update(cx, |c, cx| {
             let mut s = c.study_set();
             s.indicators.push(add);
-            c.set_study_set(s);
+            c.replace_studies(s, cx);
         });
     }
 
@@ -12996,6 +13047,164 @@ mod symbol_studies_tests {
         assert_eq!(indicators(&c, cx), vec![vwap("rth")]);
     }
 
+    fn set_of(indicators: Vec<IndicatorConfig>) -> StudySet {
+        StudySet {
+            indicators,
+            ..Default::default()
+        }
+    }
+
+    /// Open everything that can name study `r`: the menu's editor, its draft, the style
+    /// editor, the legend row's menu and a VWAP's anchoring.
+    fn hold(c: &mut ChartView, r: StudyRef) {
+        let m = StudyMenu {
+            editing: Some(r.clone()),
+            ..Default::default()
+        };
+        c.study_menu = Some(m.clone());
+        c.study_draft = Some(m);
+        let e = c.study_style_editor(&c.study_set(), &r).unwrap();
+        c.study_style = Some((r.clone(), e));
+        if let StudyRef::Vwap(i) = r {
+            c.anchoring = Some(Some(i));
+        }
+        c.menu_study = Some(r);
+    }
+
+    /// What everything opened by [`hold`] names now; `None` once all of it is closed. The
+    /// menu itself stays open.
+    fn held(c: &ChartView) -> Option<StudyRef> {
+        let menu = c
+            .study_menu
+            .as_ref()
+            .expect("the menu stays")
+            .editing
+            .clone();
+        let draft = c.study_draft.as_ref().and_then(|m| m.editing.clone());
+        assert_eq!(draft, menu, "the draft");
+        let style = c.study_style.as_ref().map(|(r, _)| r.clone());
+        assert_eq!(style, menu, "the style editor");
+        assert_eq!(c.menu_study, menu, "the legend row's menu");
+        let anchor = c.anchoring.flatten().map(StudyRef::Vwap);
+        assert_eq!(anchor, menu, "anchoring");
+        menu
+    }
+
+    /// A named change (the menu's, the legend's, a command's) keeps what is open on a study on
+    /// that study, and closes it when the study itself goes.
+    #[gpui::test]
+    fn what_is_open_on_a_study_follows_a_named_change(cx: &mut TestAppContext) {
+        use crate::commands::StudyCmd;
+        let _serial = serial();
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let c = chart(catalog::MES, cx);
+        c.update(cx, |c, cx| {
+            let three = vec![vwap("eth"), vwap("eth"), vwap("rth")];
+            c.replace_studies(set_of(three), cx);
+            hold(c, StudyRef::Vwap(2));
+            let set = |a| Some(MenuCmd::Set(a));
+            c.run_menu(set(StudyAction::SetReset(2, Reset::Weekly)), cx);
+            assert_eq!(held(c), Some(StudyRef::Vwap(2)), "its own option");
+            c.legend_action(StudyRef::Vwap(2), StudyCmd::ToggleHidden, cx);
+            c.place_volume(true, cx);
+            assert_eq!(held(c), Some(StudyRef::Vwap(2)), "hidden, another added");
+            c.legend_action(StudyRef::Vwap(2), StudyCmd::Move(true), cx);
+            assert_eq!(held(c), Some(StudyRef::Vwap(1)), "moved up");
+            assert_eq!(c.study_set().indicators[2], vwap("eth"));
+            c.run_menu(set(StudyAction::Remove(StudyRef::Vwap(0))), cx);
+            assert_eq!(
+                held(c),
+                Some(StudyRef::Vwap(0)),
+                "an equal one before it removed"
+            );
+            c.run_menu(set(StudyAction::Remove(StudyRef::Vwap(0))), cx);
+            assert_eq!(held(c), None, "removed");
+        });
+    }
+
+    /// A whole set (another chart's change, a template, an undo, another symbol, the symbol's
+    /// studies again) closes everything open on a study, though a study of the same kind, or
+    /// the very same one, takes its place: nothing says it is that study.
+    #[gpui::test]
+    fn a_whole_set_closes_what_is_open_on_a_study(cx: &mut TestAppContext) {
+        let _serial = serial();
+        cx.update(|cx| {
+            cx.set_global(crate::picker_view::AppSettings::ephemeral());
+            crate::picker_view::update_settings(cx, |s| {
+                save_template(&mut s.study_templates, "t", set_of(vec![vwap("weekly")]))
+            });
+            for p in [catalog::MES, catalog::ES, catalog::NQ] {
+                let r = if p == catalog::ES { "rth" } else { "eth" };
+                crate::symbol_studies::publish(cx, p.0, set_of(vec![vwap(r)]));
+            }
+        });
+        let (a, b) = (chart(catalog::MES, cx), chart(catalog::MES, cx));
+        sync(&a, cx);
+        sync(&b, cx);
+        let one = StudyRef::Vwap(0);
+        // Another chart of the symbol: a template there, then a remove and an add in one go.
+        b.update(cx, |b, _| hold(b, one.clone()));
+        a.update(cx, |a, cx| {
+            a.run_menu(Some(MenuCmd::ApplyTemplate("t".into())), cx)
+        });
+        sync(&a, cx);
+        assert!(sync(&b, cx));
+        assert_eq!(indicators(&b, cx), vec![vwap("weekly")]);
+        b.read_with(cx, |b, _| assert_eq!(held(b), None, "a sync"));
+        b.update(cx, |b, _| hold(b, one.clone()));
+        a.update(cx, |a, cx| {
+            a.change_studies(&StudyAction::Remove(StudyRef::Vwap(0)), cx);
+            a.change_studies(&StudyAction::AddVwap(Reset::Rth), cx);
+        });
+        sync(&a, cx);
+        assert!(sync(&b, cx));
+        b.read_with(cx, |b, _| {
+            assert_eq!(held(b), None, "a remove and an add at once")
+        });
+        a.update(cx, |c, cx| {
+            // A template on the chart itself.
+            hold(c, one.clone());
+            c.run_menu(Some(MenuCmd::ApplyTemplate("t".into())), cx);
+            assert_eq!(held(c), None, "a template");
+            // Undo.
+            let undo = c.removal(one.clone(), cx).unwrap();
+            c.change_studies(
+                &StudyAction::AddProfile(crate::profile::ProfileMode::Session),
+                cx,
+            );
+            c.change_studies(&StudyAction::Remove(StudyRef::Profile), cx);
+            c.replace_studies(undo.after.clone(), cx);
+            hold(c, StudyRef::Profile);
+            c.anchoring = None;
+            assert_eq!(c.undo_study(&undo, cx), Some(true));
+            assert_eq!(held(c), None, "an undo");
+            // The symbol's studies again, the same as its own.
+            c.set_separate_studies(true, cx);
+            hold(c, one.clone());
+            c.run_menu(Some(MenuCmd::ToggleSeparate), cx);
+            assert_eq!(held(c), None, "the symbol's studies");
+        });
+        sync(&a, cx);
+        // Another symbol: a study of the same kind there, then the very same set.
+        cx.update(|cx| {
+            crate::symbol_studies::publish(cx, catalog::MES.0, set_of(vec![vwap("eth")]))
+        });
+        sync(&a, cx);
+        for (to, reset) in [
+            (catalog::ES, "rth"),
+            (catalog::MES, "eth"),
+            (catalog::NQ, "eth"),
+        ] {
+            a.update(cx, |c, cx| {
+                hold(c, one.clone());
+                c.set_feed(feed(to), cx);
+                assert_eq!(c.study_set().indicators, vec![vwap(reset)]);
+                assert_eq!(held(c), None, "a switch to {reset}");
+            });
+            sync(&a, cx);
+        }
+    }
+
     /// The legend's actions act on the set the chart uses (decision 0039): on a symbol's,
     /// removing or hiding changes every chart of it and the Undo names the symbol; Undo puts
     /// it back exactly, on every chart; on separate studies only that chart changes.
@@ -13050,7 +13259,9 @@ mod symbol_studies_tests {
         assert_eq!(indicators(&b, cx), both, "shown again exactly");
 
         // Remove on A: gone from B; the Undo names ES's charts and restores both exactly.
-        let undo = a.update(cx, |c, _| c.removal(StudyRef::Vwap(0))).unwrap();
+        let undo = a
+            .update(cx, |c, cx| c.removal(StudyRef::Vwap(0), cx))
+            .unwrap();
         assert_eq!(undo.text, "Removed VWAP from ES charts");
         sync(&a, cx);
         sync(&b, cx);
@@ -13066,7 +13277,9 @@ mod symbol_studies_tests {
             "changed since: nothing undone"
         );
         // A chart showing another symbol since never takes it.
-        let undo = a.update(cx, |c, _| c.removal(StudyRef::Vwap(1))).unwrap();
+        let undo = a
+            .update(cx, |c, cx| c.removal(StudyRef::Vwap(1), cx))
+            .unwrap();
         sync(&a, cx);
         a.update(cx, |c, cx| c.set_feed(feed(catalog::NQ), cx));
         sync(&a, cx);
@@ -13079,7 +13292,9 @@ mod symbol_studies_tests {
         // A change on B after the removal, A not drawn since: Undo on A refuses (B's change is
         // never thrown away), and adding to A starts from the newest set too.
         let full = a.read_with(cx, |c, _| c.study_set());
-        let undo = a.update(cx, |c, _| c.removal(StudyRef::Vwap(0))).unwrap();
+        let undo = a
+            .update(cx, |c, cx| c.removal(StudyRef::Vwap(0), cx))
+            .unwrap();
         sync(&a, cx);
         sync(&b, cx);
         edit(&b, vwap("weekly"), cx);
@@ -13106,7 +13321,7 @@ mod symbol_studies_tests {
             "B's change kept, the copy added (in a free color)"
         );
         a.update(cx, |c, cx| {
-            c.set_study_set(full.clone());
+            c.replace_studies(full.clone(), cx);
             c.sync_symbol_studies(cx);
         });
         sync(&b, cx);
@@ -13114,24 +13329,31 @@ mod symbol_studies_tests {
 
         // Separate studies on A: only A changes, and the Undo says so.
         a.update(cx, |c, cx| c.set_separate_studies(true, cx));
-        let undo = a.update(cx, |c, _| c.removal(StudyRef::Vwap(1))).unwrap();
+        let undo = a
+            .update(cx, |c, cx| c.removal(StudyRef::Vwap(1), cx))
+            .unwrap();
         assert_eq!(undo.text, "Removed VWAP from this chart");
         sync(&a, cx);
         sync(&b, cx);
         assert_eq!(indicators(&a, cx), vec![vwap("eth")]);
         assert_eq!(indicators(&b, cx), both);
         // Nothing to remove: no Undo.
-        assert!(a.update(cx, |c, _| c.removal(StudyRef::Vwap(5))).is_none());
+        assert!(
+            a.update(cx, |c, cx| c.removal(StudyRef::Vwap(5), cx))
+                .is_none()
+        );
 
         // The volume profile round-trips through the chart's layers exactly.
-        a.update(cx, |c, _| {
+        a.update(cx, |c, cx| {
             let mut s = c.study_set();
             s.profile.mode = crate::profile::ProfileMode::Session;
             s.profile.value_area_percent = 68;
-            c.set_study_set(s);
+            c.replace_studies(s, cx);
         });
         let with = a.read_with(cx, |c, _| c.study_set());
-        let undo = a.update(cx, |c, _| c.removal(StudyRef::Profile)).unwrap();
+        let undo = a
+            .update(cx, |c, cx| c.removal(StudyRef::Profile, cx))
+            .unwrap();
         assert_eq!(undo.text, "Removed Volume profile from this chart");
         assert_eq!(undo.product, None, "separate: the chart's own");
         assert_eq!(a.update(cx, |c, cx| c.undo_study(&undo, cx)), Some(true));
