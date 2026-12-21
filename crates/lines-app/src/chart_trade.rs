@@ -1733,6 +1733,13 @@ impl ChartTradeState {
         // price read from the new axis; so do the ghosts of drags sent (old prices).
         self.abort_drags();
         self.ghosts.clear();
+        // Nor can a press find one of its tags before the next frame reads the new market.
+        self.marks.clear();
+        self.position = None;
+        self.pos_exits = Default::default();
+        self.n_tags = 0;
+        self.handles = [None, None];
+        self.pos_tag = None;
         self.discard(DISCARDED_SYMBOL)
     }
 
@@ -2890,33 +2897,43 @@ mod tests {
     /// market's order at a price read from the new axis) and a pressed ×.
     #[test]
     fn a_symbol_change_ends_order_drags() {
-        let mut ct = ChartTradeState::default();
-        ct.drag = Some(crate::dom_orders::DragOrder::new(
-            OrderId(1),
-            p(5800.0),
-            [None; 2],
-        ));
-        ct.drag_stack = vec![OrderId(1), OrderId(2)];
-        ct.stack_tag = Some((1, 10.0));
-        ct.adding = Some(AddExit {
-            target: false,
-            to: p(5790.0),
-        });
-        ct.pos_drag = true;
-        ct.add_from = Some(p(5800.0));
-        ct.closing = Some(1);
-        ct.ghosts.push(crate::dom_trade::Ghost {
-            order: OrderId(1),
-            price: p(5801.0),
-            command: lines_trading::CommandId(1),
-            qty: None,
-            leg: None,
-        });
+        let mut ct = ChartTradeState {
+            drag: Some(crate::dom_orders::DragOrder::new(
+                OrderId(1),
+                p(5800.0),
+                [None; 2],
+            )),
+            drag_stack: vec![OrderId(1), OrderId(2)],
+            stack_tag: Some((1, 10.0)),
+            adding: Some(AddExit {
+                target: false,
+                to: p(5790.0),
+            }),
+            pos_drag: true,
+            add_from: Some(p(5800.0)),
+            closing: Some(1),
+            ghosts: vec![crate::dom_trade::Ghost {
+                order: OrderId(1),
+                price: p(5801.0),
+                command: lines_trading::CommandId(1),
+                qty: None,
+                leg: None,
+            }],
+            position: Some((1, 5800.0)),
+            pos_exits: [PositionExit::None, PositionExit::One(OrderId(1))],
+            n_tags: 1,
+            ..Default::default()
+        };
         ct.feed_changed();
         assert!(ct.ghosts.is_empty(), "old prices");
         assert!(ct.drag.is_none() && ct.drag_stack.is_empty() && ct.stack_tag.is_none());
         assert!(ct.adding.is_none() && !ct.pos_drag && ct.add_from.is_none());
         assert!(ct.closing.is_none());
+        assert_eq!((ct.position, ct.n_tags), (None, 0), "nothing old to press");
+        assert!(matches!(
+            ct.pos_exits,
+            [PositionExit::None, PositionExit::None]
+        ));
     }
 
     /// A chart shows no switch: its exits go out only through a linked DOM's switch, on the
