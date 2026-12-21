@@ -1215,6 +1215,10 @@ pub struct StudyMenu {
     pub typing: Option<Typing>,
     /// A plugin switch's question, asked before it turns on: (source, key).
     pub asking: Option<(String, &'static str)>,
+    /// Kept as a draft: the chart's indicators when it closed. Reopened on others (a study
+    /// removed from the legend or another chart, an undo), `editing`'s index may name
+    /// another study, so the editor closes ([`StudyMenu::reopened_on`]).
+    pub shut_on: Option<Vec<IndicatorConfig>>,
 }
 
 pub fn reset_label(r: Reset) -> String {
@@ -2683,6 +2687,25 @@ impl StudyMenu {
             self.cursor = i;
         } else {
             self.clamp(items);
+        }
+    }
+
+    /// Closing into a draft over these indicators.
+    pub fn shut_over(&mut self, indicators: &[IndicatorConfig]) {
+        self.shut_on = Some(indicators.to_vec());
+    }
+
+    /// Reopening a draft over these indicators: changed since it closed, the editor closes
+    /// (its index could name another study now).
+    pub fn reopened_on(&mut self, indicators: &[IndicatorConfig]) {
+        if self
+            .shut_on
+            .take()
+            .is_some_and(|before| before.as_slice() != indicators)
+        {
+            self.editing = None;
+            self.typing = None;
+            self.asking = None;
         }
     }
 

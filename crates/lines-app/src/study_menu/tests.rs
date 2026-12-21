@@ -1842,3 +1842,27 @@ fn the_editor_follows_its_study_when_an_earlier_one_goes() {
     assert!(m.local(MenuCmd::ApplyTemplate("t".into())).is_some());
     assert_eq!(m.editing, None);
 }
+
+/// A draft reopened after its chart's indicators changed (a study removed from the legend or
+/// another chart, an undo) closes its editor: the index may name another study now. Unchanged,
+/// it reopens where it was.
+#[test]
+fn a_draft_reopened_on_other_studies_closes_its_editor() {
+    let vwap = |r: &str| -> IndicatorConfig {
+        serde_json::from_str(&format!(
+            r#"{{"kind": "vwap", "reset": "{r}", "bands": 0}}"#
+        ))
+        .unwrap()
+    };
+    let three = vec![vwap("eth"), vwap("rth"), vwap("eth")];
+    let mut m = StudyMenu {
+        editing: Some(StudyRef::Vwap(1)),
+        ..StudyMenu::default()
+    };
+    m.shut_over(&three);
+    m.reopened_on(&three);
+    assert_eq!(m.editing, Some(StudyRef::Vwap(1)));
+    m.shut_over(&three);
+    m.reopened_on(&three[1..]);
+    assert_eq!(m.editing, None);
+}

@@ -1583,6 +1583,7 @@ impl ChartView {
         self.close_popover(Kind::Timeframe, cx);
         self.close_popover(Kind::Account, cx);
         let mut m = popover::reopen(&mut self.study_draft);
+        m.reopened_on(&self.studies.configs());
         let items = self.menu_items(&m, cx);
         m.clamp(&items);
         self.study_menu = Some(m);
@@ -1601,8 +1602,10 @@ impl ChartView {
         match kind {
             Kind::Studies => {
                 // The draft keeps the editor, not an open list (its rows could be stale).
+                let indicators = self.studies.configs();
                 if let Some(m) = self.study_menu.as_mut() {
                     m.drop = None;
+                    m.shut_over(&indicators);
                 }
                 if !popover::shut(&mut self.study_menu, &mut self.study_draft) {
                     return;

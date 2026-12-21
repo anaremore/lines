@@ -9690,6 +9690,9 @@ mod exit_tests {
         pt.editor = None;
         pt.qty_edit = Some("3".into());
         assert!(pt.takes_text());
+        pt.qty_edit = None;
+        pt.resize_edit = Some((lines_trading::OrderId(7), "2".into()));
+        assert!(pt.takes_text());
     }
 
     #[test]
