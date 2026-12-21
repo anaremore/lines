@@ -1833,6 +1833,9 @@ fn follow_says_where_each_study_went() {
     set.indicators = vec![vwap(0), vwap(1), vwap(2)];
     set.apply(&StudyAction::AddDelta(DeltaReset::Eth));
     set.indicators.push(vwap(3));
+    // A second one ("Add to every chart in this tab" can bring it).
+    let rth = set.indicators[3].clone();
+    set.indicators.insert(1, rth);
     let refs: Vec<StudyRef> = (set.indicators.iter().enumerate())
         .map(|(i, c)| study_ref(i, c))
         .collect();

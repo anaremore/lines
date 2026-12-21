@@ -268,14 +268,12 @@ impl StudySet {
                 Some(gone) => after_removing(gone),
                 None => Some(i),
             },
-            // One per chart: the one there is taken out and a new one added at the end.
+            // One per chart: any there is taken out and a new one added at the end.
             StudyAction::AddDelta(_) => {
-                match (self.indicators.iter())
-                    .position(|c| matches!(c, IndicatorConfig::CumDelta { .. }))
-                {
-                    Some(gone) => after_removing(gone),
-                    None => Some(i),
-                }
+                let delta = |c: &&IndicatorConfig| matches!(c, IndicatorConfig::CumDelta { .. });
+                let before = self.indicators.iter().take(i).filter(delta).count();
+                let itself = self.indicators.get(i).as_ref().is_some_and(delta);
+                (!itself).then(|| i - before)
             }
             StudyAction::Move(x, up) => Some(match self.neighbour(x, *up) {
                 Some((from, to)) if i == from => to,

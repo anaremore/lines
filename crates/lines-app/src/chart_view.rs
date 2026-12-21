@@ -4139,7 +4139,19 @@ impl ChartView {
     fn remove_study(&mut self, r: StudyRef, cx: &mut Context<Self>) {
         // From the symbol's newest set (this chart may not have rendered since another chart
         // changed it), and published at once (it may close before it renders again).
+        let shown = self.study_set();
         self.sync_symbol_studies(cx);
+        // Changed meanwhile: `r` was picked on the studies shown, and names another one now.
+        if self.study_set() != shown {
+            if cx.has_global::<crate::workspace::Workspace>() {
+                cx.defer(|cx| {
+                    let text = "another chart just changed these studies: nothing removed";
+                    crate::workspace::notice(text.into(), cx)
+                });
+            }
+            cx.notify();
+            return;
+        }
         if let Some(undo) = self.removal(r, cx) {
             self.sync_symbol_studies(cx);
             crate::workspace::offer_study_undo(undo, cx.entity().downgrade(), cx);
@@ -13161,6 +13173,22 @@ mod symbol_studies_tests {
         b.read_with(cx, |b, _| {
             assert_eq!(held(b), None, "a remove and an add at once")
         });
+        // Remove, on a row shown before another chart's change arrived: nothing is removed.
+        a.update(cx, |a, cx| {
+            a.replace_studies(set_of(vec![vwap("eth"), vwap("rth")]), cx)
+        });
+        sync(&a, cx);
+        sync(&b, cx);
+        b.update(cx, |b, cx| {
+            b.change_studies(&StudyAction::Remove(one.clone()), cx)
+        });
+        sync(&b, cx);
+        a.update(cx, |a, cx| a.remove_study(one.clone(), cx));
+        assert_eq!(
+            indicators(&a, cx),
+            vec![vwap("rth")],
+            "not the one there now"
+        );
         a.update(cx, |c, cx| {
             // A template on the chart itself.
             hold(c, one.clone());
