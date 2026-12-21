@@ -288,6 +288,13 @@ pub trait SourceExtension: Send + Sync + 'static {
     /// The provider: id (stored in recordings), protocol, capabilities, which products it
     /// maps and its I/O-free sessions.
     fn provider(&self) -> Arc<dyn Provider>;
+    /// The provider a recording of this source replays through ([`Self::decodes`]): by default
+    /// [`Self::provider`]. A provider whose sessions share what the live run learned (a plan
+    /// the gateway refused, a replay floor) returns one of its own, so decoding a recording in
+    /// the same process never changes the live feeds.
+    fn recording_provider(&self) -> Arc<dyn Provider> {
+        self.provider()
+    }
     /// The product shown when no target is given.
     fn default_product(&self) -> ProductId;
     /// Availability beyond [`Provider::supports`]: `Err(reason)` greys the product out in the

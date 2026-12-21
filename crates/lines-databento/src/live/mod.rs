@@ -246,6 +246,15 @@ impl SourceExtension for DatabentoExtension {
     fn provider(&self) -> Arc<dyn Provider> {
         self.provider.clone()
     }
+    /// A provider of its own: a recorded refusal or replay floor decoded in this process
+    /// never changes what the live feeds ask for.
+    fn recording_provider(&self) -> Arc<dyn Provider> {
+        Arc::new(DatabentoProvider {
+            floors: Floors::default(),
+            book: BookPlan::new(self.provider.book.want_depth),
+            limit: self.provider.limit,
+        })
+    }
     fn default_product(&self) -> ProductId {
         lines_feed::catalog::ES
     }

@@ -761,12 +761,16 @@ impl DatabentoSession {
             };
             self.emit(e, events);
         }
-        let top = |px: i64| {
-            (px != UNDEF_PRICE)
+        // An empty side (no size) is no quote, as in the book (`BookDiff`) and the importer.
+        let top = |px: i64, sz: u32| {
+            (px != UNDEF_PRICE && sz != 0)
                 .then(|| self.conv.price(px).ok())
                 .flatten()
         };
-        let (bid, ask) = (top(levels[0].bid_px), top(levels[0].ask_px));
+        let (bid, ask) = (
+            top(levels[0].bid_px, levels[0].bid_sz),
+            top(levels[0].ask_px, levels[0].ask_sz),
+        );
         if bid != self.bid {
             self.bid = bid;
             if let Some(b) = bid {

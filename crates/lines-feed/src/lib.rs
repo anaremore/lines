@@ -184,7 +184,7 @@ fn provider_for(source: &Source) -> Result<Arc<dyn Provider>> {
                     Arc::new(native::NativeProvider)
                 }
                 p => match extension::for_recording(p, &h.protocol) {
-                    Some(e) => e.provider(),
+                    Some(e) => e.recording_provider(),
                     None => bail!(
                         "recording is from provider {p:?} protocol {:?}, which this build cannot decode",
                         h.protocol
