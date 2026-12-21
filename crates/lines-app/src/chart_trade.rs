@@ -1738,6 +1738,7 @@ impl ChartTradeState {
         self.position = None;
         self.pos_exits = Default::default();
         self.n_tags = 0;
+        self.markers = [None, None];
         self.handles = [None, None];
         self.pos_tag = None;
         self.discard(DISCARDED_SYMBOL)
@@ -2922,6 +2923,19 @@ mod tests {
             position: Some((1, 5800.0)),
             pos_exits: [PositionExit::None, PositionExit::One(OrderId(1))],
             n_tags: 1,
+            markers: [
+                Some(EdgeMarker {
+                    id: 1,
+                    price: p(5700.0),
+                    n: 1,
+                    above: false,
+                    left: 0.0,
+                    top: 0.0,
+                    w: 80.0,
+                    h: 20.0,
+                }),
+                None,
+            ],
             ..Default::default()
         };
         ct.feed_changed();
@@ -2930,6 +2944,10 @@ mod tests {
         assert!(ct.adding.is_none() && !ct.pos_drag && ct.add_from.is_none());
         assert!(ct.closing.is_none());
         assert_eq!((ct.position, ct.n_tags), (None, 0), "nothing old to press");
+        assert!(
+            ct.markers.iter().all(Option::is_none),
+            "no jump to an old price"
+        );
         assert!(matches!(
             ct.pos_exits,
             [PositionExit::None, PositionExit::None]

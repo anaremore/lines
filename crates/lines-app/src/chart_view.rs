@@ -13034,6 +13034,46 @@ mod symbol_studies_tests {
         assert_eq!(indicators(&a, cx), vec![vwap("eth")]);
     }
 
+    /// The chart's own switch ends what the old market had: its trade markers are built again
+    /// (the same key would else keep them), and an open account list or typed size closes.
+    #[gpui::test]
+    fn a_chart_switched_by_its_picker_drops_the_old_markets_trade_state(cx: &mut TestAppContext) {
+        let _serial = serial();
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let a = chart(catalog::ES, cx);
+        let key = crate::trade_marks::BuildKey {
+            journal: 1,
+            contract: lines_core::ContractKey::monthly(
+                catalog::ES,
+                2026,
+                lines_core::Month::new(12).unwrap(),
+            ),
+            account: None,
+            period: Default::default(),
+            today: lines_core::CivilDate::new(2026, 11, 5).unwrap(),
+            mode: Default::default(),
+            zone_epoch: 0,
+        };
+        let builds = |c: &mut ChartView| {
+            let mut built = false;
+            c.trade_marks.update(key.clone(), || {
+                built = true;
+                Default::default()
+            });
+            built
+        };
+        a.update(cx, |c, cx| {
+            assert!(builds(c));
+            assert!(!builds(c), "kept while nothing changed");
+            c.trade.account_menu = true;
+            c.trade.qty_edit = Some("3".into());
+            c.switched_own(feed(catalog::NQ), cx);
+            assert!(builds(c), "the old market's markers are gone");
+            assert!(!c.trade.account_menu);
+            assert_eq!(c.trade.qty_edit, None);
+        });
+    }
+
     #[gpui::test]
     fn legend_actions_act_on_the_charts_set(cx: &mut TestAppContext) {
         let _serial = serial();
