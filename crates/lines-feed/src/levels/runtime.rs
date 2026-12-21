@@ -236,11 +236,15 @@ impl LevelState {
                     }
                 }
             }
-            Err(e) => {
-                self.error = Some(e);
-                self.levels_refused = false;
-            }
+            Err(e) => self.fail(e),
         }
+    }
+
+    /// A failed refresh (or a map for another chart): not the map's own refusal of its
+    /// levels, so the series go stale too.
+    pub fn fail(&mut self, why: String) {
+        self.error = Some(why);
+        self.levels_refused = false;
     }
 
     /// The map's series' freshness at `now`: as [`Self::status`], except that refused levels
@@ -342,6 +346,7 @@ pub(crate) fn recorder_slot(
         header: header(source, ctx),
         writer: None,
         pinned,
+        shared_warned: false,
     })))
 }
 
@@ -361,12 +366,15 @@ pub(crate) fn begin(
     if slot.as_ref().is_some_and(|r| r.pinned) {
         return;
     }
+    // Close the old file first, so a restart into the same folder can take it again.
+    *slot = None;
     *slot = dir.map(|d| {
         let mut r = Recorder {
             path: recording_path(d, source_id, &header.product),
             header: header.clone(),
             writer: None,
             pinned: false,
+            shared_warned: false,
         };
         if let Some((t, frames)) = last.lock().as_ref() {
             r.write(*t, frames);
@@ -601,7 +609,7 @@ fn apply(
     }
     cell.update(|s| match result {
         Ok(Some(map)) if map.product != ctx.product.id || map.source != source.id() => {
-            s.error = Some(format!(
+            s.fail(format!(
                 "map for {}/{:?}, not this chart",
                 map.source, map.product
             ));
@@ -657,11 +665,38 @@ pub(crate) struct Recorder {
     writer: Option<Writer<std::io::BufWriter<std::fs::File>>>,
     /// `--record-levels` (see [`recorder_slot`]).
     pinned: bool,
+    /// Logged that another contract claimed the file ([`file_claims`]).
+    shared_warned: bool,
+}
+
+/// Which contract each level file was claimed by this run. The file is named by source and
+/// product only (a replay looks it up by the chart's symbol), so two contracts of one product
+/// would share it: the first to write keeps it for the run (it may start it over, as a
+/// restart into the same folder does); another contract never writes it, even after the
+/// first stops, so it never replaces that contract's levels with its own.
+fn file_claims() -> &'static Mutex<HashMap<PathBuf, Option<ContractKey>>> {
+    static F: OnceLock<Mutex<HashMap<PathBuf, Option<ContractKey>>>> = OnceLock::new();
+    F.get_or_init(Default::default)
 }
 
 impl Recorder {
     fn write(&mut self, time: UtcMillis, frames: &[LevelFrame]) {
         if self.writer.is_none() {
+            let claimed = *file_claims()
+                .lock()
+                .entry(self.path.clone())
+                .or_insert(self.header.contract);
+            if claimed != self.header.contract {
+                if !self.shared_warned {
+                    self.shared_warned = true;
+                    tracing::warn!(
+                        "levels: {} is being recorded for another contract; not recording {:?}",
+                        self.path.display(),
+                        self.header.contract
+                    );
+                }
+                return;
+            }
             self.header.start_wall_ms = time.0;
             match Writer::create(&self.path, &self.header) {
                 Ok(w) => self.writer = Some(w),
@@ -757,7 +792,7 @@ pub(crate) async fn live(
     let mut backoff = Duration::from_secs(1);
     let fail = |cell: &LevelCell, e: anyhow::Error| {
         tracing::warn!("levels {}: {e:#}", cell.read().source);
-        cell.update(|s| s.error = Some(format!("{e:#}")));
+        cell.update(|s| s.fail(format!("{e:#}")));
     };
     const TICK: Duration = Duration::from_secs(1);
     loop {

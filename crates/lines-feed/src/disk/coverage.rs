@@ -60,6 +60,11 @@ impl Ranges {
         self.0.iter().any(|&(a, b)| a <= t && t <= b)
     }
 
+    /// Whether any of `[from, to]` is covered.
+    pub fn overlaps(&self, from: i64, to: i64) -> bool {
+        from <= to && self.0.iter().any(|&(a, b)| a <= to && from <= b)
+    }
+
     /// The parts of `[from, to]` not covered.
     pub fn holes(&self, from: i64, to: i64) -> Vec<(i64, i64)> {
         let mut out = Vec::new();

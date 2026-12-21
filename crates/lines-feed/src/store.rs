@@ -515,7 +515,9 @@ impl ChartData {
             return g;
         }
         let stored = self.counted.ranges();
-        let mut live = self.live_run;
+        // An empty run (a snapshot's `as_of + 1 ..= as_of`, before the first live trade) counts
+        // nothing, as in [`Self::counted_ranges`].
+        let mut live = self.live_run.filter(|&(a, b)| a <= b);
         let mut i = 0;
         let mut cursor = from;
         let mut any = false;
@@ -1237,6 +1239,42 @@ mod tests {
         // Stored [t0, t0+2999] and live from the snapshot on: no hole.
         assert_eq!(
             d.counted_gaps(t0, t0 + 5000),
+            CountedGaps {
+                any: true,
+                ..CountedGaps::default()
+            }
+        );
+    }
+
+    /// OCR finding 52: after a snapshot and before the first live trade, the empty live run
+    /// counts nothing, in `counted_gaps` as in `counted_ranges` (a profile isn't "partial
+    /// from" a time no trade was counted at, nor a stored range followed by a gap).
+    #[test]
+    fn an_empty_live_run_counts_nothing() {
+        let store = es_store(true);
+        let t0 = UtcMillis::parse_iso("2026-11-10T15:00:00Z").unwrap().0;
+        store.update(|d| {
+            d.begin_connection();
+            d.apply(&[MarketEvent::History {
+                bars: vec![],
+                as_of: Some(UtcMillis(t0 + 1000)),
+            }]);
+        });
+        {
+            let d = store.read();
+            assert!(d.counted_ranges().is_empty());
+            assert_eq!(d.counted_gaps(t0, t0 + 5000), CountedGaps::default());
+        }
+        // Stored trades long before: no gap after them is claimed either.
+        store.update(|d| {
+            d.apply_stored(
+                &[print(t0 - 3_600_000, 1)],
+                &[(t0 - 3_600_000, t0 - 3_500_000)],
+            )
+        });
+        let d = store.read();
+        assert_eq!(
+            d.counted_gaps(t0 - 3_600_000, t0 + 5000),
             CountedGaps {
                 any: true,
                 ..CountedGaps::default()
