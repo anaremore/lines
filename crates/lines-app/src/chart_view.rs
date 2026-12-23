@@ -3038,14 +3038,15 @@ impl ChartView {
     /// The order strip over the plot's bottom-left corner: the shared size, BUY/SELL MKT
     /// filled in the side's color, BUY/SELL LMT outlined (as the DOM's buttons; filled while
     /// its price pick is armed). Dimmed while the chart can't send (no DOM linked to it, on its
-    /// account and contract, has trading enabled: `live`). Its buttons act on release over
+    /// account and contract, has trading enabled: `live`) or every entry would be denied
+    /// (`trade_bar::entries_denied`). Its buttons act on release over
     /// themselves, so a press that drags off one does nothing.
     fn order_strip_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::chart_trade::{
             STRIP_GAP, STRIP_LMT_W, STRIP_MKT_W, STRIP_PAD, STRIP_QTY_W, StripOrder,
         };
         let b = self.strip_box()?;
-        let dim = !self.live;
+        let dim = !self.live || crate::trade_bar::entries_denied(self, &self.instrument, cx);
         let pick = self.ct.strip_pick;
         let size = crate::trade_bar::pane_size(self, cx);
         let over = crate::dom_trade::over_max(size, crate::trade_bar::max_order_qty(self, cx));
@@ -3194,7 +3195,7 @@ impl ChartView {
                 .cursor_pointer()
                 .child(label);
             // Filled in the side's color, text in the background color (as the DOM's). Dimmed
-            // (no linked DOM enabled: nothing can send): a dashed edge in the side's color and dim text,
+            // (nothing would send): a dashed edge in the side's color and dim text,
             // unfilled, never faded (design.md §6). The edge stays 1 px here: the buttons are a
             // fixed 96 px and a 5-digit size's label needs the room. An armed pick on a dimmed
             // strip (unlinking doesn't drop it, and Esc must have something to cancel) is unfilled
@@ -6664,6 +6665,7 @@ impl ChartView {
                     stop: !a.target,
                     role: lines_trading::order::Role::Single,
                     exit: true,
+                    waits_for: None,
                 };
                 let mut pnl = FixedStr::<48>::new();
                 let mut text = FixedStr::<96>::new();

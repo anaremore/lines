@@ -103,7 +103,8 @@ pub struct PaneTrade {
     /// `SIZE_EPOCH` last drawn.
     seen_size: u64,
     pub account_menu: bool,
-    /// The Qty or Bracket field's list, while open (one popover with the account list).
+    /// The Qty or Bracket field's list, or the narrow panel's limits, while open (one popover
+    /// with the account list).
     pub panel_menu: Option<PanelMenu>,
     /// A refusal made in the UI (not by the core), with when.
     local_flash: Option<(String, Instant)>,
@@ -118,8 +119,6 @@ pub struct PaneTrade {
     seen_display: u64,
     /// The window the focus/activation subscriptions belong to.
     watched: Option<(gpui::WindowId, Subscription, Subscription)>,
-    /// Narrow panel: the rule meters are open over what follows.
-    pub meters_open: bool,
     /// The inline bracket-preset editor, while open.
     pub editor: Option<crate::brackets::Editor>,
     /// The editor's last refusal (Enter with an invalid cell).
@@ -329,7 +328,6 @@ impl PaneTrade {
             seen: u64::MAX,
             seen_display: crate::pnl::display_epoch(),
             watched: None,
-            meters_open: false,
             editor: None,
             editor_msg: None,
             bracket_ask: None,
@@ -676,7 +674,7 @@ impl PaneTrade {
         self.local_flash_label = "NOTICE";
     }
 
-    /// Whether one of the panel's lists is open (the account's, Qty's or Bracket's).
+    /// Whether one of the panel's lists is open (the account's, Qty's, Bracket's, the limits).
     pub fn menu_open(&self) -> bool {
         self.account_menu || self.panel_menu.is_some()
     }
@@ -2619,7 +2617,7 @@ fn group_data(
             "{}: {words} · its orders are refused",
             member_name(m)
         ));
-        data.blocked_short = Some("a member limited");
+        data.blocked_short = Some(MEMBER_LIMITED);
         break;
     }
     finish_group(data, s, members, contract, &member_name);
@@ -2705,7 +2703,8 @@ fn blocker<V: TradePane>(
             .into(),
         );
     }
-    if let Some(b) = data.and_then(|d| d.blocked_short) {
+    let limited = data.and_then(|d| d.blocked_short);
+    if let Some(b) = limited.filter(|b| *b != MEMBER_LIMITED) {
         return Some(b.into());
     }
     if let Some(b) = data.and_then(|d| d.news_block) {
@@ -2721,7 +2720,23 @@ fn blocker<V: TradePane>(
     {
         return Some("market closed".into());
     }
-    None
+    // Last: what stops every member comes first.
+    limited.map(Into::into)
+}
+
+/// A group's member that may not enter: the other members' orders still go.
+const MEMBER_LIMITED: &str = "a member limited";
+
+/// Whether what [`blocker`] says denies every entry from the pane.
+pub fn denies_entries(blocker: Option<&str>) -> bool {
+    blocker.is_some_and(|b| b != MEMBER_LIMITED)
+}
+
+/// Whether every entry from the pane would be denied now, whatever its trading switch says: Buy
+/// and Sell dim (a click still goes, and is answered with the reason).
+pub fn entries_denied<V: TradePane>(v: &V, product: &Product, cx: &App) -> bool {
+    let data = gather(v, product, cx);
+    denies_entries(blocker(v, product, data.as_ref(), cx).as_deref())
 }
 
 /// The switch's text: `Trading: Enabled`, `Trading: Disabled`, and, when enabled but orders
@@ -4133,11 +4148,13 @@ fn chevron(t: &Theme) -> gpui::Div {
         .child("▾")
 }
 
-/// The panel's two lists (Qty, Bracket) open one at a time, like the account list.
+/// The panel's lists open one at a time, like the account list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelMenu {
     Qty,
     Bracket,
+    /// A narrow panel's prop-rule limits.
+    Limits,
 }
 
 /// What a row of a panel list shows on its left: a check for the one in force, a box for a switch
@@ -4240,7 +4257,7 @@ pub fn toggle_panel_menu<V: TradePane>(v: &mut V, which: PanelMenu, cx: &mut Con
     let t = v.trade();
     t.account_menu = false;
     t.panel_menu = Some(which);
-    // One popover kind for the panel's lists: the account's, Qty and Bracket open one at a time.
+    // One popover kind for the panel's lists: they and the account's open one at a time.
     crate::popover::opened(
         cx,
         crate::popover::Kind::Account,
@@ -4272,14 +4289,12 @@ pub fn dom_bar<V: TradePane>(
     let narrow = is_narrow(width);
     let enabled = pt.arming.is_armed();
     let mode = data.as_ref().map(|d| d.mode).unwrap_or_default();
-    // A guardrail lockout dims entries too (the core still decides; a click is denied with
-    // the reason). Flatten and Cancel all never dim.
-    let guarded = data
-        .as_ref()
-        .is_some_and(|d| d.guard.is_some() || d.news_block.is_some());
-    let entries_dim = !enabled || guarded;
     let blocked = blocker(v, product, data.as_ref(), cx);
     let blocker = blocked.as_deref();
+    // Whatever would deny every entry dims them too (the core still decides; a click is denied
+    // with the reason). Flatten and Cancel all never dim.
+    let denied = denies_entries(blocker);
+    let entries_dim = !enabled || denied;
     let strategies_armed = data.as_ref().map_or(0, |d| d.strategies_armed);
     let reason_on_line = reason_below(enabled, blocker, strategies_armed, width);
     let flat = data
@@ -4599,7 +4614,7 @@ pub fn dom_bar<V: TradePane>(
         panel = panel.child(status);
     }
 
-    // 4. Rule meters (narrow: one line behind ▸; open, they lie over what follows).
+    // 4. Rule meters (narrow: one line behind ▸, opening over what follows).
     if rows.meters {
         panel = panel.child(meters(v, data.as_ref(), mode, narrow, t, cx));
     }
@@ -4629,10 +4644,14 @@ pub fn dom_bar<V: TradePane>(
         if rows.buttons {
             panel = panel.child(market_buttons(v, product, width, entries_dim, t, cx));
             if rows.joins_show(width) {
-                panel = panel.child(if enabled {
+                panel = panel.child(if !entries_dim {
                     join_buttons(v, product, width, t, cx)
                 } else {
-                    // Disabled: one line says what locks entries, in the joins' place.
+                    // Locked: one line says what locks entries, in the joins' place.
+                    let why = match blocker.filter(|_| enabled) {
+                        Some(b) => b.to_owned(),
+                        None => locked_hint(blocker, strategies_armed, width),
+                    };
                     div()
                         .h(crate::zoom::ui(JOIN_H))
                         .pb(crate::zoom::ui(JOIN_H - JOIN_BUTTON_H))
@@ -4642,11 +4661,7 @@ pub fn dom_bar<V: TradePane>(
                         .min_w_0()
                         .overflow_hidden()
                         // Whole items, the count first: what doesn't fit is left out, never cut.
-                        .child(whole_items(
-                            &locked_hint(blocker, strategies_armed, width),
-                            t.text_main,
-                            false,
-                        ))
+                        .child(whole_items(&why, t.text_main, false))
                         .into_any_element()
                 });
             }
@@ -4711,17 +4726,14 @@ pub fn dom_bar<V: TradePane>(
             b = b.flex_1();
         }
         if cmd == TradeCmd::Flatten && !off {
-            b = b
-                .border_color(t.warn)
-                .border_2()
-                .font_weight(FontWeight::BOLD);
+            b = flatten_look(b, t);
         }
         if exit_dims(cmd, flat, entries_dim) {
             // Dimmed as Buy and Sell are: a 2 px dashed edge and dim text (readable, not faded).
             b = b
                 .border_2()
                 .border_dashed()
-                .border_color(t.control_edge)
+                .border_color(t.border_disabled)
                 .text_color(t.text_dim);
         }
         let b = run_on_click(tip(b, name, Some(cmd), t), cmd, cx);
@@ -4785,6 +4797,14 @@ pub fn dom_bar<V: TradePane>(
     }
     panel = panel.child(row);
     Some(panel.into_any_element())
+}
+
+/// How a Flatten button looks in every pane: a 2 px edge in the warning color, bold.
+pub fn flatten_look<E: Styled>(button: E, t: &Theme) -> E {
+    button
+        .border_2()
+        .border_color(t.warn)
+        .font_weight(FontWeight::BOLD)
 }
 
 fn lock_strip(text: &str, after: &str, narrow: bool, t: &Theme) -> gpui::Div {
@@ -5222,6 +5242,8 @@ fn meters<V: TradePane>(
             .child(
                 div()
                     .flex_1()
+                    // Never squeezed away in the narrow panel's list.
+                    .min_w(crate::zoom::ui(32.0))
                     .h(crate::zoom::ui(4.0))
                     .rounded_full()
                     .bg(t.axis_line)
@@ -5264,7 +5286,7 @@ fn meters<V: TradePane>(
         return slot.children(rules.iter().map(|(l, m)| bar_row(l, m)));
     }
     // Narrow: a one-line summary that opens the meters over what follows.
-    let open = v.trade_ref().meters_open;
+    let open = v.trade_ref().panel_menu == Some(PanelMenu::Limits);
     let worst = rules
         .iter()
         .map(|(_, m)| m)
@@ -5287,11 +5309,12 @@ fn meters<V: TradePane>(
         .child(summary)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|v: &mut V, _, _, cx| {
+            cx.listener(|v: &mut V, ev: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                let o = v.trade_ref().meters_open;
-                v.trade().meters_open = !o;
-                cx.notify();
+                if crate::popover::second_press(ev.click_count, ev.position) {
+                    return;
+                }
+                toggle_panel_menu(v, PanelMenu::Limits, cx);
             }),
         );
     let toggle = crate::tooltip::tip_div(
@@ -5300,24 +5323,20 @@ fn meters<V: TradePane>(
         None,
         t,
     );
-    let mut slot = slot.relative().child(toggle);
-    if open {
-        slot = slot.child(
-            div()
-                .absolute()
-                .top(crate::zoom::ui(h))
-                .left_0()
-                .right_0()
-                .px_1()
-                .py_1()
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.axis_line)
-                .rounded_sm()
-                .children(rules.iter().map(|(l, m)| bar_row(l, m))),
-        );
-    }
-    slot
+    let limits = open.then(|| {
+        menu_list("limits-list", t)
+            .px_2()
+            .children(rules.iter().map(|(l, m)| bar_row(l, m)))
+            .into_any_element()
+    });
+    // As wide as the panel's row, over the order buttons, taking their presses.
+    slot.child(
+        crate::dropdown::dropdown(div().flex().w_full().child(toggle), limits).on_dismiss(
+            Box::new(
+                cx.listener(|v: &mut V, _: &gpui::MouseDownEvent, _, cx| close_account_menu(v, cx)),
+            ),
+        ),
+    )
 }
 
 /// The account's presets for the pane's product and the display unit.
@@ -6351,7 +6370,7 @@ pub fn toggle_account_menu<V: TradePane>(v: &mut V, cx: &mut Context<V>) {
     cx.notify();
 }
 
-/// Close the account list, or the Qty or Bracket list, if open (an outside click, Esc, another
+/// Close the account list, or the panel's own open list, if any (an outside click, Esc, another
 /// popover opening, a row picked).
 pub fn close_account_menu<V: TradePane>(v: &mut V, cx: &mut Context<V>) {
     let account = std::mem::take(&mut v.trade().account_menu);
@@ -8980,6 +8999,23 @@ mod tests {
         assert!(!PanelRows::ALL.joins_show(NARROW_BELOW - 1.0));
         // Short words only where "Join bid" itself has no room (never at a width that shows them).
         assert_eq!(join_text(true, price, 100.0), ("Bid", None));
+    }
+
+    /// Buy and Sell dim for anything that would deny every entry; one limited member of a group
+    /// doesn't stop the others' orders.
+    #[test]
+    fn whatever_denies_every_entry_dims_buy_and_sell() {
+        for why in [
+            "feed stale 14 s",
+            "market closed",
+            "read-only",
+            "cooldown",
+            "no account",
+        ] {
+            assert!(denies_entries(Some(why)), "{why}");
+        }
+        assert!(!denies_entries(None));
+        assert!(!denies_entries(Some(MEMBER_LIMITED)));
     }
 
     /// Mock 2: BE and Reverse are dimmed while flat (Reverse also while entries are), Cancel all

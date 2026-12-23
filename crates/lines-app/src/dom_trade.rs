@@ -499,6 +499,9 @@ pub struct OrderMark {
     /// A reduce-only order (an exit added for the position, or placed while the account may
     /// only reduce): shown by its kind as a stop or target.
     pub exit: bool,
+    /// A bracket's leg waiting for its entry's first fill: that entry's price (`Some(None)`: a
+    /// market entry, no price yet). It protects what the entry will open, never what is held.
+    pub waits_for: Option<Option<Price>>,
 }
 
 /// What an order is for, as the orders column shows it (docs/design.md §3: by text, colour
@@ -624,7 +627,29 @@ pub fn order_mark(o: &Order) -> Option<OrderMark> {
         stop: matches!(o.kind, OrderKind::Stop { .. } | OrderKind::StopLimit { .. }),
         role: o.role,
         exit: o.reduce_only,
+        waits_for: None,
     })
+}
+
+/// [`order_mark`], and whether it waits for its entry (`order` looks one up).
+pub fn order_mark_in<'a>(
+    o: &Order,
+    order: impl FnOnce(OrderId) -> Option<&'a Order>,
+) -> Option<OrderMark> {
+    let waits_for = o
+        .parent
+        .and_then(order)
+        .filter(|e| entry_waits(e))
+        .map(order_price);
+    Some(OrderMark {
+        waits_for,
+        ..order_mark(o)?
+    })
+}
+
+/// Whether a bracket's entry has yet to fill at all: its legs wait for it.
+pub fn entry_waits(entry: &Order) -> bool {
+    entry.is_open() && entry.filled.0 == 0
 }
 
 /// The ladder row (in `units` = grouping × tick) that contains `price`.
@@ -1157,6 +1182,7 @@ mod tests {
             stop: false,
             role,
             exit: false,
+            waits_for: None,
         };
         let marks = [
             mk(14, Role::TakeProfit),
@@ -1671,6 +1697,32 @@ mod tests {
             order_mark(&order(OrderState::Working, OrderKind::Market)),
             None
         );
+    }
+
+    /// A bracket's leg waits for its entry until that has filled at all, and knows its price.
+    #[test]
+    fn a_leg_knows_the_entry_it_waits_for() {
+        let price = Price(599_950);
+        let entry = order(OrderState::Working, OrderKind::Limit { price });
+        let mut leg = order(
+            OrderState::Acked,
+            OrderKind::Stop {
+                trigger: Price(599_750),
+            },
+        );
+        let waits = |leg: &Order, e: &Order| order_mark_in(leg, |_| Some(e)).unwrap().waits_for;
+        assert_eq!(waits(&leg, &entry), None, "no entry: a plain order");
+        leg.parent = Some(entry.id);
+        assert_eq!(waits(&leg, &entry), Some(Some(price)));
+        let market = order(OrderState::Submitted, OrderKind::Market);
+        assert_eq!(waits(&leg, &market), Some(None), "no price yet");
+        let mut part = entry.clone();
+        part.state = OrderState::PartiallyFilled;
+        part.filled = Qty(1);
+        assert_eq!(waits(&leg, &part), None, "it protects the position now");
+        let gone = order(OrderState::Cancelled, OrderKind::Limit { price });
+        assert_eq!(waits(&leg, &gone), None);
+        assert_eq!(order_mark_in(&leg, |_| None).unwrap().waits_for, None);
     }
 
     #[test]

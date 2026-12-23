@@ -306,7 +306,9 @@ pub fn write_group_title(
 }
 
 /// An exit's P&L at its price as the P&L display shows it (ticks, currency, both; nothing when
-/// off or for an order that doesn't close the position), and its money (for the tone).
+/// off or for an order that doesn't close the position), and its money (for the tone). A leg
+/// waiting for its entry is measured from that entry's price, whatever is held now (nothing
+/// for a market entry: no price yet).
 #[allow(clippy::too_many_arguments)]
 pub fn write_exit_pnl(
     out: &mut impl Write,
@@ -316,6 +318,11 @@ pub fn write_exit_pnl(
     mpu: Option<i128>,
     mode: PnlDisplay,
 ) -> Result<Option<Money>, fmt::Error> {
+    let left = m.qty.0 - m.filled.0;
+    let position = match m.waits_for {
+        Some(entry) => entry.map(|p| (-m.side.sign() * left, p.0 as f64)),
+        None => position,
+    };
     let (Some((pos, avg)), Some(mpu)) = (position, mpu) else {
         return Ok(None);
     };
@@ -323,7 +330,7 @@ pub fn write_exit_pnl(
     if pos == 0 || (pos > 0) == (m.side == Side::Buy) {
         return Ok(None);
     }
-    let qty = (m.qty.0 - m.filled.0).min(pos.abs());
+    let qty = left.min(pos.abs());
     let (ticks, money) = exit_pnl(pos, avg, m.price, qty, tick, mpu);
     Ok(crate::pnl::write_pnl(out, mode, Some(ticks), money)?.then_some(money))
 }
@@ -426,7 +433,9 @@ use lines_core::geometry::order_tags::{
 };
 
 use crate::dom_orders::DragOrder;
-use crate::dom_trade::{Ghost, GhostOutcome, ghost_outcome, order_mark};
+use crate::dom_trade::{
+    Ghost, GhostOutcome, entry_waits, ghost_outcome, order_mark, order_mark_in,
+};
 use crate::trading::TradeCache;
 
 /// One tag's text and look, by tag id (order id).
@@ -1663,8 +1672,10 @@ impl ChartTradeState {
         };
         self.marks.clear();
         // Every account the chart shows (a group's members: each order its own tag).
-        self.marks
-            .extend(s.open_orders_in(view, contract).filter_map(order_mark));
+        self.marks.extend(
+            s.open_orders_in(view, contract)
+                .filter_map(|o| order_mark_in(o, |id| s.order(id))),
+        );
         self.position = s
             .position_in(view, contract)
             .and_then(|p| p.avg_price.map(|a| (p.qty, a)))
@@ -1672,10 +1683,7 @@ impl ChartTradeState {
         self.pos_exits = position_exits(
             s.open_orders_in(view, contract),
             self.position.map_or(0, |p| p.0),
-            |entry| {
-                s.order(entry)
-                    .is_some_and(|e| e.is_open() && e.filled.0 == 0)
-            },
+            |entry| s.order(entry).is_some_and(entry_waits),
             // No key built (paint path).
             |a| {
                 s.position_in(std::slice::from_ref(a), contract)
@@ -2301,6 +2309,7 @@ mod tests {
             stop,
             role,
             exit,
+            waits_for: None,
         }
     }
 
@@ -2570,6 +2579,47 @@ mod tests {
         // A chart-added exit (reduce-only, plain role) reads by its kind.
         let added = mark(Side::Sell, 5805.00, true, Role::Single, true);
         assert_eq!(tag(&added), "Stop 1 @ 5805.00");
+    }
+
+    /// Long 1 @ 6019.50 with a resting buy at 6016.00: the waiting bracket is measured from
+    /// 6016.00, the open position's own exits from its average.
+    #[test]
+    fn a_waiting_leg_is_measured_from_its_own_entry() {
+        let mpu = money_per_unit(&es());
+        let pnl = |m: &OrderMark, pos| {
+            let mut p = String::new();
+            let money = write_exit_pnl(&mut p, m, pos, 25, mpu, PnlDisplay::Currency).unwrap();
+            (p, money.is_some())
+        };
+        let long = Some((1, 601_950.0));
+        let waits = |m: OrderMark, at: Option<f64>| OrderMark {
+            style: MarkStyle::Held,
+            waits_for: Some(at.map(|p| Price((p * 100.0).round() as i64))),
+            ..m
+        };
+        let stop = mark(Side::Sell, 6014.00, true, Role::StopLoss, false);
+        let target = mark(Side::Sell, 6020.00, false, Role::TakeProfit, false);
+        assert_eq!(pnl(&stop, long).0, "−$275.00", "the position's own");
+        let entry = Some(6016.00);
+        assert_eq!(pnl(&waits(stop, entry), long).0, "−$100.00");
+        assert_eq!(pnl(&waits(target, entry), long).0, "+$200.00");
+        // The same flat, or short (an entry that would turn the position round).
+        assert_eq!(pnl(&waits(stop, entry), None).0, "−$100.00");
+        assert_eq!(
+            pnl(&waits(target, entry), Some((-3, 600_000.0))).0,
+            "+$200.00"
+        );
+        // Every contract it will open, not as many as are held now.
+        let three = OrderMark {
+            qty: Qty(3),
+            ..waits(target, entry)
+        };
+        assert_eq!(pnl(&three, long).0, "+$600.00");
+        // A short entry's legs.
+        let cover = mark(Side::Buy, 6010.00, false, Role::TakeProfit, false);
+        assert_eq!(pnl(&waits(cover, entry), long).0, "+$300.00");
+        // A market entry has no price yet: no amount rather than the position's.
+        assert_eq!(pnl(&waits(stop, None), long), (String::new(), false));
     }
 
     #[test]

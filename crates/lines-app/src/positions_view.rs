@@ -510,7 +510,7 @@ impl PositionsView {
     /// Flatten all, or its question: outlined in the warning color, as the DOM's Flatten.
     fn flatten_all(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let amber = |b: gpui::Stateful<gpui::Div>| b.border_color(t.warn);
+        let amber = |b: gpui::Stateful<gpui::Div>| crate::trade_bar::flatten_look(b, &t);
         if !self.confirm {
             return amber(self.button("positions-flatten-all".into(), "Flatten all"))
                 .on_mouse_down(

@@ -2030,6 +2030,7 @@ impl ChainView {
                 .border_color(t.text_dim)
                 .text_color(t.text_main)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
+                .when(flatten, |b| crate::trade_bar::flatten_look(b, &t))
                 .child(label.clone())
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2054,7 +2055,8 @@ impl ChainView {
                 .flex_row()
                 .flex_shrink_0()
                 .items_center()
-                .gap_1()
+                // Apart: a press meant for Cancel must not land on Flatten.
+                .gap_3()
                 .children(cancel)
                 .child(flatten),
         )
@@ -4983,10 +4985,11 @@ impl ChainView {
                             .px_1()
                             .border_1()
                             .rounded_sm()
-                            .border_color(if one_click { t.accent } else { t.control_edge })
-                            .text_color(if one_click { t.bg } else { t.text_main })
+                            // On: the armed color, as the DOM's switch (a click sends).
+                            .border_color(if one_click { t.warn } else { t.control_edge })
+                            .text_color(if one_click { t.on_warn } else { t.text_main })
                             .when(one_click, |d| {
-                                d.bg(t.accent).font_weight(gpui::FontWeight::BOLD)
+                                d.bg(t.warn).font_weight(gpui::FontWeight::BOLD)
                             })
                             .child(if one_click && narrow {
                                 format!("1-click ON · {size}")

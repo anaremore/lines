@@ -622,6 +622,32 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
         end,
         args("--layout trading --size 700x700 --theme dark --panel-menu qty"),
     ));
+    // A daily loss limit reached with trading on: Buy and Sell locked, the reason in the joins'
+    // place (narrow, on the status line), Flatten and Cancel all live.
+    for (name, size) in [
+        ("panel-entries-denied", "1600x900"),
+        ("panel-entries-denied-narrow", "700x700"),
+    ] {
+        let mut a = args(&format!(
+            "--layout trading --size {size} --theme dark --enable-trading"
+        ));
+        a.extend([
+            "--paper".into(),
+            "account paper-eval; buy 1 mkt; ack; print 5990.00; ack; wait 2; ack".into(),
+        ]);
+        v.push(s(name, false, end, a));
+    }
+    // A narrow panel's prop-rule limits open: over the order buttons, never under them.
+    for (name, theme) in [
+        ("panel-limits-narrow", "dark"),
+        ("panel-limits-narrow-light-150", "light --ui-zoom 150"),
+    ] {
+        let mut a = args(&format!(
+            "--layout trading --size 700x700 --theme {theme} --panel-menu limits"
+        ));
+        a.extend(["--paper".into(), "account paper-eval; ack".into()]);
+        v.push(s(name, false, end, a));
+    }
     // The footer's zones: safety (PAPER, trading on, REC with Stop), links (Layout: …); in a
     // narrow window at 150 % the safety words shorten and the links fold into ⋯.
     v.push(s(
