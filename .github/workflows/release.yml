@@ -178,23 +178,12 @@ jobs:
           # Flat zip: lines.exe, LICENSE.md, README.txt at the top level.
           Compress-Archive -Path dist/$env:PKG/* -DestinationPath "out/$env:PKG.zip"
 
-      # In-app updates (decision 0031): the bare executable, its minisign signature (trusted
-      # comment `lines <version> public pre-release <target>`) and `update.json`, for the app's
-      # updater. Only when the owner's signing key is a repository secret; without it the
-      # release is as before and no build updates itself.
-      - name: Sign the update (Windows)
+      # In-app updates (decision 0031): the bare executable, which the `sign` job signs. This job
+      # runs third-party build scripts and proc macros, so it never sees the signing key.
+      - name: Bare executable for in-app updates (Windows)
         if: runner.os == 'Windows' && env.HAS_UPDATE_KEY == 'true'
         shell: pwsh
-        env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          UPDATE_SIGNING_PASSWORD: ${{ secrets.UPDATE_SIGNING_PASSWORD }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $target = 'x86_64-pc-windows-msvc'
-          $name = "lines-$target.exe"
-          Copy-Item target/release/lines.exe "out/$name"
-          $url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$name"
-          cargo run --locked --release -p lines-app --example sign_update -- "out/$name" $env:VERSION $target $url out
+        run: Copy-Item target/release/lines.exe "out/lines-x86_64-pc-windows-msvc.exe"
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -241,9 +230,66 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # In-app updates (decision 0031): the executable's minisign signature (trusted comment
+  # `lines <version> public pre-release <target>`) and `update.json`, for the app's updater. Only
+  # when the owner's signing key is a repository secret; without it no build updates itself.
+  #
+  # The only job that sees the key. It must never run anything the build job made, compile the
+  # workspace, or restore a cache: any of those would hand the key to a compromised dependency.
+  sign:
+    name: sign the update
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      HAS_UPDATE_KEY: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.HAS_UPDATE_KEY == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.HAS_UPDATE_KEY == 'true'
+        with:
+          name: windows-x64
+          path: built
+      - name: Install minisign (pinned by checksum)
+        # 0.12, not 2.x: 2.x defaults to a newer signature type the app's verifier can't read.
+        if: env.HAS_UPDATE_KEY == 'true'
+        env:
+          MINISIGN_SHA256: 9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -o minisign.tar.gz \
+            https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
+          echo "$MINISIGN_SHA256  minisign.tar.gz" | sha256sum -c -
+          tar -xzf minisign.tar.gz minisign-linux/x86_64/minisign
+      - name: Sign
+        if: env.HAS_UPDATE_KEY == 'true'
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_SIGNING_PASSWORD: ${{ secrets.UPDATE_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          target=x86_64-pc-windows-msvc
+          name="lines-$target.exe"
+          MINISIGN="$RUNNER_TEMP/minisign-linux/x86_64/minisign" bash .github/scripts/sign-update.sh \
+            "built/$name" "$VERSION" "$target" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$name" signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.HAS_UPDATE_KEY == 'true'
+        with:
+          name: update-signature
+          path: signed/*
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: draft release
-    needs: [version, build]
+    needs: [version, build, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
