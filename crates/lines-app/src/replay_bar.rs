@@ -704,6 +704,11 @@ impl Render for ReplayBar {
         };
 
         self.collapsed = speeds_collapse(self.width.get());
+        // Widened past the collapse point: the list has no chip any more, so it closes (it
+        // never pops back open when the window narrows again).
+        if !self.collapsed {
+            self.close_speeds(cx);
+        }
         let mut speeds = div()
             .flex()
             .flex_row()
@@ -1028,8 +1033,11 @@ impl ReplayBar {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.speeds_open = !this.speeds_open;
-                    cx.notify();
+                    if this.speeds_open {
+                        this.close_speeds(cx);
+                    } else {
+                        this.open_speeds(cx);
+                    }
                 }),
             );
         let list = self.speeds_open.then(|| {
@@ -1059,8 +1067,7 @@ impl ReplayBar {
                             cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 control.set_speed(sp);
-                                this.speeds_open = false;
-                                cx.notify();
+                                this.close_speeds(cx);
                             }),
                         ),
                 );
@@ -1069,10 +1076,37 @@ impl ReplayBar {
         });
         let dismiss: crate::popover::OnDismiss =
             Box::new(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.speeds_open = false;
-                cx.notify();
+                this.close_speeds(cx);
             }));
         crate::dropdown::dropdown(trigger, list).on_dismiss(dismiss)
+    }
+
+    /// Open the speed list as the app's one popover: another popover, Esc, an emergency key
+    /// and the window deactivating close it (`crate::popover`).
+    fn open_speeds(&mut self, cx: &mut Context<Self>) {
+        self.speeds_open = true;
+        crate::popover::opened(
+            cx,
+            crate::popover::Kind::Menu,
+            |b: &mut ReplayBar, cx| b.close_speeds(cx),
+            |b: &ReplayBar| b.speeds_open,
+        );
+        cx.notify();
+    }
+
+    /// Close the speed list (nothing if it is shut).
+    pub fn close_speeds(&mut self, cx: &mut Context<Self>) {
+        if !self.speeds_open {
+            return;
+        }
+        self.speeds_open = false;
+        crate::popover::closed(cx, crate::popover::Kind::Menu);
+        cx.notify();
+    }
+
+    /// Whether the speed list is open (Esc closes it before anything else of the window's).
+    pub fn speeds_open(&self) -> bool {
+        self.speeds_open
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
@@ -1300,5 +1334,39 @@ mod tests {
         assert_eq!(time_at(0.5, a, b), UtcMillis(6_000));
         assert_eq!(fraction(UtcMillis(0), a, b), 0.0);
         assert_eq!(fraction(a, a, a), 1.0);
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod popover_tests {
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+
+    /// The speed list is the app's one popover: whatever closes the open popover (another one
+    /// opening, an emergency key, the window deactivating: `popover::close_any`) closes it.
+    #[gpui::test]
+    fn the_speed_list_closes_with_the_open_popover(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Replay {
+                control: Arc::new(ReplayControl::new(1.0)),
+                calendar: None,
+                note: None,
+                closable: false,
+                close_armed: None,
+            });
+        });
+        let bar = cx.new(|cx| ReplayBar::new(Theme::dark(Default::default()), cx).unwrap());
+        bar.update(cx, |b, cx| b.open_speeds(cx));
+        assert!(bar.read_with(cx, |b, _| b.speeds_open()));
+        assert!(cx.update(crate::popover::close_any));
+        cx.run_until_parked();
+        assert!(!bar.read_with(cx, |b, _| b.speeds_open()));
+        // Closed by its own hand, it leaves no popover registered.
+        bar.update(cx, |b, cx| {
+            b.open_speeds(cx);
+            b.close_speeds(cx);
+        });
+        assert!(!cx.update(crate::popover::close_any));
     }
 }

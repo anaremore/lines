@@ -896,15 +896,21 @@ fn open_sized(at: Option<usize>, size: (f32, f32), cx: &mut App) {
     let id = h.window_id();
     let _ = h.update(cx, |_, window, cx| {
         window.on_window_should_close(cx, move |_, cx| {
-            // A UI font still being tried goes back to the one in force before it.
-            if fonts::end_trial(false) {
-                cx.refresh_windows();
-            }
-            cx.set_global(SettingsWindowGlobal(None));
-            crate::window_size::forget(id);
+            closing(id, cx);
             true
         });
     });
+}
+
+/// The Settings window `id` is closing, however (its ✕, the OS, Esc with any modifier: a
+/// window removed by the app never runs its should-close handler): a UI font still being tried
+/// goes back to the one in force before it, and the window is forgotten.
+fn closing(id: gpui::WindowId, cx: &mut App) {
+    if fonts::end_trial(false) {
+        cx.refresh_windows();
+    }
+    cx.set_global(SettingsWindowGlobal(None));
+    crate::window_size::forget(id);
 }
 
 /// Run a schema palette command: set its value, or open the window at it.
@@ -2264,8 +2270,9 @@ impl SettingsWindow {
             }
             ("escape", ..) => {
                 if self.query.is_empty() {
+                    let id = window.window_handle().window_id();
                     window.remove_window();
-                    cx.set_global(SettingsWindowGlobal(None));
+                    closing(id, cx);
                     return;
                 }
                 self.query.clear();
@@ -5496,5 +5503,39 @@ mod tests {
         put_back(&mut now, wrote);
         assert_eq!(now.get("paper-eval"), Some(&700));
         assert_eq!(now.get("Other"), None);
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod closing_tests {
+    use super::*;
+    use gpui::{Keystroke, TestAppContext};
+
+    /// Esc closes Settings the same way with any modifier: a font being tried ends, the window
+    /// is forgotten and its global cleared.
+    #[gpui::test]
+    fn esc_with_any_modifier_ends_a_font_trial(cx: &mut TestAppContext) {
+        let _one = fonts::TRIAL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        for key in ["escape", "shift-escape", "ctrl-escape", "alt-escape"] {
+            let w = cx.add_window(|_, cx| {
+                SettingsWindow::new(Theme::dark(Default::default()), Facts::default(), cx)
+            });
+            let id = w.window_id();
+            crate::window_size::remember(id, (640.0, 420.0), None, (0.0, 0.0));
+            let _ = fonts::try_font(&fonts::UiFont::BuiltIn);
+            w.update(cx, |v, window, cx| {
+                let ev = KeyDownEvent {
+                    keystroke: Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.on_key(&ev, window, cx);
+            })
+            .unwrap();
+            assert!(!fonts::end_trial(false), "{key}: the trial had ended");
+            assert!(crate::window_size::applied(id).is_none(), "{key}");
+            assert!(cx.update(|cx| cx.global::<SettingsWindowGlobal>().0.is_none()));
+        }
     }
 }

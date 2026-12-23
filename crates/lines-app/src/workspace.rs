@@ -4253,6 +4253,14 @@ impl WindowView {
             return;
         }
         if ev.keystroke.key == "escape" {
+            // The replay bar's speed list (the bar never has the focus).
+            if let Some(bar) = self.replay_bar.clone()
+                && bar.read(cx).speeds_open()
+            {
+                bar.update(cx, |b, cx| b.close_speeds(cx));
+                cx.stop_propagation();
+                return;
+            }
             if let Some(req) = cx
                 .try_global::<crate::agent::AgentRuntime>()
                 .and_then(|rt| rt.pending_approval())
