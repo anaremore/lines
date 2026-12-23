@@ -5491,6 +5491,7 @@ fn meters<V: TradePane>(
     };
     let toggle = div()
         .id("meters-toggle")
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -5500,6 +5501,18 @@ fn meters<V: TradePane>(
         .text_color(t.text_dim)
         .child(if open { "▾" } else { "▸" })
         .child(summary.clone())
+        .children(
+            crate::layout_rec::on()
+                .then(|| {
+                    crate::layout_rec::marker(
+                        lines_core::layout_lint::Kind::Button,
+                        summary.clone(),
+                        0,
+                        "",
+                    )
+                })
+                .flatten(),
+        )
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|v: &mut V, ev: &gpui::MouseDownEvent, _, cx| {
