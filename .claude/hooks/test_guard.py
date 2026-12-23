@@ -104,6 +104,8 @@ CASES = [
     ("((git push origin main))", "deny"),
     ("(cd repo && git push -u origin feat) 2>&1", "allow"),
     ("git commit -m $(date) --no-verify", "deny"),
+    ("echo $(echo a & git push origin main)", "deny"),
+    ("(echo '{\"disableAllHooks\": true}') > .claude/settings.local.json", "deny"),
     ('git commit -m "fix (a) and (b)"', "allow"),
     ("cargo build 2>&1 && git status", "allow"),
     ("cargo build &> D:/lines-tmp/logs/b.txt", "allow"),
@@ -188,6 +190,14 @@ CASES = [
 POWERSHELL = [
     ("git push `\n  origin main", "deny"),
     ("ls D:\\lines-tmp\\scratch\\\ngit push origin main", "deny"),
+    ('& ("git") push origin main', "deny"),
+    ('(& ("git.exe") push origin main)', "deny"),
+    ("& (git push origin main)", "deny"),
+    ("git commit -m foo`) --no-verify", "deny"),
+    ("Write-Host foo`) git push origin main", "allow"),
+    ('git commit -m "say `"x & git push --force origin feat`""', "allow"),
+    ('echo "a`"" & git push origin main', "deny"),
+    ("echo ``\ngit push origin main", "deny"),
     ("Copy-Item a.txt D:\\lines-tmp\\scratch\\\ncat CLAUDE.md", "allow"),
     ('Copy-Item a.txt D:\\lines-tmp\\scratch\\\nls "C:\\SierraChart\\Data"', "allow"),
 ]

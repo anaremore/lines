@@ -88,7 +88,7 @@ def split_parts(cmd, powershell=False):
     except inside quotes, in a redirect (`2>&1`, `&>`), or as PowerShell's call operator. So does
     the `)` that ends a group (`(cd x && git …) 2>&1`), but not one in an argument (`-m $(date)`)."""
     if powershell:
-        cmd = re.sub(r"`[ \t]*\r?\n", " ", cmd)
+        cmd = re.sub(r"(?<!`)((?:``)*)`[ \t]*\r?\n", r"\1 ", cmd)
     else:
         cmd = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", cmd)
     out = []
@@ -96,8 +96,8 @@ def split_parts(cmd, powershell=False):
         start, i, quote, depth = 0, 0, "", 0
         while i < len(part):
             c = part[i]
-            if c == "\\" and not powershell and quote != "'":
-                i += 1  # the next character is itself, not a quote or an `&`
+            if c == ("`" if powershell else "\\") and quote != "'":
+                i += 1  # the next character is itself, not a quote, a bracket or an `&`
             elif quote:
                 quote = "" if c == quote else quote
             elif c in "\"'":
@@ -105,8 +105,8 @@ def split_parts(cmd, powershell=False):
             elif (c == "&" and part[i - 1:i] not in ("<", ">") and part[i + 1:i + 2] != ">"
                   and part[start:i].strip(" \t(")):
                 out.append(part[start:i])
-                start = i + 1
-            elif c == "(" and part[start:i].strip(" \t(&"):
+                start, depth = i + 1, 0
+            elif c == "("and part[start:i].strip(" \t("):
                 depth += 1
             elif c == ")" and depth:
                 depth -= 1
@@ -128,7 +128,10 @@ def prog_name(tok):
 
 def command_of(part):
     """The program a simple command runs: env assignments and wrappers (`&`, `command`, `(`) skipped."""
-    toks = tokens(part.lstrip("(& \t"))  # `(git …`, `&"git.exe" …`
+    part = part.lstrip("(& \t")  # `(git …`, `&"git.exe" …`, `& (git …)`
+    if part.count(")") > part.count("("):
+        part = part.rstrip().removesuffix(")")
+    toks = tokens(part)
     i = 0
     while i < len(toks) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]) or toks[i].lower() in WRAPPERS):
         i += 1
@@ -305,7 +308,8 @@ def check_shell(cmd, cwd, powershell=False):
             continue
         if re.search(r"sierra\s?chart", target, re.I):
             deny("modifying Sierra Chart files")
-        if "disableAllHooks" in part:
+        # A group's redirect (`(echo …) > x`) is a part of its own: what it writes came before it.
+        if "disableAllHooks" in (cmd if part.startswith(">") else part):
             deny("disabling hooks")
         if GUARD_IN_SHELL.search(target):
             ask("changing the agent rules, guardrails or CI (tier C)")
