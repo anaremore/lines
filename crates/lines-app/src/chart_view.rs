@@ -3038,15 +3038,16 @@ impl ChartView {
     /// The order strip over the plot's bottom-left corner: the shared size, BUY/SELL MKT
     /// filled in the side's color, BUY/SELL LMT outlined (as the DOM's buttons; filled while
     /// its price pick is armed). Dimmed while the chart can't send (no DOM linked to it, on its
-    /// account and contract, has trading enabled: `live`) or every entry would be denied
-    /// (`trade_bar::entries_denied`). Its buttons act on release over
+    /// account and contract, has trading enabled: `live`), and a side alone while its orders would
+    /// be denied (`trade_bar::sides_denied`). Its buttons act on release over
     /// themselves, so a press that drags off one does nothing.
     fn order_strip_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::chart_trade::{
             STRIP_GAP, STRIP_LMT_W, STRIP_MKT_W, STRIP_PAD, STRIP_QTY_W, StripOrder,
         };
         let b = self.strip_box()?;
-        let dim = !self.live || crate::trade_bar::entries_denied(self, &self.instrument, cx);
+        let denied = crate::trade_bar::sides_denied(self, &self.instrument, cx);
+        let (dim_buy, dim_sell) = (!self.live || denied.0, !self.live || denied.1);
         let pick = self.ct.strip_pick;
         let size = crate::trade_bar::pane_size(self, cx);
         let over = crate::dom_trade::over_max(size, crate::trade_bar::max_order_qty(self, cx));
@@ -3179,6 +3180,10 @@ impl ChartView {
             .text_size(crate::zoom::ui(LABEL_PX_100))
             .child(size_control);
         for (o, label, w, fill, line) in buttons {
+            let dim = match o {
+                StripOrder::BuyMarket | StripOrder::BuyLimit => dim_buy,
+                StripOrder::SellMarket | StripOrder::SellLimit => dim_sell,
+            };
             let el = div()
                 .id(("strip", o as u64))
                 .w(px(b.px(w)))

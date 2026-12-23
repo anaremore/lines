@@ -1085,6 +1085,9 @@ impl DomView {
             return;
         }
         match k.key.as_str() {
+            // Not under an order being dragged: the release would send it to the price the
+            // pointer left (as the wheel).
+            "c" | "g" if self.orders.drag.is_some() => {}
             "c" => {
                 let units = self.row_units();
                 let inside = self
@@ -2123,7 +2126,18 @@ mod typing_tests {
                 d.on_scroll(&half, window, cx);
                 assert_eq!(d.scroll_rows, 0.0);
                 assert_eq!(d.orders.drag.map(|o| o.to), Some(at));
+                // Nor its keys: G regroups the rows.
+                let g = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("g").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                let grouping = d.grouping;
+                d.on_key_down(&g, window, cx);
+                assert_eq!(d.grouping, grouping);
                 d.orders.drag = None;
+                d.on_key_down(&g, window, cx);
+                assert_ne!(d.grouping, grouping);
                 d.on_scroll(&half, window, cx);
                 assert_eq!(d.scroll_rows, 0.5);
             });

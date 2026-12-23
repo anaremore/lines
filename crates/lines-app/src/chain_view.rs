@@ -2829,9 +2829,8 @@ impl ChainView {
             return;
         };
         // On the laid-out table: the first layout settling would switch One-click off.
+        // (`paint` asks for another frame once it is.)
         if shot.one_click && self.frame.table_at.is_none() {
-            let v = cx.entity();
-            cx.defer(move |cx| v.update(cx, |_, cx| cx.notify()));
             return;
         }
         self.shot_restored = shot.restored;
@@ -3393,6 +3392,10 @@ impl ChainView {
         let table_at = (ox, top, w);
         if crate::chain_lock::table_moved(self.frame.table_at, table_at) && self.one_click {
             self.rows_moved();
+            window.on_next_frame(|window, _| window.refresh());
+        }
+        if self.frame.table_at.is_none() && self.shot.is_some() {
+            // The screenshot fixture waits for this (`apply_shot`).
             window.on_next_frame(|window, _| window.refresh());
         }
         self.frame.table_at = Some(table_at);

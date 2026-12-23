@@ -85,6 +85,8 @@ pub struct PaneTrade {
     /// The panel's data last gathered under the cache lock (`gather`), with its account:
     /// shown again while the cache is busy.
     last_bar: std::cell::RefCell<Option<(AccountId, BarData)>>,
+    /// As `last_bar`, for a pane that asks only what its rules refuse (`sides_denied`).
+    last_denial: std::cell::RefCell<Option<(AccountId, Denial)>>,
     pub account: Option<AccountId>,
     pub bracket: Option<BracketPreset>,
     pub arming: Arming,
@@ -309,6 +311,7 @@ impl PaneTrade {
         };
         PaneTrade {
             last_bar: std::cell::RefCell::new(None),
+            last_denial: std::cell::RefCell::new(None),
             account,
             bracket: saved.and_then(|s| s.bracket),
             // Sticky: restored as saved (new panes: disabled).
@@ -2194,15 +2197,13 @@ struct BarData {
     blocked: Option<String>,
     /// The account's venue warns about a setting that changes Lines' orders there.
     venue_warning: Option<String>,
-    /// Short form of `blocked` for the switch's badge.
-    blocked_short: Option<&'static str>,
+    /// What the account's (or every member's) rules refuse now, per side.
+    denial: Denial,
     /// The guardrail lockout in force, as words (`guard_line`), and its state.
     guard: Option<(lines_trading::GuardState, String)>,
     /// The economic calendar (roadmap 8b): the chip's words and whether it warns (a news
-    /// blackout window, or a calendar that can't answer), and the switch's reason when it
-    /// refuses entries.
+    /// blackout window, or a calendar that can't answer).
     news: Option<(bool, String)>,
-    news_block: Option<&'static str>,
     /// (label, text): DENIED / REJECTED / WARNING / NOT SENT / NOTICE.
     flashes: Vec<(&'static str, String)>,
     unresolved: usize,
@@ -2255,10 +2256,9 @@ fn empty_data(info: &crate::trading::AccountInfo, t: &Trading) -> BarData {
         mode: crate::pnl::PnlDisplay::default(),
         rules: Vec::new(),
         blocked: None,
-        blocked_short: None,
+        denial: Denial::default(),
         guard: None,
         news: None,
-        news_block: None,
         flashes: Vec::new(),
         unresolved: 0,
         working: 0,
@@ -2278,6 +2278,7 @@ fn gather<V: TradePane>(v: &V, product: &Product, cx: &App) -> Option<BarData> {
         v.trade_ref(),
         v.trade_store(),
         product,
+        pane_size(v, cx),
         mode,
     )?;
     data.prices_from = prices;
@@ -2293,6 +2294,7 @@ fn bar_data(
     pt: &PaneTrade,
     store: &ChartStore,
     product: &Product,
+    size: i64,
     mode: crate::pnl::PnlDisplay,
 ) -> Option<BarData> {
     // The panel kept while busy is the switch's: the account's, or the group's.
@@ -2333,8 +2335,11 @@ fn bar_data(
             );
         }
         if let Some((name, members)) = &pt.group {
-            group_data(&mut data, &s, t, name, members, contract, last, product);
+            group_data(
+                &mut data, &s, t, name, members, store, contract, last, product, size,
+            );
         }
+        data.denial = denial(&s, t, pt, store, product, size);
         true
     } else {
         false
@@ -2375,10 +2380,9 @@ fn group_baseline() -> BarData {
         mode: crate::pnl::PnlDisplay::default(),
         rules: Vec::new(),
         blocked: None,
-        blocked_short: None,
+        denial: Denial::default(),
         guard: None,
         news: None,
-        news_block: None,
         flashes: Vec::new(),
         unresolved: 0,
         working: 0,
@@ -2453,7 +2457,6 @@ fn one_account_data(
                     crate::econ_ui::warns(&c),
                     crate::econ_ui::chip_text(&c, now),
                 ));
-                data.news_block = crate::econ_ui::blocker(&c);
             }
         }
         if let Some(a) = s.account(account) {
@@ -2473,16 +2476,14 @@ fn one_account_data(
                 lines_trading::rules::Breach::TrailingDrawdown => "trailing drawdown breached",
                 lines_trading::rules::Breach::DailyLoss => "daily loss limit reached",
             });
-            (data.blocked, data.blocked_short) = match a.trading {
-                lines_trading::rules::TradingState::Active => (None, None),
-                lines_trading::rules::TradingState::ReducingOnly => (
-                    Some(format!("Reducing only · {why} · orders may only close")),
-                    Some("reducing only"),
-                ),
-                lines_trading::rules::TradingState::Halted => (
-                    Some(format!("Halted · {why} · no new orders")),
-                    Some("halted"),
-                ),
+            data.blocked = match a.trading {
+                lines_trading::rules::TradingState::Active => None,
+                lines_trading::rules::TradingState::ReducingOnly => {
+                    Some(format!("Reducing only · {why} · orders may only close"))
+                }
+                lines_trading::rules::TradingState::Halted => {
+                    Some(format!("Halted · {why} · no new orders"))
+                }
             };
         }
         let now = Instant::now();
@@ -2530,9 +2531,11 @@ fn group_data(
     t: &Trading,
     name: &str,
     members: &[AccountId],
+    store: &ChartStore,
     contract: Option<ContractKey>,
     last: Option<Price>,
     product: &Product,
+    size: i64,
 ) {
     let member_name = |a: &AccountId| t.account(a).map_or_else(|| a.0.clone(), |i| i.name);
     data.account_name = format!("Group: {name} ({})", members.len());
@@ -2562,6 +2565,16 @@ fn group_data(
     }
     data.rules.clear();
     data.guard = None;
+    // The next release, under no one member's blackout: a member in one is named below.
+    let now = t.now(store);
+    data.news = now.and_then(|now| {
+        let schedule = crate::econ_ui::schedule();
+        let c = crate::econ_ui::chip(Some(&schedule), None, product.symbol, now)?;
+        Some((
+            crate::econ_ui::warns(&c),
+            crate::econ_ui::chip_text(&c, now),
+        ))
+    });
     data.position = None;
     data.mixed = false;
     data.stop = None;
@@ -2594,7 +2607,6 @@ fn group_data(
     // A member past a rule: by name (each member's rules are its own). First: positions that
     // point different ways refuse every new order (`MEMBERS_DIFFER`).
     data.blocked = None;
-    data.blocked_short = None;
     if let Some(k) = contract
         && !same_direction(
             members
@@ -2603,23 +2615,16 @@ fn group_data(
         )
     {
         data.blocked = Some(format!("Positions differ · {MEMBERS_DIFFER}"));
-        data.blocked_short = Some("positions differ");
         return finish_group(data, s, members, contract, &member_name);
     }
-    for m in members {
-        let Some(a) = s.account(m) else { continue };
-        let words = match a.trading {
-            lines_trading::rules::TradingState::Active => continue,
-            lines_trading::rules::TradingState::ReducingOnly => "reducing only",
-            lines_trading::rules::TradingState::Halted => "halted",
-        };
-        data.blocked = Some(format!(
-            "{}: {words} · its orders are refused",
+    data.blocked = members.iter().find_map(|m| {
+        let why = account_denial(s, m, contract, product, size, now).why?;
+        let what = if why == HALTED { "orders" } else { "entries" };
+        Some(format!(
+            "{}: {why} · its {what} are refused",
             member_name(m)
-        ));
-        data.blocked_short = Some(MEMBER_LIMITED);
-        break;
-    }
+        ))
+    });
     finish_group(data, s, members, contract, &member_name);
 }
 
@@ -2666,77 +2671,200 @@ fn finish_group(
     data.strategies_armed = members.iter().map(|m| s.strategies_armed(m)).sum();
 }
 
+const HALTED: &str = "halted";
+/// Some of a group's members may not enter: the other members' orders still go.
+const MEMBER_LIMITED: &str = "a member limited";
+/// None of a group's members may enter.
+const MEMBERS_LIMITED: &str = "all members limited";
+
+/// What the rules on the pane's account (its lockout, prop rules and news blackout; a group:
+/// its members') refuse now: why, in two or three words, and whether an order of the pane's
+/// size on each side is refused. A rule that stops entries never stops an order that only
+/// closes, so the closing side stays live while a position is open.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct Denial {
+    why: Option<&'static str>,
+    buy: bool,
+    sell: bool,
+}
+
+/// One account's [`Denial`], as the core would decide it (`check_guardrails`, then the prop
+/// rules): a halt refuses everything, the rest whatever would do more than close.
+fn account_denial(
+    s: &crate::trading::TradeState,
+    account: &AccountId,
+    contract: Option<ContractKey>,
+    product: &Product,
+    size: i64,
+    now: Option<lines_core::UtcMillis>,
+) -> Denial {
+    use lines_trading::rules::TradingState;
+    use lines_trading::{GuardState, Side};
+    let view = s.account(account);
+    let state = view.map_or(TradingState::Active, |a| a.trading);
+    let why = match (s.guard(account).map(|g| g.state), state) {
+        (Some(GuardState::Cooldown), _) => Some("cooldown"),
+        (Some(_), _) => Some("locked"),
+        (None, TradingState::Halted) => Some(HALTED),
+        (None, TradingState::ReducingOnly) => Some("reducing only"),
+        (None, TradingState::Active) => view
+            .and_then(|a| crate::econ_ui::rule_of(&a.limits))
+            .zip(now)
+            .and_then(|(rule, now)| {
+                let schedule = crate::econ_ui::schedule();
+                crate::econ_ui::chip(Some(&schedule), Some(&rule), product.symbol, now)
+            })
+            .and_then(|c| crate::econ_ui::blocker(&c)),
+    };
+    let refused = |side: Side| {
+        why.is_some()
+            && (state == TradingState::Halted
+                || contract.is_none_or(|k| size > s.closable(account, k, side)))
+    };
+    Denial {
+        why,
+        buy: refused(Side::Buy),
+        sell: refused(Side::Sell),
+    }
+}
+
+/// The pane's [`Denial`], under the cache lock. A group's side is refused only when every
+/// member's is (each member's order is checked alone), or when their positions differ.
+fn denial(
+    s: &crate::trading::TradeState,
+    t: &Trading,
+    pt: &PaneTrade,
+    store: &ChartStore,
+    product: &Product,
+    size: i64,
+) -> Denial {
+    let contract = contract_of(store);
+    let now = t.now(store);
+    let Some((_, members)) = &pt.group else {
+        return pt.account.as_ref().map_or_else(Denial::default, |a| {
+            account_denial(s, a, contract, product, size, now)
+        });
+    };
+    if let Some(k) = contract
+        && !same_direction(
+            members
+                .iter()
+                .map(|m| s.position(m, k).map_or(0, |p| p.qty)),
+        )
+    {
+        return Denial {
+            why: Some("positions differ"),
+            buy: true,
+            sell: true,
+        };
+    }
+    let mut out = Denial {
+        why: None,
+        buy: !members.is_empty(),
+        sell: !members.is_empty(),
+    };
+    for m in members {
+        // A read-only or unlisted member is refused alone, and named by the venue line.
+        let d = if t.is_read_only(m) {
+            Denial {
+                why: None,
+                buy: true,
+                sell: true,
+            }
+        } else {
+            account_denial(s, m, contract, product, size, now)
+        };
+        if d.why.is_some() {
+            out.why = Some(MEMBER_LIMITED);
+        }
+        out.buy &= d.buy;
+        out.sell &= d.sell;
+    }
+    if out.buy || out.sell {
+        out.why = Some(MEMBERS_LIMITED);
+    }
+    out
+}
+
+/// Why orders from the pane would be denied right now, and on which sides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Blocked {
+    why: std::borrow::Cow<'static, str>,
+    buy: bool,
+    sell: bool,
+}
+
+impl Blocked {
+    /// Nothing goes on either side.
+    fn all(why: impl Into<std::borrow::Cow<'static, str>>) -> Blocked {
+        Blocked {
+            why: why.into(),
+            buy: true,
+            sell: true,
+        }
+    }
+}
+
 /// Why orders from this pane would be denied right now, in two or three words, for the
 /// switch's badge ("Enabled · market closed"). The switch never flips for these.
-fn blocker<V: TradePane>(
-    v: &V,
-    product: &Product,
-    data: Option<&BarData>,
-    cx: &App,
-) -> Option<std::borrow::Cow<'static, str>> {
+fn blocker<V: TradePane>(v: &V, product: &Product, rules: Denial, cx: &App) -> Option<Blocked> {
     if let Some(why) = cant_trade(v, cx) {
-        return Some(
-            match why {
-                "this pane has no market data" => "no market data",
-                "contract unknown: can't trade it" => "contract unknown",
-                w => w,
-            }
-            .into(),
-        );
+        return Some(Blocked::all(match why {
+            "this pane has no market data" => "no market data",
+            "contract unknown: can't trade it" => "contract unknown",
+            w => w,
+        }));
     }
     if is_read_only(v, cx) {
-        return Some("read-only".into());
+        return Some(Blocked::all("read-only"));
     }
     if misaligned(v, cx).is_some() {
         // The reason itself comes with a refused order's flash.
-        return Some("contract misaligned".into());
+        return Some(Blocked::all("contract misaligned"));
     }
     if let Some(quiet) = v.trade_store().stale_for() {
-        return Some(format!("feed stale {} s", quiet.as_secs()).into());
-    }
-    if let Some((state, _)) = data.and_then(|d| d.guard.as_ref()) {
-        return Some(
-            match state {
-                lines_trading::GuardState::Cooldown => "cooldown",
-                _ => "locked",
-            }
-            .into(),
-        );
-    }
-    let limited = data.and_then(|d| d.blocked_short);
-    if let Some(b) = limited.filter(|b| *b != MEMBER_LIMITED) {
-        return Some(b.into());
-    }
-    if let Some(b) = data.and_then(|d| d.news_block) {
-        return Some(b.into());
+        return Some(Blocked::all(format!("feed stale {} s", quiet.as_secs())));
     }
     let t = Trading::try_global(cx)?;
-    if t.check_sessions
-        && let (Some(cal), Some(now)) = (
-            lines_feed::catalog::sessions(product.id),
-            t.now(v.trade_store()),
-        )
-        && !cal.is_open(now)
-    {
-        return Some("market closed".into());
+    let closed = t.check_sessions
+        && matches!(
+            (
+                lines_feed::catalog::sessions(product.id),
+                t.now(v.trade_store()),
+            ),
+            (Some(cal), Some(now)) if !cal.is_open(now)
+        );
+    if closed {
+        // A closed market stops exits too. What a rule refuses is still said first.
+        let rule = rules.why.filter(|_| rules.buy || rules.sell);
+        return Some(Blocked::all(rule.unwrap_or("market closed")));
     }
-    // Last: what stops every member comes first.
-    limited.map(Into::into)
+    rules.why.map(|why| Blocked {
+        why: why.into(),
+        buy: rules.buy,
+        sell: rules.sell,
+    })
 }
 
-/// A group's member that may not enter: the other members' orders still go.
-const MEMBER_LIMITED: &str = "a member limited";
-
-/// Whether what [`blocker`] says denies every entry from the pane.
-pub fn denies_entries(blocker: Option<&str>) -> bool {
-    blocker.is_some_and(|b| b != MEMBER_LIMITED)
-}
-
-/// Whether every entry from the pane would be denied now, whatever its trading switch says: Buy
-/// and Sell dim (a click still goes, and is answered with the reason).
-pub fn entries_denied<V: TradePane>(v: &V, product: &Product, cx: &App) -> bool {
-    let data = gather(v, product, cx);
-    denies_entries(blocker(v, product, data.as_ref(), cx).as_deref())
+/// Whether a buy and a sell of the pane's size would be denied now, whatever its trading switch
+/// says: the button dims (a click still goes, and is answered with the reason). Without the rest
+/// of the panel's data: a chart asks on every render.
+pub fn sides_denied<V: TradePane>(v: &V, product: &Product, cx: &App) -> (bool, bool) {
+    let pt = v.trade_ref();
+    let mut rules = Denial::default();
+    if let (Some(t), Some(key)) = (Trading::try_global(cx), pt.switch_id()) {
+        let mut kept = pt.last_denial.borrow_mut();
+        if let Some(s) = t.cache.try_read() {
+            rules = denial(&s, t, pt, v.trade_store(), product, pane_size(v, cx));
+            *kept = Some((key, rules));
+        } else if let Some((k, d)) = kept.as_ref()
+            && *k == key
+        {
+            // The cache busy: as last known, never lit for a frame.
+            rules = *d;
+        }
+    }
+    blocker(v, product, rules, cx).map_or((false, false), |b| (b.buy, b.sell))
 }
 
 /// The switch's text: `Trading: Enabled`, `Trading: Disabled`, and, when enabled but orders
@@ -4267,6 +4395,49 @@ pub fn toggle_panel_menu<V: TradePane>(v: &mut V, which: PanelMenu, cx: &mut Con
     cx.notify();
 }
 
+/// Which of the pane's two sides something holds for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Sides {
+    buy: bool,
+    sell: bool,
+}
+
+/// Whether the control that opens `list` is drawn: with it gone (the pane resized, an account
+/// without rules) nothing shows the list, and nothing can close it.
+fn list_drawn(list: PanelMenu, rows: PanelRows, width: f32, editing: bool, rules: bool) -> bool {
+    match list {
+        PanelMenu::Limits => rows.meters && is_narrow(width) && rules,
+        PanelMenu::Qty | PanelMenu::Bracket => rows.entry && !editing,
+    }
+}
+
+/// Close an open list whose control has gone: left open and unseen it would take the next press
+/// and Esc (`menu_open`). Not one the screenshot fixture opened: its account's rules come a few
+/// frames later.
+fn close_undrawn_list<V: TradePane>(
+    v: &V,
+    rows: PanelRows,
+    width: f32,
+    data: Option<&BarData>,
+    cx: &mut Context<V>,
+) {
+    let pt = v.trade_ref();
+    let Some(t) = Trading::try_global(cx) else {
+        return;
+    };
+    let rules = data.is_some_and(|d| !d.rules.is_empty());
+    let list = pt
+        .panel_menu
+        .filter(|m| !list_drawn(*m, rows, width, panel_editing(pt), rules))
+        .filter(|m| t.start_panel_menu != Some(*m));
+    let accounts = pt.account_menu && !rows.account && !t.start_account_menu;
+    // Before the pane's first layout nothing is known to be gone.
+    if width > 0.0 && (list.is_some() || accounts) {
+        let pane = cx.entity();
+        cx.defer(move |cx| pane.update(cx, |v, cx| close_account_menu(v, cx)));
+    }
+}
+
 /// The DOM's trading panel (trade panel v2, mock 2): PAPER, the account and the trading switch;
 /// the position card; the lockout or refusal line; rule meters; the Qty and Bracket fields; Buy
 /// and Sell; Join bid and Join ask; the exits under a divider. Its height depends only on the
@@ -4289,12 +4460,19 @@ pub fn dom_bar<V: TradePane>(
     let narrow = is_narrow(width);
     let enabled = pt.arming.is_armed();
     let mode = data.as_ref().map(|d| d.mode).unwrap_or_default();
-    let blocked = blocker(v, product, data.as_ref(), cx);
-    let blocker = blocked.as_deref();
-    // Whatever would deny every entry dims them too (the core still decides; a click is denied
-    // with the reason). Flatten and Cancel all never dim.
-    let denied = denies_entries(blocker);
-    let entries_dim = !enabled || denied;
+    let rules = data.as_ref().map(|d| d.denial).unwrap_or_default();
+    let blocked = blocker(v, product, rules, cx);
+    let blocker = blocked.as_ref().map(|b| &*b.why);
+    // Whatever would deny a side's order dims it (the core still decides; a click is denied with
+    // the reason): under a rule that stops entries, never the side that closes the position.
+    // Flatten and Cancel all never dim.
+    let dim = Sides {
+        buy: !enabled || blocked.as_ref().is_some_and(|b| b.buy),
+        sell: !enabled || blocked.as_ref().is_some_and(|b| b.sell),
+    };
+    // A Reverse enters too.
+    let entries_dim = dim.buy || dim.sell;
+    close_undrawn_list(v, rows, width, data.as_ref(), cx);
     let strategies_armed = data.as_ref().map_or(0, |d| d.strategies_armed);
     let reason_on_line = reason_below(enabled, blocker, strategies_armed, width);
     let flat = data
@@ -4566,7 +4744,7 @@ pub fn dom_bar<V: TradePane>(
             {
                 let (warns, text) = d.news.as_ref().expect("checked");
                 if *warns {
-                    let tail = if d.news_block.is_some() {
+                    let tail = if d.denial.why.is_some() {
                         "exits, Flatten and Cancel all still work"
                     } else {
                         ""
@@ -4616,7 +4794,7 @@ pub fn dom_bar<V: TradePane>(
 
     // 4. Rule meters (narrow: one line behind ▸, opening over what follows).
     if rows.meters {
-        panel = panel.child(meters(v, data.as_ref(), mode, narrow, t, cx));
+        panel = panel.child(meters(v, data.as_ref(), mode, width, t, cx));
     }
 
     // 5.–7. Qty and Bracket, Buy and Sell, the joins; or the bracket editor in their place.
@@ -4642,10 +4820,10 @@ pub fn dom_bar<V: TradePane>(
             panel = panel.child(controls(v, product, width, t, cx));
         }
         if rows.buttons {
-            panel = panel.child(market_buttons(v, product, width, entries_dim, t, cx));
+            panel = panel.child(market_buttons(v, product, width, dim, t, cx));
             if rows.joins_show(width) {
-                panel = panel.child(if !entries_dim {
-                    join_buttons(v, product, width, t, cx)
+                panel = panel.child(if !(dim.buy && dim.sell) {
+                    join_buttons(v, product, width, dim, t, cx)
                 } else {
                     // Locked: one line says what locks entries, in the joins' place.
                     let why = match blocker.filter(|_| enabled) {
@@ -5203,15 +5381,28 @@ pub fn card_place(rooms: &[f32], items: &[(f32, u8)]) -> Vec<Option<usize>> {
     }
 }
 
+/// A rule meter's label column, and the least its bar may be.
+const METER_LABEL: f32 = 64.0;
+const METER_BAR_MIN: f32 = 32.0;
+
+/// Whether the narrow panel's limits list has room for the bars beside each label and amount:
+/// it never reaches past the pane (its words alone say each limit without them).
+fn meter_bars_fit<'a>(width: f32, texts: impl Iterator<Item = &'a str>) -> bool {
+    // The gaps, and the list's padding and edge.
+    let rest = METER_LABEL + 8.0 + METER_BAR_MIN + 8.0 + 2.0 * 8.0 + 2.0;
+    texts.map(word_w).fold(0.0, f32::max) + rest <= width - 2.0 * SIDE
+}
+
 /// The rule meters: a thin bar per limit with `used / limit`. Narrow: one line behind ▸.
 fn meters<V: TradePane>(
     v: &V,
     d: Option<&BarData>,
     mode: crate::pnl::PnlDisplay,
-    narrow: bool,
+    width: f32,
     t: &Theme,
     cx: &mut Context<V>,
 ) -> gpui::Div {
+    let narrow = is_narrow(width);
     let rules: Vec<(&'static str, Meter)> = d
         .map(|d| {
             d.rules
@@ -5220,6 +5411,7 @@ fn meters<V: TradePane>(
                 .collect()
         })
         .unwrap_or_default();
+    let bars = !narrow || meter_bars_fit(width, rules.iter().map(|(_, m)| m.text.as_str()));
     let bar_row = |label: &'static str, m: &Meter| {
         let fill = if m.hot || m.reached {
             t.warn
@@ -5234,16 +5426,16 @@ fn meters<V: TradePane>(
             .h(crate::zoom::ui(16.0))
             .child(
                 div()
-                    .w(crate::zoom::ui(64.0))
+                    .w(crate::zoom::ui(METER_LABEL))
                     .flex_shrink_0()
                     .text_color(t.text_dim)
                     .child(label),
             )
-            .child(
+            .children(bars.then(|| {
                 div()
                     .flex_1()
                     // Never squeezed away in the narrow panel's list.
-                    .min_w(crate::zoom::ui(32.0))
+                    .min_w(crate::zoom::ui(METER_BAR_MIN))
                     .h(crate::zoom::ui(4.0))
                     .rounded_full()
                     .bg(t.axis_line)
@@ -5254,8 +5446,9 @@ fn meters<V: TradePane>(
                             .bg(fill)
                             // P&L off or ticks: no fill (it would show an amount's share).
                             .w(gpui::relative(if mode.money() { m.share } else { 0.0 })),
-                    ),
-            )
+                    )
+            }))
+            .when(!bars, |d| d.justify_between())
             .child(
                 div()
                     .flex_shrink_0()
@@ -5653,18 +5846,20 @@ fn inside<V: TradePane>(v: &V) -> (Option<Price>, Option<Price>) {
 }
 
 /// Buy and Sell (mock 2): solid in the side's color, "Buy 10" over "Market · 7572.00" (the price it
-/// would hit); Sell's text to the right. While entries are locked: unfilled, dashed, "Locked".
+/// would hit); Sell's text to the right. A side that would be denied (`dim`): unfilled, dashed,
+/// "Locked".
 fn market_buttons<V: TradePane>(
     v: &V,
     product: &Product,
     width: f32,
-    dim: bool,
+    dim: Sides,
     t: &Theme,
     cx: &mut Context<V>,
 ) -> gpui::Div {
     let (bid, ask) = inside(v);
     let size = pane_size(v, cx);
     let button = |id: &'static str, buy: bool, p: Option<Price>| {
+        let dim = if buy { dim.buy } else { dim.sell };
         let price = p.map(|p| product.price.format::<32>(p));
         let text = market_text(buy, size, price.as_ref().map(|p| p.as_str()), width, dim);
         // The second line: the market and its price (small), or a size too long for the first
@@ -5740,11 +5935,13 @@ fn market_buttons<V: TradePane>(
 }
 
 /// Join bid and Join ask (mock 2): outlined in the side's color, the words and the price (bold, in
-/// the side's color) apart; prices give way first, at narrow widths ([`join_text`]).
+/// the side's color) apart; prices give way first, at narrow widths ([`join_text`]). A side that
+/// would be denied dims as its market button does (with both, the reason takes their place).
 fn join_buttons<V: TradePane>(
     v: &V,
     product: &Product,
     width: f32,
+    dim: Sides,
     t: &Theme,
     cx: &mut Context<V>,
 ) -> AnyElement {
@@ -5753,6 +5950,7 @@ fn join_buttons<V: TradePane>(
         let price = p.map(|p| product.price.format::<32>(p));
         let (words, price) = join_text(is_bid, price.as_ref().map(|p| p.as_str()), width);
         let line = if is_bid { t.up } else { t.down };
+        let dim = if is_bid { dim.buy } else { dim.sell };
         // Raised to the panel, not a state token: the price is in the side's color, AA on
         // `panel` but not on the light themes' tinted states.
         let panel = t.panel;
@@ -5770,16 +5968,21 @@ fn join_buttons<V: TradePane>(
             .rounded_md()
             .bg(t.bg)
             .border_1()
+            .when(dim, |d| d.border_dashed())
             .border_color(line)
             .cursor_pointer()
             .whitespace_nowrap()
             .overflow_hidden()
             .hover(move |s| s.bg(panel))
-            .child(div().text_color(t.text_main).child(words))
+            .child(
+                div()
+                    .text_color(if dim { t.text_dim } else { t.text_main })
+                    .child(words),
+            )
             .children(price.map(|p| {
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(line)
+                    .text_color(if dim { t.text_dim } else { line })
                     .child(p)
             }))
     };
@@ -7609,7 +7812,7 @@ mod tests {
     ) -> Option<BarData> {
         for _ in 0..1000 {
             *pt.last_bar.borrow_mut() = None;
-            let data = bar_data(t, pt, store, product, mode);
+            let data = bar_data(t, pt, store, product, 1, mode);
             if data.is_none() || pt.last_bar.borrow().is_some() {
                 return data;
             }
@@ -9001,21 +9204,49 @@ mod tests {
         assert_eq!(join_text(true, price, 100.0), ("Bid", None));
     }
 
-    /// Buy and Sell dim for anything that would deny every entry; one limited member of a group
-    /// doesn't stop the others' orders.
+    /// A list is closed once the control that opens it isn't drawn: nothing would show it, and
+    /// it would take the next press and Esc.
     #[test]
-    fn whatever_denies_every_entry_dims_buy_and_sell() {
-        for why in [
-            "feed stale 14 s",
-            "market closed",
-            "read-only",
-            "cooldown",
-            "no account",
-        ] {
-            assert!(denies_entries(Some(why)), "{why}");
+    fn a_list_goes_with_its_control() {
+        let all = PanelRows::ALL;
+        let no_meters = PanelRows {
+            meters: false,
+            ..all
+        };
+        let no_entry = PanelRows {
+            entry: false,
+            ..all
+        };
+        let narrow = NARROW_BELOW - 1.0;
+        assert!(list_drawn(PanelMenu::Limits, all, narrow, false, true));
+        assert!(
+            !list_drawn(PanelMenu::Limits, all, NARROW_BELOW, false, true),
+            "widened: the bars show in the panel"
+        );
+        assert!(!list_drawn(
+            PanelMenu::Limits,
+            no_meters,
+            narrow,
+            false,
+            true
+        ));
+        assert!(
+            !list_drawn(PanelMenu::Limits, all, narrow, false, false),
+            "no rules on the account"
+        );
+        for list in [PanelMenu::Qty, PanelMenu::Bracket] {
+            assert!(list_drawn(list, all, narrow, false, false));
+            assert!(!list_drawn(list, no_entry, narrow, false, false));
+            assert!(!list_drawn(list, all, narrow, true, false), "the editor");
         }
-        assert!(!denies_entries(None));
-        assert!(!denies_entries(Some(MEMBER_LIMITED)));
+    }
+
+    /// The narrow panel's limits list stays inside the pane: its bars go where they don't fit.
+    #[test]
+    fn the_limits_list_keeps_inside_a_narrow_pane() {
+        let texts = || ["$1,250 / $2,000", "$0 / $1,000"].into_iter();
+        assert!(meter_bars_fit(NARROW_BELOW - 1.0, texts()));
+        assert!(!meter_bars_fit(200.0, texts()));
     }
 
     /// Mock 2: BE and Reverse are dimmed while flat (Reverse also while entries are), Cancel all
@@ -9842,6 +10073,11 @@ mod exit_tests {
 
         /// The book and a print, `ms` after a Tuesday afternoon.
         fn market(t: &Trading, ms: i64) {
+            market_at(t, ms, 600_000);
+        }
+
+        /// As [`market`], trading at `ask`.
+        fn market_at(t: &Trading, ms: i64, ask: i64) {
             let start = UtcMillis::parse_iso("2026-11-10T15:00:00Z").unwrap();
             let book = |side, price| MarketInput::Book {
                 side,
@@ -9852,11 +10088,11 @@ mod exit_tests {
                 es(12),
                 vec![
                     MarketInput::BookClear,
-                    book(lines_core::Side::Bid, 599_975),
-                    book(lines_core::Side::Ask, 600_000),
+                    book(lines_core::Side::Bid, ask - 25),
+                    book(lines_core::Side::Ask, ask),
                     MarketInput::Trade {
                         time: UtcMillis(start.0 + ms),
-                        price: Price(600_000),
+                        price: Price(ask),
                         qty: Qty(1),
                     },
                 ],
@@ -9925,6 +10161,218 @@ mod exit_tests {
                 let t = Trading::try_global(cx).unwrap();
                 t.settle();
                 market(t, ms);
+            });
+        }
+
+        /// The market a point lower: what is long loses.
+        fn drop_a_point(cx: &TestAppContext) {
+            cx.read(|cx| market_at(Trading::try_global(cx).unwrap(), 1_500, 599_900));
+        }
+
+        /// Put `account` under a daily loss guardrail its loss has already reached.
+        fn lock(account: &str, cx: &TestAppContext) {
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                let id = t.submit(
+                    Source::Dom,
+                    Instant::now(),
+                    TradeCommand::SetGuardrails {
+                        account: AccountId::new(account),
+                        guardrails: lines_trading::Guardrails {
+                            max_daily_loss: Some(1),
+                            ..Default::default()
+                        },
+                    },
+                );
+                t.settle();
+                assert!(t.cache.read().result(id).unwrap().is_ok());
+            });
+        }
+
+        /// Send an order as the core's checks see it: whether it was taken.
+        fn taken(
+            account: &str,
+            side: Side,
+            qty: i64,
+            limit: Option<i64>,
+            cx: &TestAppContext,
+        ) -> bool {
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                let id = t.submit(
+                    Source::Dom,
+                    Instant::now(),
+                    TradeCommand::PlaceOrder(lines_trading::OrderSpec {
+                        account: AccountId::new(account),
+                        contract: es(12),
+                        side,
+                        qty: Qty(qty),
+                        kind: match limit {
+                            Some(p) => lines_trading::OrderKind::Limit { price: Price(p) },
+                            None => lines_trading::OrderKind::Market,
+                        },
+                    }),
+                );
+                t.settle();
+                t.cache.read().result(id).unwrap().is_ok()
+            })
+        }
+
+        /// What the pane dims for an order of `size`, and why.
+        fn denied(
+            p: &Entity<Pane>,
+            size: i64,
+            cx: &mut TestAppContext,
+        ) -> (bool, bool, Option<String>) {
+            p.update(cx, |v, cx| set_size(v, size, cx));
+            p.read_with(cx, |v, cx| {
+                let (buy, sell) = sides_denied(v, &v.product, cx);
+                let data = gather(v, &v.product, cx).expect("the panel's data");
+                let b = blocker(v, &v.product, data.denial, cx);
+                // The panel and the chart's strip say the same.
+                assert_eq!(
+                    b.as_ref().map_or((false, false), |b| (b.buy, b.sell)),
+                    (buy, sell)
+                );
+                (buy, sell, b.map(|b| b.why.into_owned()))
+            })
+        }
+
+        /// A lockout stops entries, never what closes the position: the closing side stays
+        /// live up to what is left to close, exactly as the core takes it.
+        #[gpui::test]
+        fn a_lockout_leaves_the_closing_side_live(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            assert_eq!(denied(&p, 1, cx), (false, false, None));
+            drop_a_point(cx);
+            lock("paper", cx);
+            let locked = Some("locked".to_owned());
+            assert_eq!(denied(&p, 2, cx), (true, false, locked.clone()));
+            assert!(!taken("paper", Side::Buy, 1, Some(599_000), cx));
+            assert_eq!(
+                denied(&p, 3, cx),
+                (true, true, locked.clone()),
+                "through flat"
+            );
+            assert!(!taken("paper", Side::Sell, 3, Some(601_000), cx));
+            // A resting exit has taken one of the two.
+            assert!(taken("paper", Side::Sell, 1, Some(601_000), cx));
+            assert_eq!(denied(&p, 1, cx), (true, false, locked.clone()));
+            assert_eq!(denied(&p, 2, cx), (true, true, locked.clone()));
+            assert!(!taken("paper", Side::Sell, 2, Some(601_000), cx));
+            // Flat: nothing left to close.
+            flatten(&p, cx);
+            settle(2_000, cx);
+            settle(3_000, cx);
+            assert_eq!(position(cx), 0);
+            assert_eq!(denied(&p, 1, cx), (true, true, locked));
+        }
+
+        /// As a lockout, for a prop rule that leaves the account reducing only.
+        #[gpui::test]
+        fn reducing_only_leaves_the_closing_side_live(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                let mut rules = lines_trading::rules::presets().remove(0);
+                rules.account_size = 50_000;
+                rules.trailing_drawdown = None;
+                rules.daily_loss_limit = Some(1);
+                rules.liquidate_on_breach = false;
+                let id = t.submit(
+                    Source::Dom,
+                    Instant::now(),
+                    TradeCommand::SetRules {
+                        account: AccountId::new("paper"),
+                        rules: Some(rules),
+                    },
+                );
+                t.settle();
+                let result = t.cache.read().result(id).unwrap().clone();
+                assert!(result.is_ok(), "{result:?}");
+            });
+            drop_a_point(cx);
+            let why = Some("reducing only".to_owned());
+            assert_eq!(denied(&p, 2, cx), (true, false, why.clone()));
+            assert_eq!(denied(&p, 3, cx), (true, true, why));
+            assert!(!taken("paper", Side::Buy, 1, Some(599_000), cx));
+            assert!(taken("paper", Side::Sell, 2, Some(601_000), cx));
+        }
+
+        /// A group's buttons dim only when no member may enter, whichever member is limited:
+        /// the first one's rules never stand for the others'.
+        #[gpui::test]
+        fn a_group_dims_only_when_every_member_is_limited(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            flatten(&p, cx);
+            settle(2_000, cx);
+            settle(3_000, cx);
+            assert_eq!(position(cx), 0);
+            // The other account trades too (its fees reach its own limit).
+            assert!(taken("paper-eval", Side::Buy, 1, None, cx));
+            settle(4_000, cx);
+            assert!(taken("paper-eval", Side::Sell, 1, None, cx));
+            settle(5_000, cx);
+            p.update(cx, |v, _| {
+                v.pt.group = Some((
+                    "Both".to_owned(),
+                    vec![AccountId::new("paper"), AccountId::new("paper-eval")],
+                ));
+            });
+            assert_eq!(denied(&p, 1, cx), (false, false, None));
+            lock("paper", cx);
+            assert_eq!(
+                denied(&p, 1, cx),
+                (false, false, Some(MEMBER_LIMITED.to_owned()))
+            );
+            p.read_with(cx, |v, cx| {
+                let d = gather(v, &v.product, cx).expect("the panel's data");
+                let line = d.blocked.expect("the limited member, by name");
+                assert!(
+                    line.ends_with(": locked · its entries are refused"),
+                    "{line}"
+                );
+            });
+            lock("paper-eval", cx);
+            assert_eq!(
+                denied(&p, 1, cx),
+                (true, true, Some(MEMBERS_LIMITED.to_owned()))
+            );
+        }
+
+        /// An open list whose control the pane no longer draws closes itself; one still drawn
+        /// stays.
+        #[gpui::test]
+        fn an_undrawn_list_closes(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            for (width, closes) in [(NARROW_BELOW - 1.0, false), (NARROW_BELOW, true)] {
+                p.update(cx, |v, cx| {
+                    toggle_panel_menu(v, PanelMenu::Limits, cx);
+                    assert!(v.pt.menu_open());
+                    let mut d = gather(v, &v.product, cx).expect("the panel's data");
+                    d.rules = vec![("Daily loss", Money::whole(1), Money::whole(2))];
+                    close_undrawn_list(v, PanelRows::ALL, width, Some(&d), cx);
+                });
+                cx.run_until_parked();
+                p.update(cx, |v, cx| {
+                    assert_eq!(!v.pt.menu_open(), closes, "{width}");
+                    close_account_menu(v, cx);
+                });
+            }
+        }
+
+        /// A size stepped on a pane that doesn't show it is said as a notice, not a refusal.
+        #[gpui::test]
+        fn a_size_changed_unseen_is_a_notice(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            p.update(cx, |v, cx| {
+                run_key(v, TradeCmd::QtyUp, Instant::now(), cx);
+                let size = pane_size(v, cx);
+                assert_eq!(
+                    v.pt.local_flash(),
+                    Some(format!("ES order size {size}").as_str())
+                );
+                assert_eq!(v.pt.local_flash_label, "NOTICE");
             });
         }
 
