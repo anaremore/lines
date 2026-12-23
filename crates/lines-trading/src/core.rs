@@ -2678,7 +2678,7 @@ impl TradingCore {
                 if let Some((date, end)) = day {
                     acct.guard.roll_day(date);
                     acct.guard
-                        .on_fill(o.contract, before, after, realised - fee, at, end);
+                        .on_fill(o.contract, before, after, realised, fee, at, end);
                 }
                 self.events.push(Event::Order(o.clone()));
                 self.events.push(Event::Fill(FillEvent {

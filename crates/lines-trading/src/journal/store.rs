@@ -29,6 +29,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::Record;
+use crate::persist::write_whole;
 
 pub const VERSION: u32 = 2;
 
@@ -218,18 +219,6 @@ fn migrate(path: &Path, from: u32, valid: &[u8]) -> Result<()> {
         aside.display()
     );
     Ok(())
-}
-
-/// Write `bytes` to a temporary file beside `path`, sync it, then rename it over `path`: a
-/// crash leaves the old file or the new one, never part of one.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = File::create(&tmp).with_context(|| format!("write {}", tmp.display()))?;
-        f.write_all(bytes)?;
-        f.sync_data()?;
-    }
-    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
 }
 
 /// [`JournalWriter::rewrite`] on the writer's thread: returns the new file, open for appending.

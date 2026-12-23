@@ -39,8 +39,34 @@ fn entry(side: Side, qty: i64, position: i64) -> Entry {
 
 /// A round trip in `k` of one lot with P&L `pnl` (whole units), at `at`.
 fn round_trip(t: &mut GuardrailTracker, k: ContractKey, pnl: i64, at: UtcMillis) {
-    t.on_fill(k, 0, 1, -Money::whole(1), at, END);
-    t.on_fill(k, 1, 0, Money::whole(pnl + 1), at, END);
+    t.on_fill(k, 0, 1, -Money::whole(1), Money::ZERO, at, END);
+    t.on_fill(k, 1, 0, Money::whole(pnl + 1), Money::ZERO, at, END);
+}
+
+/// A reversal's fee is split between the trade it closes and the one it opens, as the journal
+/// books it: $2.50 a contract a side, buy 1, then one sell of 2 realising $6 closes a +$1
+/// winner (6 − 2.50 − 2.50), not a −$1.50 loser; the short it opens carries its $2.50 entry
+/// fee, so a buy back realising $4 is a −$1 loser (4 − 2.50 − 2.50), not +$1.50.
+#[test]
+fn a_reversals_fee_is_split_between_its_trades() {
+    let mut t = tracker(Guardrails::default());
+    let k = nq();
+    let fee = |c: i64| Money::cents(250 * c);
+    t.on_fill(k, 0, 1, Money::ZERO, fee(1), T0, END);
+    t.on_fill(k, 1, -1, Money::whole(6), fee(2), T0, END);
+    assert_eq!(t.trades, 1);
+    assert_eq!(t.streak, 0, "+$1: a winner");
+    assert!(!t.after_loss);
+    assert_eq!(t.open[0].pnl, -fee(1), "the short's entry fee");
+    t.on_fill(k, -1, 0, Money::whole(4), fee(1), T0, END);
+    assert_eq!(t.trades, 2);
+    assert_eq!(t.streak, 1, "−$1: a loser");
+    assert!(t.after_loss);
+    // An uneven split: the opening share rounds down, the remainder closes (1 of 3 opens).
+    let mut u = tracker(Guardrails::default());
+    u.on_fill(k, 0, 2, Money::ZERO, Money::ZERO, T0, END);
+    u.on_fill(k, 2, -1, Money::ZERO, Money(100), T0, END);
+    assert_eq!(u.open[0].pnl, Money(-33));
 }
 
 #[test]
@@ -48,33 +74,41 @@ fn trades_are_round_trips_with_partial_fills_and_reversals() {
     let mut t = tracker(Guardrails::default());
     let k = nq();
     // Scale in 1 + 2, out 2 + 1: one trade.
-    t.on_fill(k, 0, 1, Money::ZERO, T0, END);
-    t.on_fill(k, 1, 3, Money::ZERO, T0, END);
-    t.on_fill(k, 3, 1, Money::whole(-10), T0, END);
+    t.on_fill(k, 0, 1, Money::ZERO, Money::ZERO, T0, END);
+    t.on_fill(k, 1, 3, Money::ZERO, Money::ZERO, T0, END);
+    t.on_fill(k, 3, 1, Money::whole(-10), Money::ZERO, T0, END);
     assert_eq!(t.trades, 0, "still open");
-    t.on_fill(k, 1, 0, Money::whole(4), T0, END);
+    t.on_fill(k, 1, 0, Money::whole(4), Money::ZERO, T0, END);
     assert_eq!(t.trades, 1);
     assert_eq!(t.streak, 1, "-10 + 4: a loss");
     assert!(t.open.is_empty());
     // A reversal: long 2, one sell of 5 → short 3. Closes trade 2, opens trade 3.
-    t.on_fill(k, 0, 2, Money::ZERO, T0, END);
-    t.on_fill(k, 2, -3, Money::whole(50), T0, END);
+    t.on_fill(k, 0, 2, Money::ZERO, Money::ZERO, T0, END);
+    t.on_fill(k, 2, -3, Money::whole(50), Money::ZERO, T0, END);
     assert_eq!(t.trades, 2);
     assert_eq!(t.streak, 0, "a winner resets the streak");
     assert_eq!(t.open.len(), 1);
-    t.on_fill(k, -3, 0, Money::whole(-5), T0, END);
+    t.on_fill(k, -3, 0, Money::whole(-5), Money::ZERO, T0, END);
     assert_eq!(t.trades, 3);
     assert_eq!(t.streak, 1);
     // Two contracts at once: separate round trips.
-    t.on_fill(k, 0, 1, Money::ZERO, T0, END);
-    t.on_fill(es(), 0, -1, Money::ZERO, T0, END);
-    t.on_fill(k, 1, 0, Money::whole(1), T0, END);
+    t.on_fill(k, 0, 1, Money::ZERO, Money::ZERO, T0, END);
+    t.on_fill(es(), 0, -1, Money::ZERO, Money::ZERO, T0, END);
+    t.on_fill(k, 1, 0, Money::whole(1), Money::ZERO, T0, END);
     assert_eq!(t.trades, 4);
     assert_eq!(t.open.len(), 1, "ES still open");
     // Fees count against the trade: a scratch trade that paid fees is a loss.
     let mut f = tracker(Guardrails::default());
-    f.on_fill(k, 0, 1, -Money::whole(2), T0, END);
-    f.on_fill(k, 1, 0, Money::whole(2) - Money::whole(2), T0, END);
+    f.on_fill(k, 0, 1, -Money::whole(2), Money::ZERO, T0, END);
+    f.on_fill(
+        k,
+        1,
+        0,
+        Money::whole(2) - Money::whole(2),
+        Money::ZERO,
+        T0,
+        END,
+    );
     assert_eq!(f.streak, 1);
 }
 
@@ -106,7 +140,7 @@ fn a_reversal_needs_room_for_two_trades() {
     });
     round_trip(&mut t, nq(), 10, T0);
     // Long 1 (trade 2 in progress): selling 2 would finish trade 2 and open trade 3.
-    t.on_fill(nq(), 0, 1, Money::ZERO, T0, END);
+    t.on_fill(nq(), 0, 1, Money::ZERO, Money::ZERO, T0, END);
     let e = t.check(T0, &entry(Side::Sell, 2, 1)).unwrap_err();
     assert!(e.starts_with("Max trades: 1 of 2"), "{e}");
     // Closing it is an exit; adding is part of the trade in progress.
@@ -356,7 +390,7 @@ fn tracker_round_trips_through_json() {
         ..Default::default()
     });
     t.request(Guardrails::default());
-    t.on_fill(es(), 0, 2, Money::ZERO, T0, END);
+    t.on_fill(es(), 0, 2, Money::ZERO, Money::ZERO, T0, END);
     round_trip(&mut t, nq(), -1, T0);
     assert_eq!(t.state(), GuardState::Cooldown);
     let json = serde_json::to_string(&t).unwrap();
@@ -459,11 +493,11 @@ fn a_streak_reached_again_extends_its_cooldown() {
         ..Default::default()
     });
     // NQ held into the cooldown ES's loss starts.
-    t.on_fill(nq(), 0, 1, Money::ZERO, T0, END);
+    t.on_fill(nq(), 0, 1, Money::ZERO, Money::ZERO, T0, END);
     round_trip(&mut t, es(), -5, T0);
     assert_eq!(t.lock.as_ref().unwrap().until, UtcMillis(T0.0 + 15 * MIN));
     let later = UtcMillis(T0.0 + 5 * MIN);
-    t.on_fill(nq(), 1, 0, -Money::whole(3), later, END);
+    t.on_fill(nq(), 1, 0, -Money::whole(3), Money::ZERO, later, END);
     assert_eq!(
         t.lock.as_ref().unwrap().until,
         UtcMillis(later.0 + 15 * MIN),

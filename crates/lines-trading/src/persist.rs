@@ -258,15 +258,27 @@ pub fn load(path: &Path) -> Result<Option<TradingFile>> {
         .with_context(|| format!("{} doesn't match the trading file format", path.display()))
 }
 
-/// Write atomically (temporary file, then rename over the old one).
+/// Write `bytes` to a temporary file beside `path`, sync it, then rename it over `path`: a
+/// crash or power loss leaves the old file or the new one, never part of one (without the
+/// sync, the rename can reach the disk before the data).
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("write {}", tmp.display()))?;
+        f.write_all(bytes)?;
+        f.sync_data()?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+}
+
+/// Write atomically ([`write_whole`]: a synced temporary file renamed over the old one).
 pub fn save(path: &Path, file: &TradingFile) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(file)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    write_whole(path, &serde_json::to_vec_pretty(file)?)
 }
 
 /// Keep `path` as it is now beside it, dated in UTC: `paper/mock.json` becomes
@@ -352,15 +364,12 @@ pub fn load_guards(path: &Path) -> Result<Option<GuardFile>> {
         .with_context(|| format!("{} doesn't match the guardrails format", path.display()))
 }
 
-/// Write atomically (temporary file, then rename over the old one).
+/// Write atomically ([`write_whole`]).
 pub fn save_guards(path: &Path, file: &GuardFile) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(file)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    write_whole(path, &serde_json::to_vec_pretty(file)?)
 }
 
 #[cfg(test)]
