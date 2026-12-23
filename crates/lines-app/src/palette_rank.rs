@@ -102,20 +102,20 @@ fn key(c: Command) -> String {
 }
 
 /// Whether `query` names `label`, not just letters scattered through it: each typed word is a
-/// part of it ("alend" in "Economic calendar") or the starts of its words in order ("nt" and
+/// part of it ("alend" in "Economic calendar") or the starts of neighboring words ("nt" and
 /// "newt" for "New tab"). An empty query names every label.
 fn names(query: &str, label: &str) -> bool {
-    /// `q` is made of the starts of some of `words`, in order.
+    /// `q` is made of the starts of the first of `words`, one after another.
     fn starts(q: &str, words: &[&str]) -> bool {
+        let mut end = 0;
         q.is_empty()
-            || words.iter().enumerate().any(|(i, w)| {
-                let mut end = 0;
+            || words.first().is_some_and(|w| {
                 q.chars()
                     .zip(w.chars())
                     .take_while(|(a, b)| a == b)
                     .any(|(a, _)| {
                         end += a.len_utf8();
-                        starts(&q[end..], &words[i + 1..])
+                        starts(&q[end..], &words[1..])
                     })
             })
     }
@@ -127,7 +127,7 @@ fn names(query: &str, label: &str) -> bool {
     query
         .to_lowercase()
         .split_whitespace()
-        .all(|q| label.contains(q) || starts(q, &words))
+        .all(|q| label.contains(q) || (0..words.len()).any(|i| starts(q, &words[i..])))
 }
 
 /// The palette's list for `query`: the matching commands (every one for an empty query), those
@@ -145,9 +145,10 @@ pub fn rank(
         .into_iter()
         .enumerate()
         .filter_map(|(i, s)| {
+            let s = s?;
             let uses =
                 Some(history.uses_of(items[i])).filter(|n| *n > 0 && names(query, &labels[i]));
-            s.map(|s| (i, uses.unwrap_or(0), s))
+            Some((i, uses.unwrap_or(0), s))
         })
         .collect();
     // Used first (more uses first), then by score; ties in the palette's order.
@@ -286,7 +287,7 @@ mod tests {
         assert_eq!(ranked("dom", &h), base);
     }
 
-    /// What counts as naming a command: a part of its name or its words' starts in order, per
+    /// What counts as naming a command: a part of its name or its neighboring words' starts, per
     /// typed word, in any case.
     #[test]
     fn a_query_names_a_part_or_the_words_starts() {
@@ -299,7 +300,11 @@ mod tests {
         assert!(!names("dom", "Economic calendar: upcoming releases"));
         // The first word that fits isn't the only one tried.
         assert!(names("stb", "Show Stop buttons"));
-        assert!(names("éc", "Été: Éco"));
+        assert!(names("étéc", "Été: Éco"));
+        // Neighboring words only: a long label has some word for any letter.
+        let long = "Chart: tick, volume, range and seconds bars";
+        assert!(!names("tab", long) && names("tv", long));
+        assert!(!names("sell", "Settings: Daily loss limit…"));
     }
 
     /// The same query and history always give the same list (nothing moves under the
