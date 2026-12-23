@@ -9,8 +9,8 @@
 //! - **Rules** ([`refusal`]): any command that trades (`Command::Trade`, every strategy key)
 //!   keeps Ctrl+Shift or Ctrl+Alt; Flatten, Cancel all and Stop all strategies always keep a
 //!   key; bare letters, digits and characters (pane typing), Esc, Enter, Space, Tab, bare arrows
-//!   and Home, the Alt+arrows and Ctrl+1–9 patterns, the OS key and the panes' own keys (Ctrl+K,
-//!   Ctrl+D, Alt+M, Alt+V/R/B/G) are refused, each with its reason. The replay's plain keys
+//!   and Home, the Alt+arrows and Ctrl+1–9 patterns, the OS key and the panes' own keys (Ctrl+D,
+//!   Alt+M, Alt+V/R/B/G) are refused, each with its reason. The replay's plain keys
 //!   (Space, ← →, [ ]) are fixed: shown, never moved or removed.
 //! - **Never twice:** a key is on one command; taking one another command has offers Replace
 //!   ([`Keymap::check`] → [`Check::Conflict`]), which moves it.
@@ -310,10 +310,10 @@ pub fn refusal(c: Command, k: &Combo) -> Option<String> {
     {
         return Some(format!("{}: Ctrl+1–9 go to tabs", name()));
     }
-    let pane_local = (k.ctrl && !k.alt && !k.shift && matches!(key, "k" | "d"))
+    let pane_local = (k.ctrl && !k.alt && !k.shift && key == "d")
         || (k.alt && !k.ctrl && !k.shift && matches!(key, "m" | "v" | "r" | "b" | "g"));
     if pane_local {
-        return Some(format!("{}: a pane uses it (picker, DOM, profile)", name()));
+        return Some(format!("{}: a pane uses it (DOM, profile)", name()));
     }
     if trades(c) && !(k.ctrl && (k.shift || k.alt)) {
         let need = if MAC {
@@ -729,7 +729,7 @@ mod tests {
         let c = Command::NewTab;
         for bad in [
             "a", "shift+a", "7", "escape", "enter", "space", "tab", "home", "left", "-",
-            "alt+left", "ctrl+1", "ctrl+9", "ctrl+k", "ctrl+d", "alt+m", "alt+v",
+            "alt+left", "ctrl+1", "ctrl+9", "ctrl+d", "alt+m", "alt+v",
         ] {
             assert!(refusal(c, &k(bad)).is_some(), "{bad}");
         }

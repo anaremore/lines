@@ -344,6 +344,29 @@ impl PaneHandle {
         each!(self, e => e.update(cx, |p, cx| p.set_feed(feed, cx)))
     }
 
+    /// Opens the symbol picker of a market pane, its keys with it; `false` in a pane without one.
+    pub(crate) fn change_symbol(&self, window: &mut Window, cx: &mut App) -> bool {
+        match self {
+            PaneHandle::Chart(e) => e.update(cx, |v, cx| v.change_symbol(cx)),
+            PaneHandle::Dom(e) => e.update(cx, |v, cx| v.change_symbol(cx)),
+            PaneHandle::Tape(e) => e.update(cx, |v, cx| v.change_symbol(cx)),
+            PaneHandle::Chain(e) => e.update(cx, |v, cx| v.change_symbol(cx)),
+            _ => return false,
+        }
+        self.focus(window, cx);
+        true
+    }
+
+    pub(crate) fn picker_open(&self, cx: &App) -> bool {
+        match self {
+            PaneHandle::Chart(e) => e.read(cx).picker_open(),
+            PaneHandle::Dom(e) => e.read(cx).picker_open(),
+            PaneHandle::Tape(e) => e.read(cx).picker_open(),
+            PaneHandle::Chain(e) => e.read(cx).picker_open(),
+            _ => false,
+        }
+    }
+
     /// Taking typed text now (symbol search, a note, a timeframe being typed).
     pub(crate) fn takes_text(&self, cx: &App) -> bool {
         if let PaneHandle::Chain(c) = self
@@ -1675,6 +1698,57 @@ impl WindowView {
 
     // ---- commands -------------------------------------------------------------------------
 
+    /// A switch in the open menu: it runs, and the menu stays open on rows read again (after
+    /// whatever the command put off until this window is free). A command that opened something
+    /// of its own keeps the window.
+    fn run_switch(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.menu.take();
+        self.run(cmd, window, cx);
+        if self.menu.is_some() || self.prompt.is_some() || self.tabs.is_empty() {
+            return;
+        }
+        self.menu = menu;
+        let me = cx.entity();
+        cx.defer(move |cx| me.update(cx, |v, cx| v.refresh_menu(cx)));
+    }
+
+    /// The open menu's rows as things are now (`menu::Source`); one whose pane has gone closes.
+    fn refresh_menu(&mut self, cx: &mut Context<Self>) {
+        use crate::menu::Source;
+        let Some(source) = self.menu.as_ref().map(|m| m.source.clone()) else {
+            return;
+        };
+        let items = match source {
+            Source::Fixed => return,
+            Source::Pane(id) => {
+                let focused = self.tabs.get(self.active).map(|t| t.focused);
+                let h = self.tab().focused_handle().cloned();
+                h.filter(|_| focused == Some(id))
+                    .map(|h| crate::pane_menu::items(&self.focused_menu_state(&h, None, cx)))
+            }
+            Source::Tab => Some(self.tab_menu_items(cx)),
+            Source::Columns(id) => self
+                .tabs
+                .iter()
+                .find_map(|t| t.handle(id))
+                .and_then(|h| column_items(h, cx)),
+            Source::Footer(folded) => Some(footer_menu_items(folded, cx)),
+            Source::Object(o) => {
+                let h = self.tab().focused_handle().cloned();
+                Some(crate::pane_menu::object_items(&object_now(
+                    o,
+                    h.as_ref(),
+                    cx,
+                )))
+            }
+        };
+        match (items, self.menu.as_mut()) {
+            (Some(items), Some(menu)) => menu.set_items(items),
+            _ => self.menu = None,
+        }
+        cx.notify();
+    }
+
     fn run(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         if self.tabs.is_empty() {
@@ -1685,6 +1759,15 @@ impl WindowView {
             Command::Split(axis) => self.split(axis, window, cx),
             Command::ClosePane => self.close_pane(window, cx),
             Command::SetKind(kind) => self.set_kind(kind, window, cx),
+            Command::ChangeSymbol => {
+                let h = self.tab().focused_handle().cloned();
+                if !h.is_some_and(|h| h.change_symbol(window, cx)) {
+                    self.refuse(
+                        "Change symbol acts on a chart, DOM, time & sales or option chain: focus one first",
+                        cx,
+                    );
+                }
+            }
             Command::CycleLink => {
                 let h = self.tab().focused_handle().cloned();
                 if let Some(h) = h {
@@ -2141,7 +2224,7 @@ impl WindowView {
                 dom.update(cx, |v, cx| v.set_vap_window(w, cx));
                 cx.notify();
             }
-            Command::DomTrail | Command::DomTrailHalfLife => {
+            Command::DomTrail | Command::DomTrailHalfLife | Command::DomTrailFor(_) => {
                 let Some(PaneHandle::Dom(dom)) = self.tab().focused_handle().cloned() else {
                     self.refuse("the price trail is on a DOM: focus one first", cx);
                     return;
@@ -2153,6 +2236,8 @@ impl WindowView {
                         cx,
                     );
                     cx.notify();
+                } else if let Command::DomTrailFor(ms) = cmd {
+                    dom.update(cx, |v, cx| v.set_trail_half_life(ms, cx));
                 } else {
                     dom.update(cx, |v, cx| v.toggle_trail(cx));
                 }
@@ -2996,10 +3081,7 @@ impl WindowView {
             _ => None,
         };
         if let Some(o) = object {
-            self.show_menu(
-                Menu::new(at, crate::pane_menu::object_items(&o)).unselected(),
-                cx,
-            );
+            self.show_menu(object_menu(at, o), cx);
             return;
         }
         // The right click's price is taken by this menu: no later one offers orders at it.
@@ -3007,6 +3089,19 @@ impl WindowView {
             PaneHandle::Chart(chart) => chart.update(cx, |c, _| c.take_menu_price()),
             _ => None,
         };
+        let id = self.tab().focused;
+        let m = self.focused_menu_state(&h, price, cx);
+        self.show_menu(pane_menu(at, id, crate::pane_menu::items(&m), &m), cx);
+    }
+
+    /// The focused pane's (`h`'s) state, as its menu shows it; `price`: the right click's, for
+    /// its order section.
+    fn focused_menu_state(
+        &self,
+        h: &PaneHandle,
+        price: Option<lines_core::Price>,
+        cx: &mut Context<Self>,
+    ) -> crate::pane_menu::PaneMenu {
         let link = h.link(cx);
         let tab = self.tab();
         let facts = TabFacts {
@@ -3014,26 +3109,85 @@ impl WindowView {
             hidden: !tab.in_state(PaneState::is_hidden).is_empty(),
             detached: !tab.in_state(|s| s == PaneState::Detached).is_empty(),
         };
-        let m = pane_menu_state(
-            &h,
+        pane_menu_state(
+            h,
             link,
             &facts,
             tab.focused,
             Some((self.window_id, &self.tabs)),
             price,
             cx,
-        );
-        let items = crate::pane_menu::items(&m);
-        // A menu that can place an order opens with nothing highlighted (design.md §6 rule 5):
-        // a stray Enter never sends one.
-        let menu = Menu::new(at, items);
-        let menu = if crate::pane_menu::places_orders(&menu.items) {
-            menu.unselected()
-        } else {
-            menu
-        };
-        self.show_menu(menu, cx);
+        )
     }
+}
+
+/// Pane `id`'s menu with `items`, `m`'s rows. One that can place an order opens with nothing
+/// highlighted (design.md §6 rule 5): a stray Enter never sends one. Its order section stays as
+/// the right click offered it while a switch changes the rest.
+pub(crate) fn pane_menu(
+    at: Point<Pixels>,
+    id: PaneId,
+    items: Vec<crate::menu::MenuItem>,
+    m: &crate::pane_menu::PaneMenu,
+) -> Menu {
+    let orders = m.chart.as_ref().and_then(|c| c.orders.as_ref());
+    let mut menu = Menu::new(at, items).from(crate::menu::Source::Pane(id));
+    menu.kept = orders.map_or(0, |o| crate::pane_menu::order_items(o).len());
+    if crate::pane_menu::places_orders(&menu.items) {
+        menu.unselected()
+    } else {
+        menu
+    }
+}
+
+/// An object's menu.
+pub(crate) fn object_menu(at: Point<Pixels>, o: crate::pane_menu::MenuObject) -> Menu {
+    Menu::new(at, crate::pane_menu::object_items(&o))
+        .unselected()
+        .from(crate::menu::Source::Object(o))
+}
+
+/// A menu's object as it is now, after a switch in the menu ran: `h` is its pane.
+pub(crate) fn object_now(
+    o: crate::pane_menu::MenuObject,
+    h: Option<&PaneHandle>,
+    cx: &App,
+) -> crate::pane_menu::MenuObject {
+    use crate::pane_menu::MenuObject;
+    match (o, h) {
+        (MenuObject::Measure { .. }, _) => {
+            let s = crate::picker_view::settings(cx);
+            MenuObject::Measure {
+                show: s.measure,
+                pnl: s.pnl_display,
+            }
+        }
+        (o @ MenuObject::Study { .. }, Some(PaneHandle::Chart(c))) => {
+            c.read(cx).menu_study_object().unwrap_or(o)
+        }
+        (o, _) => o,
+    }
+}
+
+/// The contract a market pane shows, as its menu names it.
+fn pane_symbol(h: &PaneHandle, cx: &App) -> Option<String> {
+    if !matches!(
+        h.kind(),
+        PaneKind::Chart | PaneKind::Dom | PaneKind::Tape | PaneKind::Chain
+    ) {
+        return None;
+    }
+    let feed = h.feed(cx);
+    if let Some(u) = &feed.unavailable {
+        return Some(u.symbol.to_string());
+    }
+    // Busy this instant: the row without its value.
+    Some(feed.store().try_read().map_or_else(String::new, |d| {
+        match d.contract_label().filter(|_| h.kind() != PaneKind::Chain) {
+            Some(c) => c.to_string(),
+            None => d.product.symbol.to_owned(),
+        }
+    }))
 }
 
 /// What a pane's menu reads from its tab.
@@ -3140,6 +3294,8 @@ fn pane_menu_state(
     };
     PaneMenu {
         kind,
+        symbol: pane_symbol(h, cx),
+        columns: hideable_columns(h, cx),
         link,
         chart,
         dom,
@@ -3179,11 +3335,17 @@ impl WindowView {
         else {
             return;
         };
-        self.show_menu(Menu::new(at, items), cx);
+        let source = crate::menu::Source::Columns(id);
+        self.show_menu(Menu::new(at, items).from(source), cx);
     }
 
     /// A tab's menu (`pane_menu::tab_items`): tab, layout and workspace actions.
     fn open_tab_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let items = self.tab_menu_items(cx);
+        self.show_menu(Menu::new(at, items).from(crate::menu::Source::Tab), cx);
+    }
+
+    fn tab_menu_items(&self, cx: &Context<Self>) -> Vec<crate::menu::MenuItem> {
         let ws = cx.global::<Workspace>();
         let others = self
             .tabs
@@ -3201,19 +3363,22 @@ impl WindowView {
             perf_stats: ws.show_perf_stats,
             latency_hud: ws.show_latency_hud,
         };
-        self.show_menu(Menu::new(at, crate::pane_menu::tab_items(&m)), cx);
+        crate::pane_menu::tab_items(&m)
     }
 
     fn menu_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
-        match menu.key(ev.keystroke.key.as_str()) {
+        match menu.press(&ev.keystroke) {
             MenuKey::Close => self.menu = None,
             MenuKey::Run(cmd) => {
                 self.menu = None;
                 self.run(cmd, window, cx);
             }
+            // A held key never flips a switch again and again.
+            MenuKey::Switch(_) if ev.is_held => {}
+            MenuKey::Switch(cmd) => self.run_switch(cmd, window, cx),
             MenuKey::Moved | MenuKey::Ignored => {}
         }
         cx.notify();
@@ -3487,10 +3652,8 @@ impl WindowView {
             }
             Some(Prompt::List { kind, selected }) => {
                 let n = list_items(*kind, list_now, cx).len().max(1);
-                match key {
-                    "down" => *selected = (*selected + 1) % n,
-                    "up" => *selected = (*selected + n - 1) % n,
-                    _ => {}
+                if let Some(to) = crate::drop_list::walk(key, *selected, n) {
+                    *selected = to;
                 }
             }
             Some(Prompt::Replays {
@@ -3506,8 +3669,10 @@ impl WindowView {
                 if !typed {
                     let n = (shown.len() + usize::from(*download)).max(1);
                     match key {
-                        "down" => *selected = (*selected + 1) % n,
-                        "up" => *selected = (*selected + n - 1) % n,
+                        "down" | "up" | "pagedown" | "pageup" => {
+                            *selected =
+                                crate::drop_list::walk(key, *selected, n).unwrap_or(*selected);
+                        }
                         "backspace" => {
                             query.pop();
                         }
@@ -3528,11 +3693,11 @@ impl WindowView {
             }
             Some(Prompt::Open {
                 items, selected, ..
-            }) => match key {
-                "down" => *selected = (*selected + 1) % items.len().max(1),
-                "up" => *selected = (*selected + items.len().max(1) - 1) % items.len().max(1),
-                _ => {}
-            },
+            }) => {
+                if let Some(to) = crate::drop_list::walk(key, *selected, items.len()) {
+                    *selected = to;
+                }
+            }
             Some(Prompt::GoTo { text, error }) => {
                 if crate::field_clip::edit_key(k, text, MAX_GO_TO, |_| true, cx) == Edited::Changed
                 {
@@ -3587,6 +3752,15 @@ impl WindowView {
                         shown.len(),
                         true,
                     ),
+                    // A page of the rows; from a ticket's card, to the first.
+                    "pagedown" | "pageup" => {
+                        if std::mem::take(ticket_focused) {
+                            *selected = 0;
+                        } else {
+                            *selected =
+                                crate::drop_list::walk(key, *selected, shown.len()).unwrap_or(0);
+                        }
+                    }
                     "backspace" => {
                         query.pop();
                         recall.edited();
@@ -4437,7 +4611,16 @@ impl WindowView {
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.update_hover(ev.position, window, cx);
         if let Some(drag) = self.pane_drag.as_mut() {
-            if ev.pressed_button != Some(MouseButton::Left) {
+            // Released unseen, or the press was the symbol chip's: it opened the picker, and
+            // carries no pane away.
+            let id = drag.id;
+            let picking = !drag.active
+                && self
+                    .tabs
+                    .iter()
+                    .find_map(|t| t.handle(id))
+                    .is_some_and(|h| h.picker_open(cx));
+            if ev.pressed_button != Some(MouseButton::Left) || picking {
                 self.pane_drag = None;
                 cx.notify();
                 return;
@@ -4923,26 +5106,10 @@ impl WindowView {
         folded: Option<Vec<(String, Option<Command>)>>,
         cx: &mut Context<Self>,
     ) {
-        use crate::footer::LinkKind;
-        use crate::menu::MenuItem;
-        let mut items = Vec::new();
-        for (text, cmd) in folded.unwrap_or_default() {
-            items.push(match cmd {
-                Some(cmd) => MenuItem::named(&text, cmd, false),
-                None => MenuItem::header(&text),
-            });
-        }
-        if !items.is_empty() {
-            items.push(MenuItem::sep());
-        }
-        items.push(MenuItem::header("Show in footer"));
-        let hidden = cx.global::<Workspace>().hidden_links.clone();
-        for kind in LinkKind::ALL {
-            let mut row = MenuItem::of(Command::FooterLink(kind), !hidden.contains(&kind));
-            row.toggle = true;
-            items.push(row);
-        }
-        self.show_menu(Menu::new(at, items), cx);
+        let folded = folded.unwrap_or_default();
+        let items = footer_menu_items(folded.clone(), cx);
+        let source = crate::menu::Source::Footer(folded);
+        self.show_menu(Menu::new(at, items).from(source), cx);
     }
 
     /// Screenshots: open a prompt (`--prompt`, `docs/architecture.md`).
@@ -5069,10 +5236,7 @@ impl WindowView {
             let o = chart
                 .update(cx, |c, _| c.study_menu_object(spec))
                 .unwrap_or_else(|e| shot_menu_failed(&e));
-            self.show_menu(
-                Menu::new(at, crate::pane_menu::object_items(&o)).unselected(),
-                cx,
-            );
+            self.show_menu(object_menu(at, o), cx);
             return true;
         }
         if m.order
@@ -5085,10 +5249,7 @@ impl WindowView {
             let Some(o) = p.read(cx).first_order_object() else {
                 return false;
             };
-            self.show_menu(
-                Menu::new(at, crate::pane_menu::object_items(&o)).unselected(),
-                cx,
-            );
+            self.show_menu(object_menu(at, o), cx);
         } else if m.order {
             let Some(PaneHandle::Chart(chart)) = self.tab().focused_handle().cloned() else {
                 shot_menu_failed("`order` needs a focused chart or positions pane");
@@ -5097,10 +5258,7 @@ impl WindowView {
             let Some(o) = chart.read(cx).first_order_object(mode) else {
                 return false;
             };
-            self.show_menu(
-                Menu::new(at, crate::pane_menu::object_items(&o)).unselected(),
-                cx,
-            );
+            self.show_menu(object_menu(at, o), cx);
         } else if m.measure {
             let Some(PaneHandle::Chart(chart)) = self.tab().focused_handle().cloned() else {
                 shot_menu_failed("`measure` needs a focused chart");
@@ -5113,10 +5271,7 @@ impl WindowView {
                 show: s.measure,
                 pnl: s.pnl_display,
             };
-            self.show_menu(
-                Menu::new(at, crate::pane_menu::object_items(&o)).unselected(),
-                cx,
-            );
+            self.show_menu(object_menu(at, o), cx);
         } else if m.tab {
             self.open_tab_menu(at, cx);
         } else {
@@ -5373,8 +5528,11 @@ impl WindowView {
         Some(menu.render(
             &self.theme,
             window.viewport_size(),
-            |this: &mut Self| &mut this.menu,
-            |this, cmd, window, cx| this.run(cmd, window, cx),
+            crate::menu::Hooks {
+                slot: |this: &mut Self| &mut this.menu,
+                run: |this, cmd, window, cx| this.run(cmd, window, cx),
+                switch: |this, cmd, window, cx| this.run_switch(cmd, window, cx),
+            },
             cx,
         ))
     }
@@ -6502,25 +6660,43 @@ pub(crate) fn dom_switches(cx: &App, own: Option<(gpui::WindowId, &[Tab])>) -> V
 /// column always shown), then fit and reset. Their `Command::Columns` acts on the pane that
 /// opened it.
 pub(crate) fn column_items(h: &PaneHandle, cx: &App) -> Option<Vec<MenuItem>> {
+    hideable_columns(h, cx).map(|c| crate::pane_menu::column_rows(&c))
+}
+
+/// A table's columns that can be hidden: name, column, shown (`None`: the pane has no table).
+fn hideable_columns(
+    h: &PaneHandle,
+    cx: &App,
+) -> Option<Vec<(String, crate::pane_columns::Column, bool)>> {
     let cols = h.columns(cx)?;
-    let mut items = Vec::new();
-    for i in 0..cols.set.len() {
-        let Some(col) = cols.column(i) else { continue };
-        let label = if cols.specs()[i].hideable {
-            cols.label(i).to_owned()
-        } else {
-            format!("{} (always shown)", cols.label(i))
-        };
-        items.push(MenuItem::named(
-            &label,
-            Command::Columns(ColumnCmd::Toggle(col)),
-            cols.set.is_shown(i),
-        ));
+    let mut out = Vec::new();
+    for i in (0..cols.set.len()).filter(|&i| cols.specs()[i].hideable) {
+        if let Some(c) = cols.column(i) {
+            out.push((cols.label(i).to_owned(), c, cols.set.is_shown(i)));
+        }
     }
-    items.push(MenuItem::sep());
-    items.push(MenuItem::of(Command::Columns(ColumnCmd::AutoFitAll), false));
-    items.push(MenuItem::of(Command::Columns(ColumnCmd::Reset), false));
-    Some(items)
+    Some(out)
+}
+
+/// The footer menu's rows: the folded links, then a switch per link kind.
+fn footer_menu_items(folded: Vec<(String, Option<Command>)>, cx: &App) -> Vec<MenuItem> {
+    use crate::footer::LinkKind;
+    let mut items = Vec::new();
+    for (text, cmd) in folded {
+        items.push(match cmd {
+            Some(cmd) => MenuItem::named(&text, cmd, false),
+            None => MenuItem::header(&text),
+        });
+    }
+    if !items.is_empty() {
+        items.push(MenuItem::sep());
+    }
+    items.push(MenuItem::header("Show in footer"));
+    let hidden = &cx.global::<Workspace>().hidden_links;
+    for kind in LinkKind::ALL {
+        items.push(MenuItem::of(Command::FooterLink(kind), !hidden.contains(&kind)).switch());
+    }
+    items
 }
 
 /// Every pane that trades on an account, in every window (`own`: the window being updated, with
@@ -6926,7 +7102,7 @@ pub(crate) fn clear_reports(cx: &mut App) {
 /// Write the journal's closed trades as CSV to `<journal>/export-<time>.csv`
 /// (`crate::data_dir::Locations`; on
 /// the journal's thread; a failure is logged) and say where.
-fn export_journal(cx: &mut App) {
+pub(crate) fn export_journal(cx: &mut App) {
     let Some(t) = crate::trading::Trading::try_global(cx) else {
         notice("trading isn't running: no journal to export".into(), cx);
         return;
@@ -7919,6 +8095,9 @@ pub(crate) fn journal_filter(
         F::Pick(key) => v.pick_filter(key, cx),
     }
 }
+
+#[cfg(all(test, feature = "screenshot"))]
+mod menu_tests;
 
 #[cfg(test)]
 mod prompt_key_tests {

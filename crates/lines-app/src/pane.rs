@@ -325,6 +325,12 @@ pub fn header_content() -> Div {
 /// Line height of a DOM or time & sales header's text at 100 % (its 12 px text).
 const SMALL_HEADER_LINE_100: f32 = 18.0;
 
+/// The line of a chip in such a header: with the chip's 1 px edges it is no taller than the
+/// header's text at any UI zoom, so the header keeps its height.
+pub fn small_chip_line() -> gpui::Pixels {
+    crate::zoom::ui(SMALL_HEADER_LINE_100 - 3.0)
+}
+
 /// A DOM or time & sales header item that shows whole or not at all: it wraps onto a hidden
 /// second line when the row is too narrow, never cut mid-word or shown as a bare "…".
 /// `end`: right-aligned (the header's right group); else it follows the item before it with
@@ -379,6 +385,62 @@ pub fn contract_text(d: &lines_feed::ChartData) -> String {
         Some(c) => c.to_string(),
         None => format!("{} (contract unknown)", d.product.symbol),
     }
+}
+
+/// What the symbol chip adds to its text in a header (100 % units), its ▾ aside.
+pub const SYMBOL_CHIP_PAD: f32 = HEADER_CHIP_PAD;
+
+/// The contract as its header chip shows it.
+pub fn symbol_words(contract: &str) -> String {
+    format!("{contract} ▾")
+}
+
+/// The contract in a market pane's header, which opens the symbol picker (the caller's press).
+/// `chip`: with its box and ▾ ([`symbol_words`]); else, where the header has no room for them,
+/// the contract alone, a button all the same.
+pub fn symbol_chip(contract: &str, chip: bool, theme: &Theme) -> gpui::Stateful<Div> {
+    use gpui::prelude::FluentBuilder as _;
+    let accent = theme.accent;
+    let text = if chip {
+        symbol_words(contract)
+    } else {
+        contract.to_owned()
+    };
+    let d = div()
+        .id("symbol")
+        .flex_shrink_0()
+        .cursor_pointer()
+        .text_color(theme.text_main)
+        .relative()
+        .when(chip, |d| {
+            d.px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.axis_line)
+                .hover(move |s| s.border_color(accent))
+        })
+        .children(if chip {
+            crate::layout_rec::on()
+                .then(|| {
+                    crate::layout_rec::bordered(
+                        lines_core::layout_lint::Kind::Chip,
+                        text.clone(),
+                        0,
+                        "",
+                        1.0,
+                    )
+                })
+                .flatten()
+        } else {
+            crate::layout_rec::text_marker(&text)
+        })
+        .child(text);
+    crate::tooltip::tip_div(
+        d,
+        "Change the symbol",
+        Some(crate::commands::Command::ChangeSymbol),
+        theme,
+    )
 }
 
 /// The link group marker for a pane header: a colour swatch plus the group's letter, so the
@@ -535,11 +597,12 @@ pub fn unavailable_body<V: Pane>(
             )
             .children(button)
             .children(connections)
-            .child(
-                div()
-                    .text_size(crate::zoom::ui(11.0))
-                    .child("Ctrl+K: choose another symbol"),
-            ),
+            .child(div().text_size(crate::zoom::ui(11.0)).child(
+                match crate::commands::hint(crate::commands::Command::ChangeSymbol) {
+                    k if k.is_empty() => "Choose another symbol from this pane's menu".into(),
+                    k => format!("{k}: choose another symbol"),
+                },
+            )),
     )
 }
 

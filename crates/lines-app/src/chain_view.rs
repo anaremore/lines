@@ -495,6 +495,9 @@ pub struct ChainView {
     pressed_row: Option<RowAct>,
     /// The account list (the header's account field) is open.
     account_list: bool,
+    /// Its row the keys are on.
+    account_lit: crate::drop_list::Lit<AccountId>,
+    account_scroll: gpui::ScrollHandle,
     /// The ticket's Qty is being typed (digits; Enter keeps it, Esc drops it).
     qty_typed: Option<String>,
     /// What wheel steps left over, for the table's scroll.
@@ -1094,6 +1097,8 @@ impl ChainView {
             pressed: None,
             pressed_row: None,
             account_list: false,
+            account_lit: Default::default(),
+            account_scroll: gpui::ScrollHandle::new(),
             qty_typed: None,
             wheel: crate::popover::WheelCarry::default(),
             action_boxes: [None; MAX_ACTION_BOXES],
@@ -1632,6 +1637,8 @@ impl ChainView {
             return self.close_account_list(cx);
         }
         self.account_list = true;
+        self.account_lit = Default::default();
+        self.account_scroll = gpui::ScrollHandle::new();
         crate::popover::opened(
             cx,
             crate::popover::Kind::Account,
@@ -1639,6 +1646,54 @@ impl ChainView {
             |v: &Self| v.account_list,
         );
         cx.notify();
+    }
+
+    /// The account list's rows in the order drawn (each one's account, name and place among the
+    /// list's children, section names counted), and the one in force.
+    fn account_rows(
+        &self,
+        cx: &gpui::App,
+    ) -> (Vec<(AccountId, String)>, Vec<usize>, Option<usize>) {
+        let (mut rows, mut places) = (Vec::new(), Vec::new());
+        if let Some(trading) = Trading::try_global(cx) {
+            let accounts = trading.accounts();
+            let mut child = 0;
+            for sec in crate::account_menu::sections(&accounts, |v| trading.venue_short(v)) {
+                child += 1;
+                for r in sec.rows {
+                    let Some(a) = accounts.get(r.index) else {
+                        continue;
+                    };
+                    rows.push((a.id.clone(), r.name));
+                    places.push(child);
+                    child += 1;
+                }
+            }
+        }
+        let now = self.trade.account.as_ref();
+        let now = now.and_then(|a| rows.iter().position(|(id, _)| id == a));
+        (rows, places, now)
+    }
+
+    fn account_list_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        use crate::drop_list::LitKey;
+        let k = &ev.keystroke;
+        let (rows, places, now) = self.account_rows(cx);
+        let ch = k.key_char.as_deref();
+        match self
+            .account_lit
+            .key(&rows, now, &k.key, ch, std::time::Instant::now())
+        {
+            LitKey::Close => self.close_account_list(cx),
+            LitKey::Pick(_) if ev.is_held => {}
+            LitKey::Pick(a) => self.set_account(Some(a), cx),
+            LitKey::Moved => {
+                if let Some(i) = self.account_lit.row(&rows, now) {
+                    self.account_scroll.scroll_to_item(places[i]);
+                }
+            }
+            LitKey::Kept => {}
+        }
     }
 
     /// Close the account list, if open (a row picked, Esc, a press outside, another popover).
@@ -2997,10 +3052,12 @@ impl ChainView {
         }
         let k = &ev.keystroke;
         let m = k.modifiers;
-        // An open account list takes Esc (it closes, and nothing else does).
-        if self.account_list && k.key == "escape" {
-            self.close_account_list(cx);
+        // An open account list takes the keys, Esc with them (it closes, and nothing else
+        // does); shortcuts go on.
+        if self.account_list && !(m.control || m.alt || m.platform) {
+            self.account_list_key(ev, cx);
             cx.stop_propagation();
+            cx.notify();
             return;
         }
         // Esc aborts a line's drag, as an order's on the DOM. Plain keys do nothing during one;
@@ -3022,12 +3079,6 @@ impl ChainView {
                 .picker
                 .key(ev, today, &crate::sources::pick(&self.feed, cx), cx);
             self.picked(outcome, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if m.control && !m.alt && k.key == "k" {
-            self.picker.open("", cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -3104,6 +3155,20 @@ impl ChainView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The symbol picker, empty (`Command::ChangeSymbol`, the header's symbol). One already
+    /// open keeps what is typed in it; none opens under a line being dragged.
+    pub fn change_symbol(&mut self, cx: &mut Context<Self>) {
+        if !self.picker.is_open() && self.line_drag.is_none() {
+            self.close_account_list(cx);
+            self.picker.open("", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_open()
     }
 
     fn picker_click(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -4699,10 +4764,12 @@ impl ChainView {
         self.expiries.clear();
         let mut shown = None;
         let mut word = None;
+        // The underlying, a chip of its own before the title.
+        let mut symbol = None;
         if let Some(title) = pane::unavailable_title(&self.feed) {
             left.push_str(&title);
         } else if let Some(d) = self.store.try_read() {
-            left.push_str(self.product.symbol);
+            symbol = Some(self.product.symbol);
             if !narrow {
                 crate::sources::write_header_tag(&mut left, &self.feed, cx);
             }
@@ -4811,7 +4878,21 @@ impl ChainView {
                         .gap_2()
                         .items_center()
                         .child(pane::market_link_chip(self.common.link, &t))
-                        .child(div().flex_shrink_0().text_color(t.text_main).child(left))
+                        .children(symbol.map(|s| {
+                            pane::symbol_chip(s, true, &t).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.change_symbol(cx);
+                                }),
+                            )
+                        }))
+                        .children((!left.trim().is_empty()).then(|| {
+                            div()
+                                .flex_shrink_0()
+                                .text_color(t.text_main)
+                                .child(left.trim().to_owned())
+                        }))
                         .children(
                             word.map(|w| div().flex_shrink_0().text_color(t.text_main).child(w)),
                         )
@@ -5034,7 +5115,12 @@ impl ChainView {
             .flex()
             .flex_col()
             .max_h(row_h * 12.0)
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.account_scroll);
+        let at = {
+            let (rows, _, now) = self.account_rows(cx);
+            self.account_lit.row(&rows, now).map(|i| rows[i].0.clone())
+        };
         for sec in &sections {
             rows = rows.child(
                 div()
@@ -5064,7 +5150,13 @@ impl ChainView {
                         .gap_2()
                         .whitespace_nowrap()
                         .cursor_pointer()
-                        .when(on, |d| d.border_l_2().border_color(t.accent))
+                        .border_l_2()
+                        .border_color(if at.as_ref() == Some(&a.id) {
+                            t.accent
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .when(at.as_ref() == Some(&a.id), |d| d.bg(t.ghost_selected))
                         .hover(move |d| d.bg(t.ghost_hover))
                         .text_color(if r.read_only { t.text_dim } else { t.text_main })
                         .child(if on {

@@ -546,8 +546,6 @@ impl TapeView {
                 .picker
                 .key(ev, today, &crate::sources::pick(&self.feed, cx), cx);
             self.picked(outcome, cx);
-        } else if m.control && !m.alt && k.key == "k" {
-            self.picker.open("", cx);
         } else if let Some(letter) = k.key_char.as_deref().filter(|c| {
             !m.control
                 && !m.alt
@@ -561,6 +559,20 @@ impl TapeView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The symbol picker, empty (`Command::ChangeSymbol`, the header's symbol). One already
+    /// open keeps what is typed in it.
+    pub fn change_symbol(&mut self, cx: &mut Context<Self>) {
+        if !self.picker.is_open() {
+            self.close_list(cx);
+            self.picker.open("", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_open()
     }
 
     fn picker_click(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -843,13 +855,14 @@ impl TapeView {
             // In 100 % units, as `text_px` and the fit's gaps are (the gutter doesn't zoom).
             let rest = pane::side_header_px(
                 true, // a market pane always shows its link marker
-                &contract,
+                &pane::symbol_words(&contract),
                 "Time & sales",
                 word,
                 self.store.stale_for().is_some(),
                 &right,
                 &tw,
             );
+            let rest = rest + pane::SYMBOL_CHIP_PAD;
             if !pane::source_tag_fits(room, rest, tg, &tw) {
                 tag = None;
             }
@@ -859,7 +872,13 @@ impl TapeView {
         // The pane's word only when it fits whole beside everything that never gives way (the
         // right-hand text goes first); else left out, with its gap.
         // The left group's least width: all of it but the pane's word, which gives way first.
-        let keep = pane::side_header_keep_px(true, &left, tag.as_deref(), word, None, stale, &tw);
+        let keep_with = |contract: &str| {
+            pane::side_header_keep_px(true, contract, tag.as_deref(), word, None, stale, &tw)
+        };
+        // The contract is a chip where its box fits beside the rest.
+        let as_chip = keep_with(&pane::symbol_words(&left)) + pane::SYMBOL_CHIP_PAD;
+        let chip = has_contract && (room <= 0.0 || as_chip <= room);
+        let keep = if chip { as_chip } else { keep_with(&left) };
         // The pane's word only when it fits whole beside all that; else left out, with its gap.
         let shows_name =
             has_contract && pane::side_header_shows_name(keep, tw("Time & sales"), room);
@@ -897,14 +916,26 @@ impl TapeView {
                                     .flex_row()
                                     .min_w_0()
                                     .items_center()
-                                    .child(
+                                    .child(if has_contract {
+                                        pane::symbol_chip(&left, chip, &t)
+                                            .line_height(pane::small_chip_line())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    v.change_symbol(cx);
+                                                }),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .flex_shrink_0()
                                             .text_color(t.text_main)
                                             .relative()
                                             .children(crate::layout_rec::text_marker(&left))
-                                            .child(left),
-                                    )
+                                            .child(left)
+                                            .into_any_element()
+                                    })
                                     .children(tag.map(|tg| {
                                         div()
                                             .flex_shrink_0()

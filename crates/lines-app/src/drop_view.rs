@@ -228,6 +228,85 @@ pub fn cap() -> f32 {
     f32::from(crate::zoom::ui(MAX_H))
 }
 
+/// An open pick-one list of a pane's header: what each row picks (as listed when it opened),
+/// the list, and its scroll.
+pub struct Picker<T> {
+    rows: Vec<T>,
+    list: DropList,
+    scroll: ScrollHandle,
+    /// The row in force.
+    now: Option<usize>,
+}
+
+/// What a key or click came to in a [`Picker`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Picked<T> {
+    Pick(T),
+    Close,
+    /// Still open.
+    Open,
+}
+
+impl<T: Clone + PartialEq> Picker<T> {
+    /// Open on the row that is `current`.
+    pub fn new(rows: Vec<(T, crate::drop_list::Entry)>, current: &T) -> Self {
+        let (rows, entries): (Vec<T>, Vec<_>) = rows.into_iter().unzip();
+        let now = rows.iter().position(|r| r == current);
+        let list = DropList::new(entries, false, false, now);
+        let scroll = ScrollHandle::new();
+        reveal(&scroll, &list, true);
+        Picker {
+            rows,
+            list,
+            scroll,
+            now,
+        }
+    }
+
+    fn came_to(&self, o: crate::drop_list::Outcome) -> Picked<T> {
+        match o {
+            crate::drop_list::Outcome::Pick(k) => self
+                .rows
+                .get(k)
+                .map_or(Picked::Close, |r| Picked::Pick(r.clone())),
+            crate::drop_list::Outcome::Close => Picked::Close,
+            _ => Picked::Open,
+        }
+    }
+
+    /// A key while it is open. A held Enter picks nothing.
+    pub fn key(&mut self, ev: &gpui::KeyDownEvent) -> Picked<T> {
+        let k = &ev.keystroke;
+        if ev.is_held && k.key == "enter" {
+            return Picked::Open;
+        }
+        let o = self
+            .list
+            .key(&k.key, k.key_char.as_deref(), std::time::Instant::now());
+        reveal(&self.scroll, &self.list, false);
+        self.came_to(o)
+    }
+
+    pub fn click(&mut self, k: usize) -> Picked<T> {
+        let o = self.list.choose(k);
+        self.came_to(o)
+    }
+
+    /// For `dropdown::dropdown_list`; `on_row`: a row clicked ([`Picker::click`]).
+    pub fn draw<V: 'static>(
+        &self,
+        id: &'static str,
+        t: &Theme,
+        cx: &Context<V>,
+        on_row: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    ) -> crate::dropdown::OpenList {
+        let layer = crate::layout_rec::POPUP;
+        let checked = |k| Some(k) == self.now;
+        let el = list(id, &self.list, &checked, layer, t, cx, on_row);
+        (el, self.scroll.clone(), cap(), t.panel)
+    }
+}
+
 /// Scroll row `k` of `l` into view (on open: a few rows above it show too, so it sits near the
 /// middle of a long list).
 pub fn reveal(scroll: &ScrollHandle, l: &DropList, opening: bool) {

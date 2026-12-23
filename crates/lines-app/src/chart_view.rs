@@ -774,6 +774,9 @@ pub struct ChartView {
     tf_anchor: Option<(UtcMillis, f64)>,
     /// The timeframe list (header chip, pane menu), while open.
     tf_menu: bool,
+    /// The timeframe list's row the keys are on (`None`: the timeframe in force).
+    tf_lit: Option<crate::tf_list::Slot>,
+    tf_scroll: gpui::ScrollHandle,
     /// A timeframe being typed (digits, then a unit), while typing.
     tf_entry: Option<String>,
     /// What the last right click was on (an order's tag, a drawing): the pane menu opened by
@@ -1185,6 +1188,8 @@ impl ChartView {
             view_time: None,
             tf_anchor: None,
             tf_menu: fixture.timeframe_menu,
+            tf_lit: None,
+            tf_scroll: gpui::ScrollHandle::new(),
             tf_entry: None,
             menu_object: None,
             menu_price: None,
@@ -1608,6 +1613,7 @@ impl ChartView {
                 }
             }
             Kind::Timeframe => {
+                self.tf_lit = None;
                 if !std::mem::take(&mut self.tf_menu) {
                     return;
                 }
@@ -2452,7 +2458,7 @@ impl ChartView {
         self.start_drag(drag);
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
         // Escape drops a price-sanity question (`cross_source`): the next press asks again.
@@ -2514,6 +2520,15 @@ impl ChartView {
             self.close_popover(Kind::OrderGroup, cx);
             self.close_popover(Kind::Timeframe, cx);
             self.close_popover(Kind::Account, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.tf_menu && self.timeframe_list_key(k, ev.is_held, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if crate::trade_bar::list_key(self, ev, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -2681,9 +2696,7 @@ impl ChartView {
             cx.notify();
             return;
         }
-        if m.control && !m.alt && k.key == "k" {
-            self.open_picker("", cx);
-        } else if k.key == "home" {
+        if k.key == "home" {
             self.vp.reset(self.series_len);
         } else if m.alt && !m.control && !m.platform && {
             let mut c = self.profile.config();
@@ -2714,6 +2727,20 @@ impl ChartView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The symbol picker, empty (`Command::ChangeSymbol`, the header's symbol). One already
+    /// open keeps what is typed in it.
+    pub fn change_symbol(&mut self, cx: &mut Context<Self>) {
+        if !self.picker.is_open() {
+            self.tf_entry = None;
+            self.open_picker("", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_open()
     }
 
     fn open_picker(&mut self, query: &str, cx: &mut Context<Self>) {
@@ -3970,6 +3997,11 @@ impl ChartView {
         let o = self.study_object(&r);
         self.menu_study = Some(r);
         Ok(o)
+    }
+
+    /// The study whose menu is open, as it is now.
+    pub fn menu_study_object(&self) -> Option<crate::pane_menu::MenuObject> {
+        self.menu_study.as_ref().map(|r| self.study_object(r))
     }
 
     /// Study `r`'s right-click menu (`crate::pane_menu::object_items`).
@@ -10541,7 +10573,7 @@ impl ChartView {
                 let _ = write!(right, "  ·  {c}");
             }
         }
-        let list = self.timeframe_list(&t, to_go, cx);
+        let list = self.timeframe_list(&t, cx);
         // What fits whole beside the hover controls' gutter (from last frame's width); the
         // rest is dropped whole, never cut: typing a timeframe and the palette still change
         // the timeframe, and the palette the account.
@@ -10551,6 +10583,14 @@ impl ChartView {
         let z = crate::zoom::get();
         let width = self.pane_width(f32::from(self.chart.size.width));
         let room = (width - pane::controls_gutter_at(crate::layout::PaneKind::Chart, width)) / z;
+        // The contract's chip: its box is no part of the fit's texts. (0 or less: not laid out
+        // yet.)
+        let room = if room > 0.0 {
+            (room - pane::SYMBOL_CHIP_PAD).max(1.0)
+        } else {
+            room
+        };
+        let contract = pane::symbol_words(&left);
         let acct = crate::trade_bar::chart_account(self, cx);
         // Header text widths as the UI font shapes them (text_sm; `fonts::ui`, as drawn).
         let font = crate::fonts::ui();
@@ -10586,7 +10626,7 @@ impl ChartView {
                 room,
                 // A market pane always shows its link marker (unlinked too).
                 true,
-                &left,
+                &contract,
                 word,
                 &chip_text,
                 acct.as_ref().map(crate::trade_bar::ChartAccount::header),
@@ -10607,7 +10647,9 @@ impl ChartView {
             let dismiss: popover::OnDismiss = Box::new(
                 cx.listener(|v, _: &MouseDownEvent, _, cx| v.close_popover(Kind::Timeframe, cx)),
             );
-            crate::dropdown::dropdown(self.timeframe_chip(&t, to_go, cx), list).on_dismiss(dismiss)
+            crate::dropdown::dropdown_list(self.timeframe_chip(&t, to_go, cx), list)
+                .lint_trigger(&chip_text)
+                .on_dismiss(dismiss)
         });
         bar().child(
             pane::header_content()
@@ -10623,14 +10665,13 @@ impl ChartView {
                         .min_w_0()
                         .children(if fit.link { chip } else { None })
                         // The contract never gives way; its description does, with "…".
-                        .child(
-                            div()
-                                .text_color(t.text_main)
-                                .flex_shrink_0()
-                                .relative()
-                                .children(crate::layout_rec::text_marker(&left))
-                                .child(left),
-                        )
+                        .child(pane::symbol_chip(&left, true, &t).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                v.change_symbol(cx);
+                            }),
+                        ))
                         .children(tag.map(|tg| {
                             div()
                                 .text_color(t.text_dim)
@@ -10789,17 +10830,76 @@ impl ChartView {
             )
     }
 
+    /// The timeframe list's row the keys are on.
+    fn timeframe_lit(&self) -> crate::tf_list::Slot {
+        self.tf_lit
+            .unwrap_or_else(|| crate::tf_list::slot_of(self.timeframe))
+    }
+
+    /// A key over the open timeframe list; `false`: not the list's (a digit types a timeframe,
+    /// a shortcut runs).
+    fn timeframe_list_key(
+        &mut self,
+        k: &gpui::Keystroke,
+        held: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let m = k.modifiers;
+        let digit = k
+            .key_char
+            .as_deref()
+            .is_some_and(|c| c.bytes().all(|b| b.is_ascii_digit()));
+        if m.control || m.alt || m.platform || digit {
+            return false;
+        }
+        if k.key == "enter" {
+            if !held {
+                self.pick_timeframe(self.timeframe_lit(), cx);
+            }
+            return true;
+        }
+        if let Some(to) = crate::tf_list::moved(self.timeframe_lit(), &k.key, k.key_char.as_deref())
+        {
+            self.tf_lit = Some(to);
+            // The rows are the list's children, "Custom…" after its divider.
+            let cols = crate::tf_list::columns();
+            let rows = cols[0].len().max(cols[1].len());
+            let row = match to {
+                crate::tf_list::Slot::Custom => rows + 1,
+                crate::tf_list::Slot::Tf(t) => cols
+                    .iter()
+                    .find_map(|c| c.iter().position(|x| *x == t))
+                    .unwrap_or(0),
+            };
+            self.tf_scroll.scroll_to_item(row);
+        }
+        true
+    }
+
+    /// A row of the timeframe list chosen: "Custom…" starts typing one.
+    fn pick_timeframe(&mut self, s: crate::tf_list::Slot, cx: &mut Context<Self>) {
+        match s {
+            crate::tf_list::Slot::Tf(tf) => self.set_timeframe(tf, cx),
+            crate::tf_list::Slot::Custom => {
+                self.close_popover(Kind::Timeframe, cx);
+                self.tf_entry = Some(String::new());
+                cx.notify();
+            }
+        }
+    }
+
     /// The timeframe list, while open: under the chip (`dropdown`).
     fn timeframe_list(
         &self,
         t: &Theme,
-        to_go: Option<u32>,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<crate::dropdown::OpenList> {
+        use crate::tf_list::Slot;
         if !self.tf_menu {
             return None;
         }
-        let (accent, lit) = (t.accent, t.ghost_selected);
+        let (accent, hover) = (t.accent, t.ghost_selected);
+        let at = self.timeframe_lit();
         let mut list = div()
             .id("timeframe-list")
             .block_mouse_except_scroll()
@@ -10811,76 +10911,80 @@ impl ChartView {
             .border_1()
             .border_color(accent)
             .rounded_sm()
-            .text_size(crate::zoom::ui(12.0))
-            .children(
-                crate::layout_rec::on()
-                    .then(|| {
-                        crate::layout_rec::bordered(
-                            lines_core::layout_lint::Kind::Popup {
-                                trigger: pane::chip_text(
-                                    self.timeframe,
-                                    self.tick_continuous(),
-                                    to_go,
-                                ),
-                            },
-                            "timeframe list",
-                            crate::layout_rec::POPUP,
-                            "",
-                            1.0,
-                        )
-                    })
-                    .flatten(),
-            );
-        // Two columns, time bars and tick bars: the list stays as short as the time column.
-        let mut columns = [
-            div().flex().flex_col().min_w(px(110.0)),
-            div().flex().flex_col().min_w(px(110.0)),
-        ];
-        for (i, tf) in Timeframe::ALL.into_iter().enumerate() {
-            let on = tf == self.timeframe;
-            // Time-based left; trade-built (tick, seconds, volume, range bars) right.
-            let col = usize::from(tf.bar_kind().is_some());
-            let name = pane::timeframe_name(tf);
-            columns[col] = std::mem::replace(&mut columns[col], div()).child(
-                div()
-                    .id(("timeframe", i as u64))
-                    .px_2()
-                    .py(px(2.0))
-                    .cursor_pointer()
-                    .text_color(t.text_main)
-                    .hover(move |s| s.bg(lit))
-                    .font_weight(if on {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .child(if on {
-                        format!("✓ {name}")
-                    } else {
-                        format!("   {name}")
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |v, _, _, cx| {
-                            cx.stop_propagation();
-                            v.set_timeframe(tf, cx);
-                        }),
-                    ),
-            );
+            .text_size(crate::zoom::ui(12.0));
+        // Two columns, time bars and trade-built bars: the list stays as short as the longer.
+        let cell = |slot: Slot, name: String, on: bool, cx: &mut Context<Self>| {
+            let i = match slot {
+                Slot::Tf(tf) => Timeframe::ALL.iter().position(|t| *t == tf).unwrap_or(0),
+                Slot::Custom => Timeframe::ALL.len(),
+            };
+            let lit = at == slot;
+            div()
+                .id(("timeframe", i as u64))
+                .px_2()
+                .py(px(2.0))
+                .border_l_2()
+                .border_color(if lit {
+                    accent
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(lit, |d| d.bg(hover))
+                .cursor_pointer()
+                .text_color(t.text_main)
+                .hover(move |s| s.bg(hover))
+                .font_weight(if on {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(if on {
+                    format!("✓ {name}")
+                } else {
+                    format!("   {name}")
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _, _, cx| {
+                        cx.stop_propagation();
+                        v.pick_timeframe(slot, cx);
+                    }),
+                )
+        };
+        let cols = crate::tf_list::columns();
+        let col_w = crate::zoom::ui(110.0);
+        for r in 0..cols[0].len().max(cols[1].len()) {
+            let mut row = div().flex().flex_row().flex_none();
+            for (c, col) in cols.iter().enumerate() {
+                let el = match col.get(r) {
+                    Some(&tf) => {
+                        let on = tf == self.timeframe;
+                        cell(Slot::Tf(tf), pane::timeframe_name(tf), on, cx).into_any_element()
+                    }
+                    None => div().into_any_element(),
+                };
+                // The left column is a fixed width; the right one is as wide as its names.
+                let side = div().flex().flex_col().flex_none();
+                row = row.child(if c == 0 {
+                    side.w(col_w).child(el)
+                } else {
+                    side.min_w(col_w).flex_grow(1.0).child(el)
+                });
+            }
+            list = list.child(row);
         }
-        let [time, ticks] = columns;
-        list = list.child(div().flex().flex_row().child(time).child(ticks));
-        Some(
-            list.child(
-                div()
-                    .px_2()
-                    .pt_1()
-                    .text_color(t.text_dim)
-                    .text_size(crate::zoom::ui(11.0))
-                    .child("Or type 5, 1h, 500t, 500v, 10r, 30s + Enter"),
-            )
-            .into_any_element(),
-        )
+        // One the list doesn't have, in force: named here, checked.
+        let custom = crate::tf_list::slot_of(self.timeframe) == Slot::Custom;
+        let name = if custom {
+            format!("Custom… ({})", pane::timeframe_name(self.timeframe))
+        } else {
+            "Custom…".to_owned()
+        };
+        list = list
+            .child(div().my_1().h(px(1.0)).flex_none().bg(t.axis_line))
+            .child(cell(Slot::Custom, name, custom, cx).flex_none());
+        // As tall as the room: every row shows where the window has it.
+        Some((list, self.tf_scroll.clone(), f32::MAX, t.panel))
     }
 
     /// The timeframe being typed, bottom left of the plot: what it will switch to.
@@ -12933,6 +13037,13 @@ pub(crate) mod symbol_studies_tests {
         })
     }
 
+    impl ChartView {
+        /// Its feed taken as served (a test's never starts), so it draws its header.
+        pub(crate) fn pretend_available(&mut self) {
+            self.feed.unavailable = None;
+        }
+    }
+
     fn indicators(c: &Entity<ChartView>, cx: &mut TestAppContext) -> Vec<IndicatorConfig> {
         c.read_with(cx, |c, _| c.study_set().indicators)
     }
@@ -12957,6 +13068,42 @@ pub(crate) mod symbol_studies_tests {
             c.trade.qty_edit = Some("3".into());
             assert!(c.takes_text());
             assert!(!c.overlay_open());
+        });
+    }
+
+    /// The timeframe list from the keyboard: a letter and Enter pick, "Custom…" starts typing
+    /// one, and a digit still does with the list open.
+    #[gpui::test]
+    fn the_timeframe_list_takes_the_keys(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let c = chart(lines_feed::catalog::ES, cx);
+        let cx = cx.add_empty_window();
+        let key = |k: &'static str| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key_char: (k.len() == 1).then(|| k.to_owned()),
+                ..gpui::Keystroke::parse(k).unwrap()
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        cx.update(|window, cx| {
+            c.update(cx, |c, cx| {
+                c.toggle_timeframe_menu(cx);
+                c.on_key_down(&key("h"), window, cx);
+                assert!(!c.picker.is_open(), "a letter is the list's");
+                c.on_key_down(&key("enter"), window, cx);
+                assert!(!c.tf_menu);
+                assert_eq!(c.timeframe, Timeframe::Hours(1));
+                c.toggle_timeframe_menu(cx);
+                c.on_key_down(&key("end"), window, cx);
+                c.on_key_down(&key("enter"), window, cx);
+                assert!(!c.tf_menu);
+                assert_eq!(c.tf_entry.as_deref(), Some(""));
+                c.tf_entry = None;
+                c.toggle_timeframe_menu(cx);
+                c.on_key_down(&key("7"), window, cx);
+                assert_eq!(c.tf_entry.as_deref(), Some("7"));
+            });
         });
     }
 

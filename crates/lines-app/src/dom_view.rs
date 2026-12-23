@@ -471,6 +471,12 @@ impl DomView {
         ms
     }
 
+    /// The trail's half-life, chosen (the menu's and the palette's presets).
+    pub fn set_trail_half_life(&mut self, ms: u32, cx: &mut Context<Self>) {
+        self.trail.set_half_life(ms);
+        cx.notify();
+    }
+
     /// Count the Volume column over `w` (session, last N minutes, or all).
     pub fn set_vap_window(&mut self, w: lines_core::VapWindow, cx: &mut Context<Self>) {
         self.vap_window = w;
@@ -504,6 +510,20 @@ impl DomView {
     /// The columns (for the column menu).
     pub fn columns(&self) -> &Columns {
         &self.cols
+    }
+
+    /// The symbol picker, empty (`Command::ChangeSymbol`, the header's symbol). One already
+    /// open keeps what is typed in it.
+    pub fn change_symbol(&mut self, cx: &mut Context<Self>) {
+        if !self.picker.is_open() {
+            trade_bar::close_account_menu(self, cx);
+            self.picker.open("", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_open()
     }
 
     fn picker_click(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -1023,7 +1043,7 @@ impl DomView {
         }
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.picker.is_open() && pane::unavailable_key(self, ev, cx) {
             return;
         }
@@ -1043,6 +1063,10 @@ impl DomView {
         }
         if self.trade.menu_open() && crate::popover::closes_on_key(&k.key) {
             trade_bar::close_account_menu(self, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if trade_bar::list_key(self, ev, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -1073,12 +1097,6 @@ impl DomView {
             && trade_bar::qty_key(self, k.key.as_str(), cx)
         {
             cx.stop_propagation();
-            return;
-        }
-        if k.modifiers.control && !k.modifiers.alt && k.key == "k" {
-            self.picker.open("", cx);
-            cx.stop_propagation();
-            cx.notify();
             return;
         }
         if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
@@ -1483,7 +1501,7 @@ impl DomView {
         }
     }
 
-    fn header(&self, window: &Window, cx: &App) -> impl IntoElement {
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let mut left = String::with_capacity(64);
         let mut right = String::with_capacity(64);
@@ -1527,13 +1545,14 @@ impl DomView {
             // In 100 % units, as `text_px` and the fit's gaps are (the gutter doesn't zoom).
             let rest = pane::side_header_px(
                 true, // a market pane always shows its link marker
-                &contract,
+                &pane::symbol_words(&contract),
                 "DOM",
                 word,
                 self.store.stale_for().is_some(),
                 &format!("{} {right}", state.unwrap_or("")),
                 &tw,
             );
+            let rest = rest + pane::SYMBOL_CHIP_PAD;
             if !pane::source_tag_fits(room, rest, tg, &tw) {
                 tag = None;
             }
@@ -1543,7 +1562,13 @@ impl DomView {
         // The pane's word only when it fits whole beside everything that never gives way (the
         // right-hand text goes first); else left out, with its gap.
         // The left group's least width: all of it but the pane's word, which gives way first.
-        let keep = pane::side_header_keep_px(true, &left, tag.as_deref(), word, state, stale, &tw);
+        let keep_with = |contract: &str| {
+            pane::side_header_keep_px(true, contract, tag.as_deref(), word, state, stale, &tw)
+        };
+        // The contract is a chip where its box fits beside the rest.
+        let as_chip = keep_with(&pane::symbol_words(&left)) + pane::SYMBOL_CHIP_PAD;
+        let chip = has_contract && (room <= 0.0 || as_chip <= room);
+        let keep = if chip { as_chip } else { keep_with(&left) };
         // The pane's word only when it fits whole beside all that; else left out, with its gap.
         let shows_name = has_contract && pane::side_header_shows_name(keep, tw("DOM"), room);
         div()
@@ -1579,14 +1604,26 @@ impl DomView {
                                     .flex_row()
                                     .min_w_0()
                                     .items_center()
-                                    .child(
+                                    .child(if has_contract {
+                                        pane::symbol_chip(&left, chip, &t)
+                                            .line_height(pane::small_chip_line())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    v.change_symbol(cx);
+                                                }),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .flex_shrink_0()
                                             .text_color(t.text_main)
                                             .relative()
                                             .children(crate::layout_rec::text_marker(&left))
-                                            .child(left),
-                                    )
+                                            .child(left)
+                                            .into_any_element()
+                                    })
                                     .children(tag.map(|tg| {
                                         div()
                                             .flex_shrink_0()
@@ -2140,6 +2177,60 @@ mod typing_tests {
                 assert_ne!(d.grouping, grouping);
                 d.on_scroll(&half, window, cx);
                 assert_eq!(d.scroll_rows, 0.5);
+            });
+        });
+    }
+    /// Qty ▾ and Bracket ▾ from the keyboard: the arrows, Enter; a switch leaves its list
+    /// open; no key reaches the DOM's own meanwhile.
+    #[gpui::test]
+    fn the_panels_lists_take_the_keys(cx: &mut TestAppContext) {
+        use crate::trade_bar::{PanelMenu, toggle_panel_menu};
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let feed = crate::chart_view::symbol_studies_tests::feed(lines_feed::catalog::ES);
+        let theme = Theme::dark(Default::default());
+        let d = cx.new(|cx| DomView::new(feed, theme, true, Default::default(), cx));
+        let cx = cx.add_empty_window();
+        let key = |k: &'static str, held: bool| KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(k).unwrap(),
+            is_held: held,
+            prefer_character_input: false,
+        };
+        cx.update(|window, cx| {
+            d.update(cx, |d, cx| {
+                // The test's feed never starts; a size is saved only for a served one.
+                d.feed.unavailable = None;
+                let grouping = d.grouping;
+                toggle_panel_menu(d, PanelMenu::Qty, cx);
+                d.on_key_down(&key("g", false), window, cx);
+                assert_eq!(d.grouping, grouping, "the list's key");
+                d.on_key_down(&key("home", false), window, cx);
+                d.on_key_down(&key("down", false), window, cx);
+                d.on_key_down(&key("enter", true), window, cx);
+                assert!(d.trade.menu_open(), "a held Enter picks nothing");
+                d.on_key_down(&key("enter", false), window, cx);
+                assert!(!d.trade.menu_open());
+                assert_eq!(
+                    crate::trade_bar::pane_size(d, cx),
+                    crate::dom_trade::QTY_PRESETS[1]
+                );
+                // Custom… types one.
+                toggle_panel_menu(d, PanelMenu::Qty, cx);
+                d.on_key_down(&key("end", false), window, cx);
+                d.on_key_down(&key("enter", false), window, cx);
+                assert!(!d.trade.menu_open() && d.trade.qty_edit.is_some());
+                d.on_key_down(&key("escape", false), window, cx);
+                // A bracket, then a switch.
+                toggle_panel_menu(d, PanelMenu::Bracket, cx);
+                d.on_key_down(&key("home", false), window, cx);
+                d.on_key_down(&key("down", false), window, cx);
+                d.on_key_down(&key("enter", false), window, cx);
+                assert!(!d.trade.menu_open() && d.trade.bracket.is_some());
+                toggle_panel_menu(d, PanelMenu::Bracket, cx);
+                d.on_key_down(&key("d", false), window, cx);
+                for k in ["end", "up", "enter"] {
+                    d.on_key_down(&key(k, false), window, cx);
+                }
+                assert!(d.trade.menu_open(), "Distances in points: a switch");
             });
         });
     }

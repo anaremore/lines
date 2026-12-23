@@ -565,4 +565,4 @@ fn replace(
 }
 
 #[cfg(all(test, feature = "screenshot"))]
-mod tests;
+pub(crate) mod tests;

@@ -191,7 +191,7 @@ impl EconView {
 
     /// Show `account`'s blackout windows (`None`: follow the focused pane's account).
     pub fn set_account(&mut self, account: Option<AccountId>, cx: &mut Context<Self>) {
-        self.picker = None;
+        self.close_picker(cx);
         if account != self.account {
             self.account = account;
             self.built = None;
@@ -202,8 +202,8 @@ impl EconView {
     /// Open (or close) Account ▾'s list: "Follow focused pane", then each listed account, lit
     /// at the choice in force.
     fn toggle_picker(&mut self, cx: &mut Context<Self>) {
-        if self.picker.take().is_some() {
-            cx.notify();
+        if self.picker.is_some() {
+            self.close_picker(cx);
             return;
         }
         let accounts = Trading::try_global(cx)
@@ -215,7 +215,20 @@ impl EconView {
         let scroll = gpui::ScrollHandle::new();
         crate::drop_view::reveal(&scroll, &list, true);
         self.picker = Some((rows, list, scroll));
+        crate::popover::opened(
+            cx,
+            crate::popover::Kind::Account,
+            |v: &mut Self, cx| v.close_picker(cx),
+            |v: &Self| v.picker.is_some(),
+        );
         cx.notify();
+    }
+
+    fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            crate::popover::closed(cx, crate::popover::Kind::Account);
+            cx.notify();
+        }
     }
 
     fn picker_outcome(&mut self, o: crate::drop_list::Outcome, cx: &mut Context<Self>) {
@@ -228,9 +241,9 @@ impl EconView {
                 if let Some(a) = pick {
                     self.set_account(a, cx);
                 }
-                self.picker = None;
+                self.close_picker(cx);
             }
-            crate::drop_list::Outcome::Close => self.picker = None,
+            crate::drop_list::Outcome::Close => self.close_picker(cx),
             _ => {}
         }
         cx.notify();
@@ -708,8 +721,7 @@ impl EconView {
             .lint_trigger(&text)
             .on_dismiss(Box::new(cx.listener(
                 |v: &mut EconView, _: &MouseDownEvent, _, cx| {
-                    v.picker = None;
-                    cx.notify();
+                    v.close_picker(cx);
                 },
             )))
     }
