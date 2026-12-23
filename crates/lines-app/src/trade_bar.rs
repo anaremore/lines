@@ -5968,7 +5968,12 @@ fn join_buttons<V: TradePane>(
             .rounded_md()
             .bg(t.bg)
             .border_1()
-            .when(dim, |d| d.border_dashed())
+            // The dash is 2 px as every dimmed button's: the padding gives it the pixel.
+            .when(dim, |d| {
+                d.border_2()
+                    .border_dashed()
+                    .px(crate::zoom::ui(BUTTON_PX) - gpui::px(1.0))
+            })
             .border_color(line)
             .cursor_pointer()
             .whitespace_nowrap()

@@ -637,6 +637,25 @@ pub fn scenes(dir: &Path) -> Vec<Scene> {
         ]);
         v.push(s(name, false, end, a));
     }
+    // Under a loss lockout with a position held: only the side that would add to it is locked, on
+    // the DOM and the chart's strip.
+    for (name, flags) in [
+        (
+            "panel-closing-side-live",
+            "--size 1600x900 --theme dark --order-strip",
+        ),
+        (
+            "panel-closing-side-live-narrow",
+            "--size 700x700 --theme light --palette cb",
+        ),
+    ] {
+        let mut a = args(&format!("--layout trading {flags} --enable-trading"));
+        a.extend([
+            "--paper".into(),
+            "guard loss 100; ack; buy 2 mkt; ack; print 6015.00; ack; wait 2; ack".into(),
+        ]);
+        v.push(s(name, false, end, a));
+    }
     // A narrow panel's prop-rule limits open: over the order buttons, never under them.
     for (name, theme) in [
         ("panel-limits-narrow", "dark"),
