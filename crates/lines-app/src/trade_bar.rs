@@ -5499,7 +5499,7 @@ fn meters<V: TradePane>(
         .cursor_pointer()
         .text_color(t.text_dim)
         .child(if open { "▾" } else { "▸" })
-        .child(summary)
+        .child(summary.clone())
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|v: &mut V, ev: &gpui::MouseDownEvent, _, cx| {
@@ -5524,11 +5524,11 @@ fn meters<V: TradePane>(
     });
     // As wide as the panel's row, over the order buttons, taking their presses.
     slot.child(
-        crate::dropdown::dropdown(div().flex().w_full().child(toggle), limits).on_dismiss(
-            Box::new(
-                cx.listener(|v: &mut V, _: &gpui::MouseDownEvent, _, cx| close_account_menu(v, cx)),
-            ),
-        ),
+        crate::dropdown::dropdown(div().flex().w_full().child(toggle), limits)
+            .lint_trigger(&summary)
+            .on_dismiss(Box::new(cx.listener(
+                |v: &mut V, _: &gpui::MouseDownEvent, _, cx| close_account_menu(v, cx),
+            ))),
     )
 }
 
