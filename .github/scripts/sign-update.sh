@@ -25,17 +25,17 @@ fail() {
 exe=$1 version=${2#v} target=$3 url=$4 out=$5
 [ -n "$key" ] || fail "UPDATE_SIGNING_KEY is not set"
 [ -x "${MINISIGN:-}" ] || fail "MINISIGN doesn't name a program"
-[ -s "$exe" ] || fail "$exe: missing or empty"
+[ -f "$exe" ] && [ -s "$exe" ] || fail "$exe: missing or empty"
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$version: expected MAJOR.MINOR.PATCH"
 
-mkdir -p "$out"
-sig="$out/$(basename "$exe").minisig"
+mkdir -p -- "$out"
+sig="$out/$(basename -- "$exe").minisig"
 comment="lines $version public pre-release $target"
 
 printf '%s\n' "$password" |
   "$MINISIGN" -S -s <(printf '%s\n' "$key") -m "$exe" -x "$sig" -t "$comment" >/dev/null ||
   fail "minisign couldn't sign $exe"
-grep -qxF "trusted comment: $comment" "$sig" || fail "the signature names another release"
+grep -qxF -- "trusted comment: $comment" "$sig" || fail "the signature names another release"
 
 sha=$(sha256sum <"$exe" | cut -d' ' -f1)
 jq -n --arg version "$version" --arg target "$target" --arg url "$url" --arg sha "$sha" \
