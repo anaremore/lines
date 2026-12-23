@@ -2130,7 +2130,7 @@ fn say_size<V: TradePane>(v: &mut V, cx: &App) {
     if !v.shows_size() && !v.trade_unavailable() {
         let q = pane_size(v, cx);
         let symbol = v.trade_product().symbol;
-        v.trade().flash(format!("{symbol} order size {q}"));
+        v.trade().notice(format!("{symbol} order size {q}"));
     }
 }
 
