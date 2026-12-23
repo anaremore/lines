@@ -82,21 +82,30 @@ def current_branch(cwd):
         return None
 
 
-def split_parts(cmd):
-    """The simple commands of a compound one. A backslash-newline joins lines. A single `&` splits
-    too, except inside quotes, in a redirect (`2>&1`, `&>`), or as PowerShell's call operator."""
-    cmd = re.sub(r"\\\r?\n", " ", cmd)
+def split_parts(cmd, powershell=False):
+    """The simple commands of a compound one. A continued line is joined first: a backslash ends it
+    in Bash, a backtick in PowerShell (where a last `\\` is just a folder). A single `&` splits too,
+    except inside quotes, in a redirect (`2>&1`, `&>`), or as PowerShell's call operator."""
+    if powershell:
+        cmd = re.sub(r"`[ \t]*\r?\n", " ", cmd)
+    else:
+        cmd = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", cmd)
     out = []
     for part in re.split(r"&&|\|\||[;|\n]", cmd):
-        start, quote = 0, ""
-        for i, c in enumerate(part):
-            if quote:
+        start, i, quote = 0, 0, ""
+        while i < len(part):
+            c = part[i]
+            if c == "\\" and not powershell and quote != "'":
+                i += 1  # the next character is itself, not a quote or an `&`
+            elif quote:
                 quote = "" if c == quote else quote
             elif c in "\"'":
                 quote = c
-            elif c == "&" and part[i - 1:i] not in ("<", ">") and part[i + 1:i + 2] != ">" and part[start:i].strip(" \t("):
+            elif (c == "&" and part[i - 1:i] not in ("<", ">") and part[i + 1:i + 2] != ">"
+                  and part[start:i].strip(" \t(")):
                 out.append(part[start:i])
                 start = i + 1
+            i += 1
         out.append(part[start:])
     return [p.strip() for p in out if p.strip()]
 
@@ -111,7 +120,9 @@ def prog_name(tok):
 
 def command_of(part):
     """The program a simple command runs: env assignments and wrappers (`&`, `command`, `(`) skipped."""
-    toks = tokens(part)
+    if part.startswith("("):  # `(git …)`, `(& git …)`: the brackets aren't the command's
+        part = part[1:].rstrip().removesuffix(")")
+    toks = tokens(part.lstrip("(& \t"))  # `&"git.exe" …`
     i = 0
     while i < len(toks) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]) or toks[i].lower() in WRAPPERS):
         i += 1
@@ -185,44 +196,59 @@ def check_git(args, cwd, raw):
         ask("changing the agent rules, guardrails or CI with git (tier C)")
 
 
-# `gh pr merge` flags that take a value (`gh pr merge --help`), and those of every gh command.
+# The flags of `gh pr merge` and `gh api` that take a value, and those of every gh command.
 GH_VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject",
-                  "-A", "--author-email", "--match-head-commit"}
+                  "-A", "--author-email", "--match-head-commit", "-X", "--method", "-f",
+                  "--raw-field", "--field", "-H", "--header", "-q", "--jq", "--input", "--cache",
+                  "--hostname", "--template"}
 
 
 def gh_words(args):
-    """gh's words without its flags (or their values), and the `--repo` value ("" when none)."""
-    words, repo, i = [], "", 0
+    """gh's words, its flags without their values, and the `--repo` value ("" when none)."""
+    words, flags, repo, i = [], [], "", 0
     while i < len(args):
         a = args[i]
         flag, eq, value = a.partition("=")
         if a.startswith("-R") and len(a) > 2:  # `-Rowner/repo`, `-R=owner/repo`
             repo = a[2:].lstrip("=")
         elif flag in GH_VALUE_FLAGS:
+            flags.append(flag)
             if not eq:
                 i += 1
                 value = args[i] if i < len(args) else ""
             if flag in ("-R", "--repo"):
                 repo = value
-        elif not a.startswith("-"):
+        elif a.startswith("-"):
+            flags.append(a)
+        else:
             words.append(a)
         i += 1
-    return words, repo
+    return words, flags, repo
+
+
+def check_gh_api(words, flags, joined):
+    method = re.search(r"(?:^|\s)(?:-X|--method)[=\s]*([A-Za-z]+)", joined)
+    method = method.group(1).upper() if method else ""
+    if method == "DELETE":
+        deny("DELETE through the GitHub API")
+    endpoint = words[1] if len(words) > 1 else ""
+    # A field or a body makes it a POST; a plain GET only asks whether a PR is merged.
+    writes = method not in ("", "GET") or (
+        not method and any(f in ("-f", "-F", "--field", "--raw-field", "--input") for f in flags))
+    if (writes and re.search(r"/pulls/[^/]+/merge$|/merges$", endpoint)) or (
+            endpoint == "graphql" and re.search(r"mergePullRequest|enablePullRequestAutoMerge", joined)):
+        ask("merging through the GitHub API (use `gh pr merge <n> --merge`)")
 
 
 def check_gh(args, cwd):
-    words, repo = gh_words(args)
+    words, flags, repo = gh_words(args)
     sub = " ".join(w.lower() for w in words[:2])
-    joined = " ".join(args)
     if sub in ("repo delete", "release delete"):
         deny("deleting a repo or release")
-    if words[:1] == ["api"]:
-        if re.search(r"(-X|--method)[=\s]*DELETE\b", joined, re.I):
-            deny("DELETE through the GitHub API")
-        if re.search(r"/pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enablePullRequestAutoMerge", joined):
-            ask("merging through the GitHub API (use `gh pr merge <n> --merge`)")
+    if sub.split(" ")[0] == "api":
+        check_gh_api(words, flags, " ".join(args))
     if sub == "pr merge":
-        if re.search(r"--admin\b|--delete-branch\b|(^|\s)-d(\s|$)", joined):
+        if any(re.match(r"--(admin|delete-branch)\b|-[mrs]*d[mrsd]*$", f) for f in flags):
             deny("merging with --admin or deleting the branch")
         # The PR as gh takes it: a number, URL or branch; none is the current branch's.
         pr = words[2:3] + (["--repo", repo] if repo else [])
@@ -242,8 +268,8 @@ def check_gh(args, cwd):
         ask("creating or changing a GitHub release")
 
 
-def check_shell(cmd, cwd):
-    for part in split_parts(cmd):
+def check_shell(cmd, cwd, powershell=False):
+    for part in split_parts(cmd, powershell):
         prog, args = command_of(part)
         if prog in ("cd", "pushd", "set-location", "sl", "chdir") and args:
             cwd = args[0]
@@ -306,7 +332,7 @@ def main():
     tool = ev.get("tool_name", "")
     inp = ev.get("tool_input") or {}
     if tool in ("Bash", "PowerShell"):
-        check_shell(inp.get("command", ""), ev.get("cwd"))
+        check_shell(inp.get("command", ""), ev.get("cwd"), tool == "PowerShell")
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         check_file(inp)
     finish()

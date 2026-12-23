@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -93,14 +94,18 @@ CASES = [
     ("git status &git push origin main", "deny"),
     ("git push \\\n  origin main", "deny"),
     ("git push \\\r\n  --force origin feature", "deny"),
+    ("git pu\\\nsh origin main", "deny"),
+    ("echo a\\\\\ngit push origin main", "deny"),  # `\\\\` is a backslash: the line ends there
+    ('git commit -m "say \\"x & git push origin main\\""', "allow"),
+    ('&"git.exe" push origin main', "deny"),
+    ("(& git push origin main)", "deny"),
     ("cargo build 2>&1 && git status", "allow"),
     ("cargo build &> D:/lines-tmp/logs/b.txt", "allow"),
     ("echo x >&2", "allow"),
     ('curl "https://example.com/?a=1&git push origin main"', "allow"),
     ('git commit -m "a & git push origin main"', "allow"),
     # GitHub.
-    ("gh pr merge no-such-branch-x --merge", "ask"),  # a branch, not the current branch's PR
-    ("gh pr merge --merge -R nobody/no-such-repo 1", "ask"),
+    ("gh pr merge -md 12", "deny"),
     ("gh -R anaremore/lines pr merge 12 --merge --admin", "deny"),
     ("gh --repo=anaremore/lines pr merge 12 --delete-branch", "deny"),
     ("gh -R anaremore/lines release delete v0.1.0", "deny"),
@@ -109,6 +114,9 @@ CASES = [
     ("gh api repos/a/b/merges -f base=main -f head=x", "ask"),
     ("gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'", "ask"),
     ("gh api repos/a/b/pulls/12", "allow"),
+    ("gh api repos/a/b/pulls/12/merge", "allow"),  # asks GitHub whether it is merged
+    ("gh api -X GET repos/a/b/pulls/12/merge", "allow"),
+    ("gh api repos/a/b/issues/1/comments -f body='see /merges or mergePullRequest'", "allow"),
     ("gh pr merge 999999 --merge", "ask"),  # changed files can't be listed: ask
     ("gh pr merge 12 --merge --admin", "deny"),
     ("gh pr merge 12 --merge --delete-branch", "deny"),
@@ -157,6 +165,14 @@ CASES = [
     ("~/.cargo/bin/cargo.exe test --workspace --no-fail-fast", "allow"),
     ("cargo clippy --workspace --all-targets --all-features -- -D warnings", "allow"),
     ("cat .claude/hooks/guard.py", "allow"),
+]
+
+# PowerShell only: a backtick continues a line, a last backslash doesn't.
+POWERSHELL = [
+    ("git push `\n  origin main", "deny"),
+    ("ls D:\\lines-tmp\\scratch\\\ngit push origin main", "deny"),
+    ("Copy-Item a.txt D:\\lines-tmp\\scratch\\\ncat CLAUDE.md", "allow"),
+    ('Copy-Item a.txt D:\\lines-tmp\\scratch\\\nls "C:\\SierraChart\\Data"', "allow"),
 ]
 
 FILES = [
@@ -211,6 +227,42 @@ def main_branch_cases():
         ]
 
 
+def merge_cases():
+    """`gh pr merge` checks the files of the PR it names, where it runs. gh itself is faked: only
+    the PR named below, asked for from that folder, touches the agent rules."""
+    sys.path.insert(0, HERE)
+    import guard
+
+    def got(cmd, want_pr, want_cwd):
+        def gh(argv, cwd=None, **_):
+            named = argv[3:-1] == want_pr and cwd == want_cwd
+            out = ".github/workflows/ci.yml" if named else "crates/lines-app/src/lib.rs"
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+        real, guard.subprocess = guard.subprocess, types.SimpleNamespace(run=gh)
+        guard.ASKS.clear()
+        try:
+            guard.check_shell(cmd, "/start")
+            return "ask" if guard.ASKS else "allow"
+        except SystemExit:
+            return "deny"
+        finally:
+            guard.subprocess = real
+
+    repo = ["--repo", "o/r"]
+    cases = [
+        ("gh pr merge 12 --merge", ["12"], "/start"),
+        ("gh pr merge some-branch --merge", ["some-branch"], "/start"),
+        ("gh pr merge --merge", [], "/start"),
+        ("gh pr merge --merge -R o/r 12", ["12", *repo], "/start"),
+        ("gh -R o/r pr merge 12 --merge", ["12", *repo], "/start"),
+        ("gh pr merge 12 --merge --repo=o/r", ["12", *repo], "/start"),
+        ("gh pr merge --merge -b 'fix -d and --admin' 12", ["12"], "/start"),
+        ("cd /elsewhere && gh pr merge --merge", [], "/elsewhere"),
+    ]
+    return [(got(*c), "ask", c[0]) for c in cases]
+
+
 def bash_path(p):
     """C:\\x\\y -> /c/x/y (how Git Bash spells native paths)."""
     p = p.replace("\\", "/")
@@ -242,8 +294,9 @@ def main():
     # Each case is its own process and touches nothing shared: a few at a time.
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(lambda c: (sh(c[0]), c[1], c[0]), CASES))
+        results += pool.map(lambda c: (run("PowerShell", {"command": c[0]}), c[1], c[0]), POWERSHELL)
         results += pool.map(lambda c: (edit(c[0], c[1]), c[2], f"edit {c[0]} <- {c[1]}"), FILES)
-    results += main_branch_cases() + decision_cases()
+    results += main_branch_cases() + decision_cases() + merge_cases()
     failed = [(label, got, want) for got, want, label in results if got != want]
     for label, got, want in failed:
         print(f"FAIL {label!r}: got {got!r}, want {want!r}")
