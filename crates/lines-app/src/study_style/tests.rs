@@ -312,8 +312,7 @@ fn study_sets_and_templates_carry_styles() {
     assert_eq!(read(&t.styles.footprint, &FOOTPRINT), f);
     assert_eq!(read(&t.styles.levels["demo"], &LEVELS), l);
 
-    let mut chart = StudySet::default();
-    chart.apply(&StudyAction::Replace(Box::new(t.clone())));
+    let mut chart = t.clone();
     assert_eq!(chart, set);
     // A level override back to the source's own style is dropped; removing a study drops
     // its styles.
