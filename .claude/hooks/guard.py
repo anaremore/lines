@@ -85,14 +85,15 @@ def current_branch(cwd):
 def split_parts(cmd, powershell=False):
     """The simple commands of a compound one. A continued line is joined first: a backslash ends it
     in Bash, a backtick in PowerShell (where a last `\\` is just a folder). A single `&` splits too,
-    except inside quotes, in a redirect (`2>&1`, `&>`), or as PowerShell's call operator."""
+    except inside quotes, in a redirect (`2>&1`, `&>`), or as PowerShell's call operator. So does
+    the `)` that ends a group (`(cd x && git …) 2>&1`), but not one in an argument (`-m $(date)`)."""
     if powershell:
         cmd = re.sub(r"`[ \t]*\r?\n", " ", cmd)
     else:
         cmd = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", cmd)
     out = []
     for part in re.split(r"&&|\|\||[;|\n]", cmd):
-        start, i, quote = 0, 0, ""
+        start, i, quote, depth = 0, 0, "", 0
         while i < len(part):
             c = part[i]
             if c == "\\" and not powershell and quote != "'":
@@ -103,6 +104,13 @@ def split_parts(cmd, powershell=False):
                 quote = c
             elif (c == "&" and part[i - 1:i] not in ("<", ">") and part[i + 1:i + 2] != ">"
                   and part[start:i].strip(" \t(")):
+                out.append(part[start:i])
+                start = i + 1
+            elif c == "(" and part[start:i].strip(" \t(&"):
+                depth += 1
+            elif c == ")" and depth:
+                depth -= 1
+            elif c == ")":
                 out.append(part[start:i])
                 start = i + 1
             i += 1
@@ -120,9 +128,7 @@ def prog_name(tok):
 
 def command_of(part):
     """The program a simple command runs: env assignments and wrappers (`&`, `command`, `(`) skipped."""
-    if part.startswith("("):  # `(git …)`, `(& git …)`: the brackets aren't the command's
-        part = part[1:].rstrip().removesuffix(")")
-    toks = tokens(part.lstrip("(& \t"))  # `&"git.exe" …`
+    toks = tokens(part.lstrip("(& \t"))  # `(git …`, `&"git.exe" …`
     i = 0
     while i < len(toks) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]) or toks[i].lower() in WRAPPERS):
         i += 1
@@ -200,7 +206,7 @@ def check_git(args, cwd, raw):
 GH_VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject",
                   "-A", "--author-email", "--match-head-commit", "-f",
                   "--raw-field", "--field", "-H", "--header", "-q", "--jq", "--input", "--cache",
-                  "--hostname", "--template"}
+                  "--hostname", "--template", "-p", "--preview"}
 
 
 def gh_words(args):
@@ -214,6 +220,8 @@ def gh_words(args):
             repo = a[2:].lstrip("=")
         elif a.startswith("-X") and len(a) > 2:  # `-XPUT`, `-X=PUT`
             method = a[2:].lstrip("=")
+        elif re.match(r"-[fF].", a):  # `-fbase=main`
+            flags.append(a[:2])
         elif flag in ("-X", "--method"):
             if not eq:
                 i += 1
@@ -237,7 +245,7 @@ def gh_words(args):
 def check_gh_api(words, flags, method, joined):
     if method == "DELETE":
         deny("DELETE through the GitHub API")
-    endpoint = words[1].lstrip("/").split("?")[0] if len(words) > 1 else ""
+    endpoint = re.sub(r"^https?://[^/]+/|^/+", "", words[1]).split("?")[0] if len(words) > 1 else ""
     # A field or a body makes it a POST; a plain GET only asks whether a PR is merged.
     writes = method not in ("", "GET") or (
         not method and any(f in ("-f", "-F", "--field", "--raw-field", "--input") for f in flags))
