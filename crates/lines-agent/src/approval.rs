@@ -18,7 +18,18 @@ use crate::ipc::PeerInfo;
 /// How long an unattended approval request waits before auto-denying.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Snapshot of a pending connection request shown in the in-app approval card.
+/// What an approved client may do, in the connection card's words: reading only, or also
+/// staging paper orders the user approves one by one (Settings › Agent paper trading, M2).
+pub fn access_scope(paper_acting: bool) -> &'static str {
+    if paper_acting {
+        "Read, and paper orders you approve (M2)"
+    } else {
+        "Read-only (M1)"
+    }
+}
+
+/// Snapshot of a pending connection request shown in the in-app approval card. `scope` is
+/// what the gate knew when it queued it; the app shows [`access_scope`] as it is now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingConnection {
     pub id: u64,
@@ -102,22 +113,20 @@ impl ConnectionGate {
             id,
             peer_pid: peer.pid,
             process_name,
-            scope: "Read-only (M1)",
+            scope: access_scope(false),
             requested_at: Instant::now(),
         };
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.push_back(Entry { info, tx });
         }
+        // However this wait ends (answered, timed out, or the caller dropped), the card
+        // leaves the queue with it.
+        let _leave = LeaveQueue::new(&self.queue, id, |e: &Entry| e.info.id);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(true)) => ApprovalOutcome::Approved,
             Ok(Ok(false)) | Ok(Err(_)) => ApprovalOutcome::Denied,
-            Err(_) => {
-                // Remove stale entry if still queued.
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.retain(|e| e.info.id != id);
-                ApprovalOutcome::TimedOut
-            }
+            Err(_) => ApprovalOutcome::TimedOut,
         }
     }
 
@@ -148,6 +157,27 @@ impl ConnectionGate {
         while let Some(e) = q.pop_front() {
             let _ = e.tx.send(false);
         }
+    }
+}
+
+/// Removes one approval request from its queue when dropped, if it is still there: a request
+/// whose waiter is gone (timed out, or its future dropped mid-wait) never stays on the card.
+pub(crate) struct LeaveQueue<'a, T> {
+    queue: &'a Mutex<VecDeque<T>>,
+    id: u64,
+    id_of: fn(&T) -> u64,
+}
+
+impl<'a, T> LeaveQueue<'a, T> {
+    pub(crate) fn new(queue: &'a Mutex<VecDeque<T>>, id: u64, id_of: fn(&T) -> u64) -> Self {
+        LeaveQueue { queue, id, id_of }
+    }
+}
+
+impl<T> Drop for LeaveQueue<'_, T> {
+    fn drop(&mut self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|e| (self.id_of)(e) != self.id);
     }
 }
 
@@ -224,6 +254,23 @@ mod tests {
         let pending2 = gate.current_pending().expect("second pending");
         assert!(gate.decide(pending2.id, false));
         assert_eq!(h2.await.unwrap(), ApprovalOutcome::Denied);
+    }
+
+    /// A request whose waiter is dropped (its connection closed, the server stopping) leaves
+    /// the queue: the card never shows a request nobody waits for.
+    #[tokio::test]
+    async fn a_dropped_request_leaves_the_queue() {
+        let gate = std::sync::Arc::new(ConnectionGate::require_approval());
+        let g = std::sync::Arc::clone(&gate);
+        let h = tokio::spawn(async move {
+            g.request(&PeerInfo { pid: Some(7) }, Duration::from_secs(60))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(gate.current_pending().is_some());
+        h.abort();
+        let _ = h.await;
+        assert!(gate.current_pending().is_none());
     }
 
     #[tokio::test]

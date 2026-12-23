@@ -6017,7 +6017,7 @@ impl WindowView {
                         div()
                             .text_size(crate::zoom::ui(12.0))
                             .text_color(t.text_dim)
-                            .child(format!("Requester: {peer_desc} · Paper/Sim only (M2)")),
+                            .child(format!("Requester: {peer_desc} · Paper only (M2)")),
                     )
                     .child(
                         div()
@@ -6077,7 +6077,7 @@ impl WindowView {
                             .hover(|s| s.bg(t.ghost_hover))
                             .cursor_pointer()
                             .text_color(t.text_main)
-                            .child("Approve & Send (Paper/Sim)")
+                            .child("Approve & Send (Paper)")
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_, _: &MouseDownEvent, _, cx| {
@@ -6106,7 +6106,7 @@ impl WindowView {
             .child(
                 crate::popover::floating(
                     crate::popover::Panel::AgentApproval,
-                    "Agent order approval (Paper/Sim)",
+                    "Agent order approval (Paper)",
                     &t,
                     div()
                         .id("agent-order-approval")

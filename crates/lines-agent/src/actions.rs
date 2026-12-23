@@ -1,7 +1,7 @@
-//! Paper/sim acting proposals, in-app order approval gate, and [`ActionProvider`] (decision 0040, M2).
+//! Paper acting proposals, in-app order approval gate, and [`ActionProvider`] (decision 0040, M2).
 //!
 //! Every order-mutating action from an agent goes through:
-//! 1. [`ActionProvider::prepare_place_order`] (validates paper/sim account, symbol, captures reference price).
+//! 1. [`ActionProvider::prepare_place_order`] (validates a Lines paper account, symbol, captures reference price).
 //! 2. [`OrderApprovalGate::request`] (shows in-app approval card with TTL; click-outside / Esc / timeout denies).
 //! 3. [`ActionProvider::execute_action`] (re-checks market price drift vs `max_drift_ticks`, then
 //!    dispatches `Source::Agent` to `TradingCore`, where fail-closed `AgentLimits` enforce independently).
@@ -160,14 +160,13 @@ impl OrderApprovalGate {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.push_back(ActionEntry { info, tx });
         }
+        // However this wait ends (answered, timed out, or the caller dropped: a closed
+        // connection, the server shutting down), the card leaves the queue with it.
+        let _leave = crate::approval::LeaveQueue::new(&self.queue, id, |e: &ActionEntry| e.info.id);
         match tokio::time::timeout(ttl, rx).await {
             Ok(Ok(true)) => ApprovalOutcome::Approved,
             Ok(Ok(false)) | Ok(Err(_)) => ApprovalOutcome::Denied,
-            Err(_) => {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.retain(|e| e.info.id != id);
-                ApprovalOutcome::TimedOut
-            }
+            Err(_) => ApprovalOutcome::TimedOut,
         }
     }
 
@@ -198,9 +197,9 @@ impl OrderApprovalGate {
     }
 }
 
-/// GPUI-free execution interface implemented by `lines-app` (paper/sim only in M2).
+/// GPUI-free execution interface implemented by `lines-app` (Lines paper accounts only in M2).
 pub trait ActionProvider: Send + Sync {
-    /// Whether M2 paper/sim acting is currently enabled in Settings.
+    /// Whether M2 paper acting is currently enabled in Settings.
     fn paper_acting_enabled(&self) -> bool;
 
     /// Validate a `stage_order` request against active accounts/symbols and capture the current
@@ -308,5 +307,30 @@ mod tests {
         let pending = gate.current_pending().unwrap();
         assert!(gate.decide(pending.id, true));
         assert_eq!(h.await.unwrap(), ApprovalOutcome::Approved);
+    }
+
+    /// A staged action whose waiter is dropped (the agent's connection closed, the server
+    /// stopping) leaves the queue, so the card can't approve an order nobody waits for.
+    #[tokio::test]
+    async fn a_dropped_action_request_leaves_the_queue() {
+        let gate = std::sync::Arc::new(OrderApprovalGate::require_approval());
+        let g = gate.clone();
+        let h = tokio::spawn(async move {
+            g.request(
+                &PeerInfo { pid: Some(12) },
+                ActionProposal::CancelOrder {
+                    account: "paper".into(),
+                    order_id: 8,
+                },
+                "Cancel #8".into(),
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(gate.current_pending().is_some());
+        h.abort();
+        let _ = h.await;
+        assert!(gate.current_pending().is_none());
     }
 }

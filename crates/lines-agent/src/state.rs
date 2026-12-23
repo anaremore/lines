@@ -61,7 +61,10 @@ pub struct PositionSummary {
     pub qty: String,
     pub avg_price: Option<String>,
     pub unrealised_pnl: Option<String>,
-    pub realised_pnl: String,
+    /// `None`: not reported per position (the core keeps realised P&L per account: the
+    /// account's day `realised_pnl` in `get_accounts`), never a made-up zero.
+    pub realised_pnl: Option<String>,
+    /// The price the open P&L was taken at (`None`: no price seen yet).
     pub mark_price: Option<String>,
 }
 

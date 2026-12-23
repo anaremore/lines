@@ -345,13 +345,13 @@ impl ControlLayer {
                 ToolDef {
                     name: "stage_order".to_owned(),
                     description:
-                        "Stage a paper/sim order for explicit in-app human approval (M2). Enforces TTL, price-drift check, and TradingCore AgentLimits. Never trades live accounts."
+                        "Stage a paper order for explicit in-app human approval (M2). Enforces TTL, price-drift check, and TradingCore AgentLimits. Never trades live accounts."
                             .to_owned(),
                     input_schema: json!({
                         "type": "object",
                         "required": ["account", "symbol", "side", "kind", "qty"],
                         "properties": {
-                            "account": { "type": "string", "description": "Paper/sim account id." },
+                            "account": { "type": "string", "description": "Lines paper account id." },
                             "symbol": { "type": "string", "description": "Product or contract symbol (must be in allowed_products)." },
                             "side": { "type": "string", "enum": ["buy", "sell"] },
                             "kind": { "type": "string", "enum": ["market", "limit", "stop"] },
@@ -369,7 +369,7 @@ impl ControlLayer {
                 ToolDef {
                     name: "cancel_order".to_owned(),
                     description:
-                        "Request cancellation of an open paper/sim order (requires in-app approval)."
+                        "Request cancellation of an open paper order (requires in-app approval)."
                             .to_owned(),
                     input_schema: json!({
                         "type": "object",
@@ -384,7 +384,7 @@ impl ControlLayer {
                 ToolDef {
                     name: "cancel_all_orders".to_owned(),
                     description:
-                        "Request cancelling all open orders on a paper/sim account (requires in-app approval)."
+                        "Request cancelling all open orders on a paper account (requires in-app approval)."
                             .to_owned(),
                     input_schema: json!({
                         "type": "object",
@@ -399,7 +399,7 @@ impl ControlLayer {
                 ToolDef {
                     name: "flatten_position".to_owned(),
                     description:
-                        "Request flattening an open paper/sim position (requires in-app approval)."
+                        "Request flattening an open paper position (requires in-app approval)."
                             .to_owned(),
                     input_schema: json!({
                         "type": "object",
@@ -1056,7 +1056,7 @@ mod tests {
                 qty: "2".into(),
                 avg_price: Some("6000.25".into()),
                 unrealised_pnl: Some("-25.00".into()),
-                realised_pnl: "125.00".into(),
+                realised_pnl: None,
                 mark_price: Some("6000.00".into()),
             }];
             let trunc = out.len() > limit;
