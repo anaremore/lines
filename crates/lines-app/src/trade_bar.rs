@@ -2419,7 +2419,7 @@ fn one_account_data(
     {
         if let Some(g) = s.guard(account) {
             // Time left on the core's clock (wall live, market time in replays).
-            let now = t.now(store);
+            let now = t.account_now(account, t.now(store));
             data.guard = guard_line(
                 g.state,
                 g.reason.as_deref().unwrap_or(""),
@@ -2456,7 +2456,7 @@ fn one_account_data(
             }
         }
         // The calendar: a release coming, or the account's news blackout, for this product.
-        if let Some(now) = t.now(store) {
+        if let Some(now) = t.account_now(account, t.now(store)) {
             let rule = s
                 .account(account)
                 .and_then(|a| crate::econ_ui::rule_of(&a.limits));
@@ -2640,6 +2640,19 @@ fn group_data(
             member_name(m)
         ))
     });
+    // Outside paper's hours beside a venue's member, whose orders still go.
+    let on_venue = |m: &AccountId| t.venue_of(m).flatten().is_some() && !t.is_read_only(m);
+    if data.blocked.is_none() && paper_closed(t, product, now) && members.iter().any(on_venue) {
+        data.blocked = members
+            .iter()
+            .find(|m| t.venue_of(m) == Some(None))
+            .map(|m| {
+                format!(
+                    "{}: {MARKET_CLOSED} · its orders are refused",
+                    member_name(m)
+                )
+            });
+    }
     finish_group(data, s, members, contract, &member_name);
 }
 
@@ -2763,6 +2776,15 @@ fn account_denial(
     }
 }
 
+/// Whether the paper broker refuses every order, exits too, because the market is closed (a
+/// venue decides for itself).
+fn paper_closed(t: &Trading, product: &Product, now: Option<lines_core::UtcMillis>) -> bool {
+    t.check_sessions
+        && lines_feed::catalog::sessions(product.id)
+            .zip(now)
+            .is_some_and(|(cal, now)| !cal.is_open(now))
+}
+
 /// The pane's [`Denial`], under the cache lock. A group's side is refused only when every
 /// member's is (each member's order, at its own size, is checked alone), or when their
 /// positions differ.
@@ -2781,11 +2803,7 @@ fn denial(
     };
     let contract = contract_of(store);
     let market = t.now(store);
-    // The paper broker's own check (exits too); a venue decides for itself.
-    let closed = t.check_sessions
-        && lines_feed::catalog::sessions(product.id)
-            .zip(market)
-            .is_some_and(|(cal, now)| !cal.is_open(now));
+    let closed = paper_closed(t, product, market);
     let one = |a: &AccountId, size: i64| {
         let d = account_denial(s, a, contract, product, size, t.account_now(a, market));
         if closed && t.venue_of(a).flatten().is_none() && !(d.buy && d.sell) {
