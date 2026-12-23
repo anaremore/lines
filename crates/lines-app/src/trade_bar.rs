@@ -256,6 +256,13 @@ pub(crate) fn moved_to(
 }
 
 impl PaneTrade {
+    /// Whether the trading panel has a field being typed in (the bracket-preset editor, the
+    /// Qty field, an order's size): plain keys (Space, brackets, arrows) are its, never a
+    /// replay's.
+    pub fn takes_text(&self) -> bool {
+        self.editor.is_some() || self.qty_edit.is_some() || self.resize_edit.is_some()
+    }
+
     pub fn new(saved: Option<&TradeDoc>, cx: &App) -> PaneTrade {
         Self::with(saved, Trading::try_global(cx))
     }
@@ -9665,6 +9672,27 @@ mod exit_tests {
         let mut pt = PaneTrade::with(None, None);
         pt.account = Some(AccountId::new("paper"));
         pt
+    }
+
+    /// The bracket editor and the size fields take typed text, so a replay's plain keys
+    /// (Space, `[`, `]`, arrows) go to them.
+    #[test]
+    fn the_panel_takes_text_while_a_field_is_typed() {
+        let mut pt = pane_trade();
+        assert!(!pt.takes_text());
+        let es = catalog::get(catalog::ES).unwrap();
+        pt.editor = Some(crate::brackets::Editor::new(
+            &es,
+            crate::brackets::BracketUnits::default(),
+            &[],
+        ));
+        assert!(pt.takes_text());
+        pt.editor = None;
+        pt.qty_edit = Some("3".into());
+        assert!(pt.takes_text());
+        pt.qty_edit = None;
+        pt.resize_edit = Some((lines_trading::OrderId(7), "2".into()));
+        assert!(pt.takes_text());
     }
 
     #[test]

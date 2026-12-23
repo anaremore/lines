@@ -1729,10 +1729,10 @@ pub fn next_grouping(g: u32, back: bool) -> u32 {
 }
 
 impl DomView {
-    /// Taking typed text now (the symbol picker): the workspace leaves plain and Alt keys
-    /// to it (`commands::runs_while_typing`).
+    /// Taking typed text now (the symbol picker, the bracket editor, a size field): the
+    /// workspace leaves plain and Alt keys to it (`commands::runs_while_typing`).
     pub fn takes_text(&self) -> bool {
-        self.picker.is_open()
+        self.picker.is_open() || self.trade.takes_text()
     }
 }
 
@@ -2040,5 +2040,27 @@ mod tests {
         assert_eq!(next_grouping(3, false), 5, "custom rejoins the presets");
         assert_eq!(next_grouping(1, true), 25);
         assert_eq!(next_grouping(10, true), 5);
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod typing_tests {
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+
+    /// The DOM takes typed text while its panel's Qty field is typed in, so the workspace
+    /// leaves the replay's keys to it.
+    #[gpui::test]
+    fn a_dom_takes_text_while_a_size_is_typed(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let feed = crate::chart_view::symbol_studies_tests::feed(lines_feed::catalog::ES);
+        let theme = Theme::dark(Default::default());
+        let d = cx.new(|cx| DomView::new(feed, theme, true, Default::default(), cx));
+        d.update(cx, |d, _| {
+            assert!(!d.takes_text());
+            d.trade.qty_edit = Some("3".into());
+            assert!(d.takes_text());
+        });
     }
 }
