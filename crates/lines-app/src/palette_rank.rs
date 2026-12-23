@@ -70,7 +70,7 @@ impl PaletteHistory {
 
 /// Commands that send or cancel orders, arm trading, start or stop strategies (Stop flattens),
 /// steer the trade copier (Match leader sends market orders, Resume lets copies go), restart the
-/// app, or close a pane (no way back): never remembered, so never ranked up by use or recalled
+/// app, or close a pane: never remembered, so never ranked up by use or recalled
 /// with ↑, however often they ran.
 pub fn never_boosted(c: Command) -> bool {
     use crate::commands::StrategyCmd as S;

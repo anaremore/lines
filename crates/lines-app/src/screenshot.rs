@@ -125,7 +125,7 @@ pub struct Shot {
     pub ui_zoom_to: Option<u16>,
     /// `--ui-font`: the UI font (else the built-in IBM Plex Sans, whatever is saved).
     pub ui_font: Option<String>,
-    /// A workspace prompt opens (`--prompt palette[:QUERY]|open|save`).
+    /// A workspace prompt opens (`--prompt`).
     pub prompt: Option<String>,
     /// Every pop-up panel as if dragged here (`--panel-at X,Y`).
     pub panel_at: Option<(f32, f32)>,

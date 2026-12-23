@@ -86,6 +86,8 @@ fn command(cmd: Command) -> Option<Command> {
         Command::ToggleDrawingTools => Some(cmd),
         // An order tag's menu (no key reaches here with one).
         Command::Order(_) => Some(cmd),
+        // The footer's Undo.
+        Command::Undo => Some(cmd),
         // A legend row's menu; adding to every chart of a tab is the main window's.
         Command::Study(s) if s != crate::commands::StudyCmd::AddToTab => Some(cmd),
         // The UI zoom is app-wide: its keys work from every window.
@@ -400,8 +402,8 @@ impl PaneWindow {
                 let pane = !APP_WIDE(c);
                 cx.defer(move |cx| crate::workspace::run_on_pane(id, c, pane, cx));
             }
-            Some(Command::Study(crate::commands::StudyCmd::Undo)) => {
-                crate::workspace::undo_study(cx);
+            Some(Command::Undo) => {
+                crate::workspace::undo::undo(window.window_handle().window_id(), cx);
             }
             Some(Command::Study(s)) => {
                 if let PaneHandle::Chart(chart) = &self.handle {

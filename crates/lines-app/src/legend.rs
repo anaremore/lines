@@ -10,8 +10,6 @@
 //! - Undo restores the studies exactly as they were, and only if nothing changed them since
 //!   ([`Undo::restore`]).
 
-use std::time::Instant;
-
 use crate::study_menu::{StudyRef, StudyScope, StudySet};
 
 /// A legend row's bounds (window px): left, top, width, height.
@@ -30,6 +28,15 @@ pub fn removed_text(name: &str, scope: &StudyScope) -> String {
     match scope {
         StudyScope::Symbol(s) => format!("Removed {name} from {s} charts"),
         StudyScope::Chart(_) => format!("Removed {name} from this chart"),
+    }
+}
+
+/// "Applied Open drive to ES charts": template `name` on the symbol's charts, or on one chart
+/// with studies of its own.
+pub fn applied_text(name: &str, scope: &StudyScope) -> String {
+    match scope {
+        StudyScope::Symbol(s) => format!("Applied {name} to {s} charts"),
+        StudyScope::Chart(_) => format!("Applied {name} to this chart"),
     }
 }
 
@@ -65,14 +72,12 @@ pub fn study_spec_arg(s: &str) -> Result<String, String> {
     study_spec(s).map(|_| s.to_owned())
 }
 
-/// A removal that can be undone: the studies before it and right after it.
+/// A removal or an applied template that can be undone: the studies before it and right after.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Undo {
     pub text: String,
     pub before: StudySet,
     pub after: StudySet,
-    /// When the footer drops it.
-    pub until: Instant,
     /// The product whose shared set it was removed from (decision 0039); `None`: a chart's
     /// own studies. Undo goes to that set if the chart is gone or shows another since.
     pub product: Option<u32>,
@@ -86,11 +91,6 @@ impl Undo {
     /// never thrown away).
     pub fn restore(&self, now: &StudySet) -> Option<&StudySet> {
         (*now == self.after).then_some(&self.before)
-    }
-
-    /// Still offered at `now`.
-    pub fn live(&self, now: Instant) -> bool {
-        now < self.until
     }
 }
 
@@ -164,7 +164,6 @@ mod tests {
             text: "Removed VWAP from ES charts".into(),
             before: before.clone(),
             after: after.clone(),
-            until: Instant::now() + crate::notice::NOTICE_TTL,
             product: Some(1),
             on: 1,
         };
@@ -172,8 +171,6 @@ mod tests {
         let mut later = after.clone();
         later.apply(&StudyAction::AddVwap(Reset::Weekly));
         assert_eq!(u.restore(&later), None);
-        assert!(u.live(Instant::now()));
-        assert!(!u.live(u.until));
     }
 
     /// Hiding keeps the study's whole configuration: shown again, it is exactly as it was.

@@ -1817,3 +1817,33 @@ fn session_levels_add_edit_and_remove() {
     set.apply(&StudyAction::Remove(StudyRef::Session(0)));
     assert!(set.indicators.is_empty());
 }
+
+/// A template deleted or saved over comes back exactly, at its place, unless it changed again.
+#[test]
+fn a_template_change_can_be_taken_back() {
+    let mut other = StudySet::default();
+    other.apply(&StudyAction::AddVolume);
+    let mut t = Vec::new();
+    for name in ["a", "b", "c"] {
+        assert_eq!(edit_template(&mut t, name, Some(StudySet::default())), None);
+    }
+    let was = t.clone();
+    let u = edit_template(&mut t, "b", None).unwrap();
+    assert_eq!(t.len(), 2);
+    assert!(u.restore(&mut t));
+    assert_eq!(t, was);
+    assert!(!u.restore(&mut t), "once");
+
+    let u = edit_template(&mut t, "b", Some(other.clone())).unwrap();
+    assert!(u.restore(&mut t));
+    assert_eq!(t, was);
+    // Saved again since: left as it is now.
+    let u = edit_template(&mut t, "b", None).unwrap();
+    edit_template(&mut t, "b", Some(other));
+    let now = t.clone();
+    assert!(!u.restore(&mut t));
+    assert_eq!(t, now);
+    // Nothing changed: nothing to take back.
+    assert_eq!(edit_template(&mut t, "a", Some(StudySet::default())), None);
+    assert_eq!(edit_template(&mut t, "gone", None), None);
+}

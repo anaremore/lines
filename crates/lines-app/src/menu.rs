@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(m.key("x"), MenuKey::Ignored);
         assert_eq!(
             MenuItem::of(Command::ReopenTab, false).label,
-            "Reopen closed tab"
+            "Reopen closed tab or pane"
         );
     }
 

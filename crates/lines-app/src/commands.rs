@@ -48,8 +48,12 @@ pub enum Command {
     TogglePinTab,
     /// Close every tab of the window but the active one and the pinned ones.
     CloseOtherTabs,
-    /// Reopen the most recently closed tab.
+    /// Bring back the tab or pane closed last, or the layout a preset or Show as replaced
+    /// (`crate::workspace::undo`).
     ReopenTab,
+    /// The footer's Undo: take back the change it names. Only there: no key, not in the
+    /// palette.
+    Undo,
     NextTab,
     PrevTab,
     SelectTab(usize),
@@ -72,6 +76,8 @@ pub enum Command {
     /// Commands, listening: tap-to-speak into its query (`crate::voice_input`). Unbound by
     /// default (Alt+V is the chart's outside Commands; Ctrl+Alt is AltGr on Windows).
     VoiceCommands,
+    /// Save the open workspace under its name (a built-in or unsaved one asks for a name).
+    Save,
     SaveAs,
     Open,
     /// Restart into the downloaded, verified update (held while anything is trading).
@@ -281,8 +287,6 @@ pub enum StudyCmd {
     Move(bool),
     /// Remove it (Undo in the footer).
     Remove,
-    /// Put the study just removed back (the footer's Undo).
-    Undo,
 }
 
 /// What an order's tag menu does: the same paths as its tag's controls and the DOM.
@@ -570,6 +574,7 @@ pub const BINDINGS: &[Binding] = &[
     b(Command::Menu, false, true, false, "f10"),
     b(Command::Menu, true, false, false, "."),
     b(Command::Palette, true, true, false, "p"),
+    b(Command::Save, true, false, false, "s"),
     b(Command::SaveAs, true, true, false, "s"),
     b(Command::Open, true, false, false, "o"),
     // Ctrl+Shift+J: every open position, on every account.
@@ -942,7 +947,8 @@ pub fn label(c: Command) -> String {
         Command::RenameTab => "Rename tab…".into(),
         Command::TogglePinTab => "Pin tab".into(),
         Command::CloseOtherTabs => "Close other tabs".into(),
-        Command::ReopenTab => "Reopen closed tab".into(),
+        Command::ReopenTab => "Reopen closed tab or pane".into(),
+        Command::Undo => "Undo".into(),
         Command::NextTab => "Next tab".into(),
         Command::PrevTab => "Previous tab".into(),
         Command::SelectTab(i) => format!("Go to tab {}", i + 1),
@@ -959,6 +965,7 @@ pub fn label(c: Command) -> String {
         Command::Menu => "Pane menu".into(),
         Command::Palette => "Command palette".into(),
         Command::VoiceCommands => "Commands: voice input".into(),
+        Command::Save => "Save workspace".into(),
         Command::SaveAs => "Save workspace as…".into(),
         Command::Open => "Open workspace…".into(),
         Command::RestartToUpdate => "Restart to update".into(),
@@ -1102,7 +1109,6 @@ pub fn label(c: Command) -> String {
             StudyCmd::Move(true) => "Move up",
             StudyCmd::Move(false) => "Move down",
             StudyCmd::Remove => "Remove",
-            StudyCmd::Undo => "Undo study removal",
         }
         .into(),
         Command::Order(o) => match o {
@@ -1259,6 +1265,7 @@ pub fn palette() -> Vec<Command> {
         Command::SeparateStudies,
         Command::TimeframeMenu,
         Command::TickBarsContinuous,
+        Command::Save,
         Command::SaveAs,
         Command::Open,
         Command::ResetPanels,
@@ -1634,6 +1641,7 @@ mod tests {
         assert_eq!(command_for(&split), Some(Command::Split(Axis::Row)));
         assert!(!runs_while_typing(&split, Command::Split(Axis::Row)));
         assert_eq!(cmd("shift-f10"), Some(Command::Menu));
+        assert_eq!(c("s"), Some(Command::Save));
         assert_eq!(c("shift-s"), Some(Command::SaveAs));
         assert_eq!(c("o"), Some(Command::Open));
         assert_eq!(c("shift-j"), Some(Command::OpenPositions));

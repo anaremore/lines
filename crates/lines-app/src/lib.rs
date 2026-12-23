@@ -828,7 +828,9 @@ struct Cli {
     #[arg(long, requires = "screenshot", value_parser = zoom::parse_step)]
     ui_zoom_to: Option<u16>,
     /// Screenshot: open a workspace prompt: `palette` (`palette:QUERY` typed into it), `open`
-    /// (Open workspace), `save` (Save workspace as), `guardrails`, `calendar` or `replay`
+    /// (Open workspace; `open:NAME` with NAME left unsaved), `save` (Save workspace as;
+    /// `save:NAME` where another has the name), `layout:PRESET` (applied, with the footer's
+    /// Undo), `guardrails`, `calendar` or `replay`
     /// (`replay:QUERY`; Open recording… on synthetic rows).
     #[arg(long, requires = "screenshot")]
     prompt: Option<String>,

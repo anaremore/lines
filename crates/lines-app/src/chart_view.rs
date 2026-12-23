@@ -83,7 +83,6 @@ use crate::popover::{self, Kind};
 use crate::profile::{ProfileConfig, VolumeProfileLayer};
 use crate::study_menu::{
     Item, MenuCmd, MenuInput, SourceInfo, StudyAction, StudyMenu, StudyRef, StudySet, anchor_at,
-    save_template,
 };
 use crate::study_style::StudyStyles;
 use crate::theme::Theme;
@@ -1983,21 +1982,15 @@ impl ChartView {
                     .find(|t| t.name == name)
                     .map(|t| t.set.clone());
                 if let Some(set) = t {
-                    let mut s = self.study_set();
-                    s.apply(&StudyAction::Replace(Box::new(set)));
-                    self.set_study_set(s);
+                    self.apply_template(&name, set, cx);
                 }
             }
             Some(MenuCmd::DeleteTemplate(name)) => {
-                crate::picker_view::update_settings(cx, |s| {
-                    s.study_templates.retain(|t| t.name != name)
-                });
+                self.edit_template(format!("Deleted template {name}"), &name, None, cx);
             }
             Some(MenuCmd::SaveTemplate(name)) => {
                 let set = self.study_set();
-                crate::picker_view::update_settings(cx, |s| {
-                    save_template(&mut s.study_templates, &name, set)
-                });
+                self.edit_template(format!("Replaced template {name}"), &name, Some(set), cx);
             }
             Some(MenuCmd::SaveDefault) => {
                 // The studies and whether this chart shows its trade history.
@@ -4040,8 +4033,8 @@ impl ChartView {
             }
             StudyCmd::Settings => self.open_study_settings(r, cx),
             StudyCmd::Remove => self.remove_study(r, cx),
-            // The workspace's: every chart of the tab (`study_copy`), and the footer's Undo.
-            StudyCmd::AddToTab | StudyCmd::Undo => {}
+            // The workspace's: every chart of the tab (`study_copy`).
+            StudyCmd::AddToTab => {}
         }
         cx.notify();
     }
@@ -4082,6 +4075,54 @@ impl ChartView {
         }
     }
 
+    /// Every study of template `name` in place of the ones shown (the symbol's, or this
+    /// chart's own), with Undo in the footer.
+    fn apply_template(&mut self, name: &str, set: StudySet, cx: &mut Context<Self>) {
+        // Over the symbol's newest set, and published at once, as a removal is.
+        self.sync_symbol_studies(cx);
+        let before = self.study_set();
+        let mut s = before.clone();
+        s.apply(&StudyAction::Replace(Box::new(set)));
+        self.set_study_set(s);
+        let after = self.study_set();
+        self.sync_symbol_studies(cx);
+        if after == before {
+            return;
+        }
+        let undo = crate::legend::Undo {
+            text: crate::legend::applied_text(name, &self.studies_scope()),
+            before,
+            after,
+            product: self.shared_product(),
+            on: self.instrument.id.0,
+        };
+        self.offer_study_undo(undo, cx);
+    }
+
+    fn offer_study_undo(&self, u: crate::legend::Undo, cx: &mut Context<Self>) {
+        use crate::workspace::undo::{What, offer};
+        let me = cx.entity().downgrade();
+        offer(u.text.clone(), What::Study(u, me), cx);
+    }
+
+    /// Save template `name` as `set` (`None`: delete it); with Undo, saying `text`, when that
+    /// changed one that was there.
+    fn edit_template(
+        &mut self,
+        text: String,
+        name: &str,
+        set: Option<StudySet>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut undo = None;
+        crate::picker_view::update_settings(cx, |s| {
+            undo = crate::study_menu::edit_template(&mut s.study_templates, name, set)
+        });
+        if let Some(u) = undo {
+            crate::workspace::undo::offer(text, crate::workspace::undo::What::Template(u), cx);
+        }
+    }
+
     /// Remove study `r`, with Undo in the footer naming whose studies changed: the symbol's
     /// (every chart of it) or this chart's own.
     fn remove_study(&mut self, r: StudyRef, cx: &mut Context<Self>) {
@@ -4090,7 +4131,7 @@ impl ChartView {
         self.sync_symbol_studies(cx);
         if let Some(undo) = self.removal(r) {
             self.sync_symbol_studies(cx);
-            crate::workspace::offer_study_undo(undo, cx.entity().downgrade(), cx);
+            self.offer_study_undo(undo, cx);
         }
         cx.notify();
     }
@@ -4113,7 +4154,6 @@ impl ChartView {
             text,
             before,
             after,
-            until: Instant::now() + crate::notice::NOTICE_TTL,
             product: self.shared_product(),
             on: self.instrument.id.0,
         })
