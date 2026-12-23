@@ -95,16 +95,16 @@ pub(crate) fn input(
         })
     });
     let mut links: Vec<Link> = Vec::new();
-    // A study just removed: Undo, first (never hidden by the footer's menu).
-    if let Some((u, _)) = ws
-        .study_undo
+    // Something just removed or replaced: Undo, first (never hidden by the footer's menu).
+    if let Some(u) = ws
+        .undo
         .as_ref()
-        .filter(|(u, _)| u.live(std::time::Instant::now()))
+        .filter(|u| u.live(std::time::Instant::now()))
     {
         links.push((
             LinkKind::Undo,
             format!("{} · Undo", u.text),
-            Some(Command::Study(crate::commands::StudyCmd::Undo)),
+            Some(Command::Undo),
         ));
     }
     if let Some(text) = ws.open_positions.and_then(crate::positions::open_label) {

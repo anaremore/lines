@@ -2728,5 +2728,52 @@ pub fn save_template(templates: &mut Vec<StudyTemplate>, name: &str, set: StudyS
     }
 }
 
+/// Save template `name` as `set`, or delete it (`None`). `Some`: how to take that back, when
+/// it changed a template that was there (a new one is deleted from its row).
+pub fn edit_template(
+    templates: &mut Vec<StudyTemplate>,
+    name: &str,
+    set: Option<StudySet>,
+) -> Option<TemplateUndo> {
+    let was = templates
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.name == name)
+        .map(|(i, t)| (i, t.clone()));
+    match &set {
+        Some(set) => save_template(templates, name, set.clone()),
+        None => templates.retain(|t| t.name != name),
+    }
+    let (at, before) = was?;
+    (set.as_ref() != Some(&before.set)).then_some(TemplateUndo {
+        at,
+        before,
+        after: set,
+    })
+}
+
+/// A study template deleted or saved over: what it was, and what the change left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemplateUndo {
+    at: usize,
+    before: StudyTemplate,
+    after: Option<StudySet>,
+}
+
+impl TemplateUndo {
+    /// The template as it was, unless one of its name was saved or deleted since (`false`).
+    pub fn restore(&self, templates: &mut Vec<StudyTemplate>) -> bool {
+        let now = templates.iter_mut().find(|t| t.name == self.before.name);
+        if now.as_ref().map(|t| &t.set) != self.after.as_ref() {
+            return false;
+        }
+        match now {
+            Some(t) => *t = self.before.clone(),
+            None => templates.insert(self.at.min(templates.len()), self.before.clone()),
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -35,6 +35,8 @@ use gpui::{
 };
 use lines_core::{Price, UtcMillis};
 
+pub(crate) mod undo;
+
 use crate::chain_view::ChainView;
 use crate::chart_view::{ChartView, CrosshairTime, Fixture};
 use crate::commands::{self, Command, StrategyCmd};
@@ -92,8 +94,8 @@ fn tab_x0() -> f32 {
 const GRAB: f32 = crate::layout::DIVIDER_GRAB;
 /// A tab drag starts after this much movement.
 const DRAG_START: f32 = 6.0;
-/// Closed tabs kept for "Reopen closed tab".
-const CLOSED_TABS: usize = 10;
+/// The most tabs Close other tabs closes at once (Reopen brings each back, one at a time).
+const CLOSE_AT_ONCE: usize = 10;
 /// A docked pane's neighbour keeps this share.
 const DOCK_SHARE: f32 = 0.72;
 
@@ -152,8 +154,13 @@ pub struct Workspace {
     pub windows: Vec<WindowHandle<WindowView>>,
     /// Windows holding one detached pane each (the pane stays in its tab's layout).
     pub pane_windows: Vec<WindowHandle<PaneWindow>>,
-    /// Recently closed tabs with the index they had (in-memory only).
-    closed_tabs: tabstate::ClosedTabs<TabDoc>,
+    /// Recently closed tabs and panes, and the layouts presets replaced (in-memory only).
+    closed: undo::Closed,
+    /// Layouts Open workspace replaced with changes their files don't have, newest first
+    /// (in-memory only).
+    left: Vec<undo::Left>,
+    /// The open workspace as it was last saved or opened (this run).
+    saved: Option<WorkspaceDoc>,
     /// The chart that last had focus in a main window (where "Dock beside chart" goes).
     last_chart: Option<PaneId>,
     /// What's wrong with a trigger, if anything (`chain_lines::trigger_status`), kept fresh by
@@ -168,9 +175,9 @@ pub struct Workspace {
     /// Problems and refusals shown inline in the footer (`crate::notice`: repeats counted,
     /// refusals expire, problems that need action stay until dismissed).
     pub notices: Notices,
-    /// A study just removed from a chart (its legend's ×, Del, its menu, a lower pane's ×):
-    /// Undo in the footer for `notice::NOTICE_TTL` (`crate::legend`).
-    pub(crate) study_undo: Option<(crate::legend::Undo, gpui::WeakEntity<ChartView>)>,
+    /// The last change the footer can take back, for `notice::NOTICE_TTL` ([`undo`]): a study
+    /// removed, a pane closed, a preset applied, another workspace opened…
+    pub(crate) undo: Option<undo::FooterUndo>,
     /// Show the chart header's performance stats (feed rate, paints/s, paint time): a
     /// workspace preference, off by default.
     pub show_perf_stats: bool,
@@ -203,13 +210,15 @@ impl Workspace {
             feed_words: Vec::new(),
             windows: Vec::new(),
             pane_windows: Vec::new(),
-            closed_tabs: tabstate::ClosedTabs::new(CLOSED_TABS),
+            closed: undo::Closed::default(),
+            left: Vec::new(),
+            saved: None,
             last_chart: None,
             trigger_status: None,
             open_positions: None,
             update_label: None,
             notices: Notices::default(),
-            study_undo: None,
+            undo: None,
             show_perf_stats: false,
             show_latency_hud: false,
             autosave: None,
@@ -255,6 +264,9 @@ fn env(cx: &App) -> Rc<PaneEnv> {
 }
 
 // ---- panes ----------------------------------------------------------------------------------
+
+/// What a pane shows: its target and data source.
+type Market = (Option<wsdoc::TargetDoc>, Option<String>);
 
 /// A pane's identity for the lifetime of the app (unique across windows, so tabs can move).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -769,12 +781,22 @@ struct TabDrag {
     active: bool,
 }
 
+/// A row of Open workspace.
+enum OpenRow {
+    /// A layout left without saving.
+    Left(undo::Left),
+    /// A saved or built-in workspace.
+    Named(String),
+}
+
 /// The prompts' typed fields (Save as, Rename tab, Go to) are `crate::text_edit` fields: a
 /// caret, a selection, word keys and the mouse.
 enum Prompt {
     SaveAs {
         text: TextEdit,
         error: Option<String>,
+        /// The other workspace of this name that Enter now replaces: it said so.
+        replaces: Option<String>,
     },
     /// Rename the tab it was opened for (empty: named after its symbols again).
     RenameTab {
@@ -784,7 +806,7 @@ enum Prompt {
         tab: usize,
     },
     Open {
-        items: Vec<String>,
+        items: Vec<OpenRow>,
         selected: usize,
         error: Option<String>,
     },
@@ -1042,12 +1064,19 @@ impl WindowView {
 
     /// Build a tab from its saved form.
     fn build_tab(doc: &TabDoc, cx: &mut App) -> Tab {
+        Self::build_tab_as(doc, &[], cx)
+    }
+
+    /// [`WindowView::build_tab`], its panes with the ids they had before (`ids`, in layout
+    /// order; new ones past its end): a pane closed from the tab still finds its place.
+    fn build_tab_as(doc: &TabDoc, ids: &[PaneId], cx: &mut App) -> Tab {
+        let mut had = ids.iter().copied();
         let mut panes = HashMap::new();
         let mut state = HashMap::new();
         let mut pending_windows = Vec::new();
         let mut ids = Vec::new();
         let layout = doc.layout.map(&mut |p| {
-            let id = PaneId::next();
+            let id = had.next().unwrap_or_else(PaneId::next);
             ids.push((id, p.clone()));
             id
         });
@@ -1617,8 +1646,8 @@ impl WindowView {
         )
     }
 
-    /// Close every tab but `keep` and the pinned ones (`tabstate::close_others`). Never more
-    /// than Reopen closed tab can bring back: past that it says so and closes nothing.
+    /// Close every tab but `keep` and the pinned ones (`tabstate::close_others`): up to
+    /// [`CLOSE_AT_ONCE`]; past that it says so and closes nothing.
     fn close_other_tabs(&mut self, keep: usize, window: &mut Window, cx: &mut Context<Self>) {
         let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
         let close = tabstate::close_others(&pinned, keep);
@@ -1626,10 +1655,10 @@ impl WindowView {
             self.refuse("No other unpinned tabs to close", cx);
             return;
         }
-        if close.len() > CLOSED_TABS {
+        if close.len() > CLOSE_AT_ONCE {
             self.refuse(
                 &format!(
-                    "Close other tabs would close {} tabs; Reopen keeps {CLOSED_TABS}: close some first",
+                    "Close other tabs would close {} tabs; it closes {CLOSE_AT_ONCE} at most: close some first",
                     close.len()
                 ),
                 cx,
@@ -1778,8 +1807,12 @@ impl WindowView {
                     self.refuse(e, cx);
                 }
             }
-            Command::CloseTab => self.close_tab(self.active, window, cx),
-            Command::ReopenTab => self.reopen_tab(window, cx),
+            Command::CloseTab => {
+                self.close_tab(self.active, window, cx);
+            }
+            Command::ReopenTab => {
+                undo::reopen(self.window_id, cx);
+            }
             Command::HidePane => {
                 let tab = self.tab();
                 match tabstate::hide(&tab.order(), &tab.leaves(cx), tab.focused) {
@@ -2028,7 +2061,7 @@ impl WindowView {
             }
             // A legend row's menu: that study, on the focused chart (where it was opened).
             // The footer's Undo (any window's).
-            Command::Study(crate::commands::StudyCmd::Undo) => undo_study(cx),
+            Command::Undo => undo::undo(self.window_id, cx),
             Command::Study(s) => {
                 let Some(PaneHandle::Chart(chart)) = self.tab().focused_handle().cloned() else {
                     return;
@@ -2202,6 +2235,15 @@ impl WindowView {
                 tab.pinned = !tab.pinned;
             }
             Command::CloseOtherTabs => self.close_other_tabs(self.active, window, cx),
+            Command::Save => {
+                let name = cx.global::<Workspace>().name.clone();
+                // A built-in layout, or one never saved, needs a name first.
+                if wsdoc::valid_name(&name).is_ok() && named_exists(&name, cx) {
+                    cx.defer(move |cx| save_named(&name, cx));
+                } else {
+                    self.run(Command::SaveAs, window, cx);
+                }
+            }
             Command::SaveAs => {
                 let name = cx.global::<Workspace>().name.clone();
                 self.prompt = Some(Prompt::SaveAs {
@@ -2211,6 +2253,7 @@ impl WindowView {
                         String::new()
                     }),
                     error: None,
+                    replaces: None,
                 });
             }
             Command::RestartToUpdate => {
@@ -2229,12 +2272,17 @@ impl WindowView {
             }
             Command::Open => {
                 let ws = cx.global::<Workspace>();
-                let mut items = ws
+                let named = ws
                     .config_dir
                     .as_deref()
                     .map(persist::list_named)
                     .unwrap_or_default();
-                items.extend(["pair", "trading", "1x2", "2x2", "1+2", "chart"].map(String::from));
+                let mut items: Vec<OpenRow> = ws.left.iter().cloned().map(OpenRow::Left).collect();
+                items.extend(named.into_iter().map(OpenRow::Named));
+                items.extend(
+                    ["pair", "trading", "1x2", "2x2", "1+2", "chart"]
+                        .map(|n| OpenRow::Named(n.to_owned())),
+                );
                 self.prompt = Some(Prompt::Open {
                     items,
                     selected: 0,
@@ -2392,19 +2440,6 @@ impl WindowView {
             .collect()
     }
 
-    /// Reopen the most recently closed tab where it was (layout, panes and states as saved).
-    fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.tabs.len();
-        let Some((doc, i)) = cx.global_mut::<Workspace>().closed_tabs.pop(len) else {
-            self.refuse("no closed tab to reopen", cx);
-            return;
-        };
-        let tab = Self::build_tab(&doc, cx);
-        let i = i.min(self.tabs.len());
-        self.adopt_at(i, tab, cx);
-        self.activate_tab(i, window, cx);
-    }
-
     /// Put pane `id` of the active tab into its own window, at screen position `at` (default:
     /// where the pane was), keeping its leaf here for re-attaching.
     fn pop_out(
@@ -2486,12 +2521,6 @@ impl WindowView {
         cx.notify();
     }
 
-    fn focused_target(&self, cx: &App) -> Option<wsdoc::TargetDoc> {
-        self.tab()
-            .focused_handle()
-            .and_then(|h| h.feed(cx).target_doc)
-    }
-
     fn move_focus(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab();
         let area = self.content_area(window, cx);
@@ -2540,13 +2569,20 @@ impl WindowView {
         self.focus_pane(new_id, window, cx);
     }
 
+    /// Close the focused pane; the footer's Undo and Reopen bring it back.
     fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::popover::close_any(cx);
-        let tab = self.tab_mut();
+        let tab = self.tab();
         let focused = tab.focused;
         let Some(i) = tab.layout.index_of(&focused) else {
             return;
         };
+        let place = tab.layout.place_of(&focused);
+        let gone = tab
+            .focused_handle()
+            .cloned()
+            .map(|h| (undo::pane_name(&h, cx), h.doc(cx)));
+        let tab = self.tab_mut();
         let layout = std::mem::replace(&mut tab.layout, Layout::Pane(focused));
         match layout.remove_leaf(&focused) {
             Ok(Some(rest)) => {
@@ -2579,25 +2615,46 @@ impl WindowView {
                 if let Some(n) = next {
                     self.focus_pane(n, window, cx);
                 }
+                if let (Some((name, doc)), Some(place)) = (gone, place) {
+                    let doc = Box::new(doc);
+                    let id = focused;
+                    self.offer_gone(
+                        format!("Closed {name}"),
+                        undo::Gone::Pane { doc, id, place },
+                        cx,
+                    );
+                }
             }
             Ok(None) => {
                 tab.layout = Layout::Pane(focused);
-                self.close_tab(self.active, window, cx);
+                let n = self.close_tab(self.active, window, cx);
+                if let (Some((name, _)), Some(n)) = (gone, n) {
+                    let text = format!("Closed {name}");
+                    cx.defer(move |cx| undo::offer(text, undo::What::Gone(n), cx));
+                }
             }
             Err(l) => tab.layout = l,
         }
     }
 
-    /// Close tab `i`; Reopen closed tab brings it back (so no confirmation). The last tab of
+    /// Keep `gone` for Reopen, and offer Undo in every footer, this window's too.
+    fn offer_gone(&mut self, text: String, gone: undo::Gone, cx: &mut Context<Self>) {
+        let at = self.active;
+        let n = cx.global_mut::<Workspace>().closed.push(gone, at);
+        cx.defer(move |cx| undo::offer(text, undo::What::Gone(n), cx));
+    }
+
+    /// Close tab `i` (its number for Undo); Reopen brings it back (so no confirmation). The last tab of
     /// another window closes that window; the last tab of the last window is replaced with a
     /// fresh one, so closing always does something visible.
-    fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> Option<u64> {
         if i >= self.tabs.len() {
-            return;
+            return None;
         }
-        let doc = self.tabs[i].doc(cx);
-        let windows = cx.global::<Workspace>().windows.len();
-        cx.global_mut::<Workspace>().closed_tabs.push(doc, i);
+        let (doc, ids) = (self.tabs[i].doc(cx), self.tabs[i].order());
+        let ws = cx.global_mut::<Workspace>();
+        let windows = ws.windows.len();
+        let n = ws.closed.push(undo::Gone::Tab(doc, ids), i);
         // Detached panes of the closed tab lose their windows (kept in the closed tab's doc).
         cx.defer(prune_pane_windows);
         // Dropping a tab drops its panes; the registry stops feeds nobody else watches.
@@ -2616,8 +2673,10 @@ impl WindowView {
                 self.activate_tab_scrolling(active, scroll, window, cx);
             }
         }
+        Some(n)
     }
 
+    /// Show as: the focused pane becomes a `kind`; Undo and Reopen bring the old one back.
     fn set_kind(&mut self, kind: PaneKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(h) = self.tab().focused_handle().cloned() else {
             return;
@@ -2625,9 +2684,10 @@ impl WindowView {
         if h.kind() == kind {
             return;
         }
+        let was = undo::pane_name(&h, cx);
         let old = h.doc(cx);
-        let mut doc = PaneDoc::new(kind, old.link, old.target);
-        doc.source = old.source;
+        let mut doc = PaneDoc::new(kind, old.link, old.target.clone());
+        doc.source = old.source.clone();
         let id = self.tab().focused;
         let handle = make_pane(&doc, cx);
         let subs = self.subscribe(id, &handle, cx);
@@ -2640,6 +2700,9 @@ impl WindowView {
         );
         self.sync_visibility(cx);
         self.focus_pane(id, window, cx);
+        let doc = Box::new(old);
+        let gone = undo::Gone::Kind { doc, id, now: kind };
+        self.offer_gone(undo::kind_text(&was, kind), gone, cx);
     }
 
     fn set_link(&mut self, link: LinkGroup, my_window: gpui::WindowId, cx: &mut Context<Self>) {
@@ -2686,12 +2749,9 @@ impl WindowView {
         }
     }
 
-    /// Each link group's market: the target of some pane in it, anywhere in the workspace.
-    fn group_targets(
-        &self,
-        my_window: gpui::WindowId,
-        cx: &mut App,
-    ) -> HashMap<u8, Option<wsdoc::TargetDoc>> {
+    /// Each link group's market: the target and source of some pane in it, anywhere in the
+    /// workspace.
+    fn group_targets(&self, my_window: gpui::WindowId, cx: &mut App) -> HashMap<u8, Market> {
         let mut handles: Vec<PaneHandle> = self
             .tabs
             .iter()
@@ -2707,7 +2767,10 @@ impl WindowView {
         let mut out = HashMap::new();
         for h in handles {
             if let Some(g) = h.link(cx) {
-                out.entry(g).or_insert_with(|| h.feed(cx).target_doc);
+                out.entry(g).or_insert_with(|| {
+                    let f = h.feed(cx);
+                    (f.target_doc, f.source_doc)
+                });
             }
         }
         out
@@ -2715,13 +2778,21 @@ impl WindowView {
 
     fn apply_preset(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
         // Panes join the market their link group already shows; otherwise the focused pane's.
-        let focused = self.focused_target(cx);
+        let focused: Market = match self.tab().focused_handle() {
+            Some(h) => {
+                let f = h.feed(cx);
+                (f.target_doc, f.source_doc)
+            }
+            None => (None, None),
+        };
         let groups = self.group_targets(window.window_handle().window_id(), cx);
         let layout = preset.build(|k, l| {
-            let t = l
+            let (target, source) = l
                 .and_then(|g| groups.get(&g).cloned())
                 .unwrap_or_else(|| focused.clone());
-            PaneDoc::new(k, l, t)
+            let mut d = PaneDoc::new(k, l, target);
+            d.source = source;
+            d
         });
         // New panes first (they share the running feeds), then the old ones go.
         let mut tab = Self::build_tab(&TabDoc::of(layout), cx);
@@ -2729,6 +2800,11 @@ impl WindowView {
             slot._subs = self.subscribe(*id, &slot.handle, cx);
         }
         let i = self.active;
+        let gone = undo::Gone::Preset {
+            tab: self.tabs[i].doc(cx),
+            ids: self.tabs[i].order(),
+            now: tab.order(),
+        };
         // The tab's own name and pin stay: a preset changes its panes, not the tab.
         tab.name = self.tabs[i].name.take();
         tab.pinned = self.tabs[i].pinned;
@@ -2736,6 +2812,8 @@ impl WindowView {
         self.activate_tab(i, window, cx);
         // The old tab's popped-out panes went with it.
         cx.defer(prune_pane_windows);
+        let text = format!("Layout changed to {}", preset.label());
+        self.offer_gone(text, gone, cx);
     }
 
     /// Take pane `id` out of its tab (for docking elsewhere); `None` if it is its tab's only
@@ -2980,7 +3058,7 @@ fn pane_menu_state(
     use crate::pane_menu::{ChartMenu, DomMenu, JournalMenu, PaneMenu, PositionsMenu};
     let kind = h.kind();
     let leaves = &facts.leaves;
-    let closed_tabs = !cx.global::<Workspace>().closed_tabs.is_empty();
+    let closed_tabs = !cx.global::<Workspace>().closed.is_empty();
     let switches = dom_switches(cx, own);
     let chart = match h {
         PaneHandle::Chart(chart) => {
@@ -3117,7 +3195,7 @@ impl WindowView {
             tabs: self.tabs.len(),
             pinned: self.tabs.get(self.active).is_some_and(|t| t.pinned),
             closable_others: others,
-            closed_tabs: !ws.closed_tabs.is_empty(),
+            closed_tabs: !ws.closed.is_empty(),
             crosshair_sync: ws.crosshair_sync,
             crosshair_sync_price: ws.crosshair_sync_price,
             perf_stats: ws.show_perf_stats,
@@ -3147,10 +3225,24 @@ impl WindowView {
         let list_now = self.list_now(cx);
         let now = Instant::now();
         match self.prompt.as_mut() {
-            Some(Prompt::SaveAs { text, error }) => match wsdoc::valid_name(text.text()) {
+            Some(Prompt::SaveAs {
+                text,
+                error,
+                replaces,
+            }) => match wsdoc::valid_name(text.text()) {
+                // Another workspace has the name: the first Enter says so, the next replaces it.
+                Ok(name)
+                    if name != cx.global::<Workspace>().name
+                        && replaces.as_ref() != Some(&name)
+                        && named_exists(&name, cx) =>
+                {
+                    *error = Some(replaces_text(&name));
+                    *replaces = Some(name);
+                }
                 Ok(name) => {
-                    save_named(&name, cx);
                     self.prompt = None;
+                    // After this window's update: a window can't be read during its own.
+                    cx.defer(move |cx| save_named(&name, cx));
                 }
                 Err(e) => *error = Some(e),
             },
@@ -3166,15 +3258,18 @@ impl WindowView {
                 selected,
                 error,
             }) => {
-                if let Some(name) = items.get(*selected).cloned() {
-                    match load_named(&name, cx) {
-                        Ok(doc) => {
-                            self.prompt = None;
-                            let me = window.window_handle();
-                            cx.defer(move |cx| switch_workspace(doc, me, cx));
-                        }
-                        Err(e) => *error = Some(e),
+                let picked = match items.get(*selected) {
+                    Some(OpenRow::Left(l)) => Ok((l.doc.clone(), true)),
+                    Some(OpenRow::Named(name)) => load_named(name, cx).map(|d| (d, false)),
+                    None => return,
+                };
+                match picked {
+                    Ok((doc, left)) => {
+                        self.prompt = None;
+                        let me = window.window_handle();
+                        cx.defer(move |cx| undo::open(doc, left, me, cx));
                     }
+                    Err(e) => *error = Some(e),
                 }
             }
             Some(Prompt::Palette {
@@ -3380,11 +3475,14 @@ impl WindowView {
             _ => None,
         };
         match self.prompt.as_mut() {
-            Some(Prompt::SaveAs { text, error } | Prompt::RenameTab { text, error, .. }) => {
+            Some(Prompt::SaveAs { text, error, .. } | Prompt::RenameTab { text, error, .. }) => {
                 if crate::field_clip::edit_key(k, text, MAX_PROMPT_NAME, |_| true, cx)
                     == Edited::Changed
                 {
                     *error = None;
+                    if let Some(Prompt::SaveAs { replaces, .. }) = self.prompt.as_mut() {
+                        *replaces = None;
+                    }
                 }
             }
             Some(Prompt::List { kind, selected }) => {
@@ -4847,7 +4945,7 @@ impl WindowView {
         self.show_menu(Menu::new(at, items), cx);
     }
 
-    /// Screenshots: open a prompt (`--prompt palette[:QUERY]|open|save`).
+    /// Screenshots: open a prompt (`--prompt`, `docs/architecture.md`).
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(crate) fn screenshot_prompt(
         &mut self,
@@ -4895,6 +4993,13 @@ impl WindowView {
             cx.notify();
             return Ok(());
         }
+        // Something the footer takes back: a preset applied, or another workspace opened.
+        if kind == "layout" {
+            let p = Preset::from_name(query)
+                .ok_or_else(|| anyhow::anyhow!("--prompt layout:NAME: no preset {query:?}"))?;
+            self.run(Command::Preset(p), window, cx);
+            return Ok(());
+        }
         let cmd = match kind {
             "palette" => Command::Palette,
             "open" => Command::Open,
@@ -4902,11 +5007,37 @@ impl WindowView {
             "guardrails" => Command::Guardrails,
             "calendar" => Command::EconCalendar,
             _ => anyhow::bail!(
-                "--prompt: expected palette[:QUERY], open, save, guardrails, calendar or replay[:QUERY]"
+                "--prompt: expected palette[:QUERY], open[:NAME], save[:NAME], layout:PRESET, guardrails, calendar or replay[:QUERY]"
             ),
         };
         self.run(cmd, window, cx);
         self.palette_set_query(query.to_owned(), cx);
+        // Files are never read here: a layout NAME left without saving, or NAME typed where a
+        // workspace has it, as if they were there.
+        match self.prompt.as_mut() {
+            Some(Prompt::Open { items, .. }) if !query.is_empty() => {
+                let (_, _, _, h, m, _) = lines_core::display_tz::current().civil(UtcMillis(0));
+                let past = i64::from(h) * 60 + i64::from(m);
+                let doc = WorkspaceDoc {
+                    name: query.to_owned(),
+                    ..WorkspaceDoc::pair()
+                };
+                // 10:42 in the display zone.
+                let at = UtcMillis((1440 + 642 - past) * 60_000);
+                items.insert(0, OpenRow::Left(undo::Left { doc, at }));
+                items.insert(1, OpenRow::Named(query.to_owned()));
+            }
+            Some(Prompt::SaveAs {
+                text,
+                error,
+                replaces,
+            }) if !query.is_empty() => {
+                *text = TextEdit::new(query.to_owned());
+                *error = Some(replaces_text(query));
+                *replaces = Some(query.to_owned());
+            }
+            _ => {}
+        }
         cx.notify();
         Ok(())
     }
@@ -5264,6 +5395,14 @@ impl WindowView {
     fn prompt_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.prompt.as_ref()?;
         let t = self.theme;
+        // Save as is about to replace another workspace.
+        let replacing = matches!(
+            p,
+            Prompt::SaveAs {
+                replaces: Some(_),
+                ..
+            }
+        );
         // The prompt's field: its caret and selection, then (empty) what to type, dimmed.
         let field = |text: &TextEdit, placeholder: &'static str, cx: &mut Context<Self>| {
             let f = crate::text_field::field("prompt-field", text, &t).on_mouse(
@@ -5318,7 +5457,7 @@ impl WindowView {
                 field(text, "its symbols", cx),
                 error.clone(),
             ),
-            Prompt::SaveAs { text, error } => (
+            Prompt::SaveAs { text, error, .. } => (
                 crate::popover::Panel::SaveAs,
                 "Save workspace as",
                 field(text, "name", cx),
@@ -5338,17 +5477,20 @@ impl WindowView {
                 let mut list = div().flex().flex_col().py_1();
                 // A window of rows around the selection (the wheel and keys move it).
                 let first = selected.saturating_sub(13);
-                for (i, name) in items.iter().enumerate().skip(first).take(14) {
+                for (i, item) in items.iter().enumerate().skip(first).take(14) {
                     let sel = i == *selected;
-                    let builtin = wsdoc::is_builtin(name);
+                    let (name, state) = match item {
+                        OpenRow::Named(n) if wsdoc::is_builtin(n) => (n, "built-in".to_owned()),
+                        OpenRow::Named(n) => (n, "saved".to_owned()),
+                        OpenRow::Left(l) => {
+                            let (_, _, _, h, m, _) = lines_core::display_tz::current().civil(l.at);
+                            (&l.doc.name, format!("not saved · left {h:02}:{m:02}"))
+                        }
+                    };
                     list = list.child(
                         row("open-row", i, sel, cx)
                             .child(div().text_color(t.text_main).child(name.clone()))
-                            .child(div().text_color(t.text_dim).child(if builtin {
-                                "built-in"
-                            } else {
-                                "saved"
-                            })),
+                            .child(div().text_color(t.text_dim).child(state)),
                     );
                 }
                 (
@@ -5673,7 +5815,7 @@ impl WindowView {
                                         .border_t_1()
                                         .border_color(t.axis_line)
                                         .text_size(crate::zoom::ui(11.0))
-                                        .text_color(t.text_main)
+                                        .text_color(if replacing { t.warn } else { t.text_main })
                                         .child(e),
                                 )
                             }),
@@ -6714,51 +6856,17 @@ fn tick_mode_notice_text() {
     );
 }
 
-/// Offer Undo for a study removal in every window's footer, for `notice::NOTICE_TTL` (a
-/// newer removal replaces it). One timer, nothing ticking in between.
-pub(crate) fn offer_study_undo(
+/// Undo a study change: the studies back on their chart (the symbol's set follows), exactly
+/// as they were, unless they changed since. `Some`: why not.
+fn undo_study(
     u: crate::legend::Undo,
     chart: gpui::WeakEntity<ChartView>,
     cx: &mut App,
-) {
-    if !cx.has_global::<Workspace>() {
-        return;
-    }
-    tracing::info!("{}", u.text);
-    cx.global_mut::<Workspace>().study_undo = Some((u, chart));
-    notify_windows(cx);
-    cx.spawn(async move |cx| {
-        cx.background_executor()
-            .timer(crate::notice::NOTICE_TTL + Duration::from_millis(20))
-            .await;
-        cx.update(|cx| {
-            let ws = cx.global_mut::<Workspace>();
-            if ws
-                .study_undo
-                .as_ref()
-                .is_some_and(|(u, _)| !u.live(Instant::now()))
-            {
-                ws.study_undo = None;
-                notify_windows(cx);
-            }
-        });
-    })
-    .detach();
-}
-
-/// The footer's Undo: the removed study back on its chart (the symbol's set follows), exactly
-/// as it was, unless its studies changed since.
-pub(crate) fn undo_study(cx: &mut App) {
-    if !cx.has_global::<Workspace>() {
-        return;
-    }
-    let Some((u, chart)) = cx.global_mut::<Workspace>().study_undo.take() else {
-        return;
-    };
+) -> Option<&'static str> {
     let on_chart = chart
         .upgrade()
         .and_then(|c| c.update(cx, |c, cx| c.undo_study(&u, cx)));
-    let why = match (on_chart, u.product) {
+    match (on_chart, u.product) {
         (Some(true), _) => None,
         (Some(false), _) => Some("those studies were changed again"),
         // The chart closed, or shows other studies since: a symbol's set itself, while
@@ -6772,11 +6880,7 @@ pub(crate) fn undo_study(cx: &mut App) {
             }
         }
         (None, None) => Some("that chart's own studies are gone"),
-    };
-    if let Some(why) = why {
-        notice(format!("Not undone: {why}"), cx);
     }
-    notify_windows(cx);
 }
 
 /// Show a notice that needs no action: it replaces an identical one (counted) and goes away
@@ -6982,12 +7086,9 @@ pub fn open_workspace(doc: &WorkspaceDoc, cx: &mut App) -> Result<()> {
 
 /// Replace the open workspace with `doc` (Open workspace…). The new panes are created before
 /// the old ones are dropped, so feeds both show keep running.
-fn switch_workspace(doc: WorkspaceDoc, keep: gpui::AnyWindowHandle, cx: &mut App) {
+/// `doc` is normalized (at least one window with a tab).
+fn switch_workspace(mut doc: WorkspaceDoc, keep: gpui::AnyWindowHandle, cx: &mut App) {
     let old: Vec<_> = cx.global::<Workspace>().windows.clone();
-    let mut doc = doc;
-    if doc.normalise().is_err() {
-        return;
-    }
     let first = doc.windows.remove(0);
     let tabs: Vec<Tab> = first
         .tabs
@@ -7598,19 +7699,48 @@ pub fn start_autosave(cx: &mut App) {
     .detach();
 }
 
+/// Save the open windows as workspace `name`, which is then the open one. Outside any window's
+/// update: inside one, that window can't be read and would be missing from the file.
 fn save_named(name: &str, cx: &mut App) {
     let mut doc = snapshot(cx);
     doc.name = name.to_owned();
+    // The footers show the new name, or why not.
+    cx.defer(notify_windows);
     let ws = cx.global_mut::<Workspace>();
-    ws.name = name.to_owned();
+    if doc.windows.len() != ws.windows.len() || doc.windows.is_empty() {
+        ws.add_report(format!(
+            "couldn't read every window: workspace {name} not saved"
+        ));
+        return;
+    }
     let (Some(dir), Some(w)) = (ws.config_dir.clone(), ws.writer.clone()) else {
         ws.add_report("no config directory: workspace not saved".into());
         return;
     };
     match versioned::encode(&wsdoc::FORMAT, &doc) {
-        Ok(bytes) => w.write(persist::named_path(&dir, name), bytes),
+        Ok(bytes) => {
+            ws.name = name.to_owned();
+            ws.saved = Some(doc);
+            w.write(persist::named_path(&dir, name), bytes);
+            notice(format!("Saved workspace {name}"), cx);
+        }
         Err(e) => ws.add_report(format!("couldn't save workspace {name}: {e}")),
     }
+}
+
+/// Save as, on another workspace's name.
+fn replaces_text(name: &str) -> String {
+    format!("{name} exists: Enter again replaces it")
+}
+
+/// Whether a workspace file `name` exists (or was just given to the writer).
+fn named_exists(name: &str, cx: &App) -> bool {
+    let ws = cx.global::<Workspace>();
+    ws.saved.as_ref().is_some_and(|s| s.name == name)
+        || ws
+            .config_dir
+            .as_deref()
+            .is_some_and(|d| persist::named_path(d, name).exists())
 }
 
 /// A named or built-in workspace.

@@ -636,6 +636,87 @@ impl<T> Layout<T> {
     }
 }
 
+/// Where a leaf was: its share and side of a split, and the leaves on the split's other side.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place<T> {
+    axis: Axis,
+    ratio: f32,
+    /// It was the split's first child.
+    first: bool,
+    pub beside: Vec<T>,
+}
+
+impl<T: PartialEq + Clone> Layout<T> {
+    /// Leaf `target`'s place, for [`Layout::insert_at`]. `None`: it isn't here, or is alone.
+    pub fn place_of(&self, target: &T) -> Option<Place<T>> {
+        let Layout::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return None;
+        };
+        let is = |l: &Layout<T>| matches!(l, Layout::Pane(p) if p == target);
+        let place = |was_first: bool, other: &Layout<T>| Place {
+            axis: *axis,
+            ratio: *ratio,
+            first: was_first,
+            beside: other.leaves().into_iter().cloned().collect(),
+        };
+        if is(first) {
+            Some(place(true, second))
+        } else if is(second) {
+            Some(place(false, first))
+        } else {
+            first.place_of(target).or_else(|| second.place_of(target))
+        }
+    }
+
+    /// `new` at `place`, with its old share: beside the smallest part that still holds every
+    /// leaf it was beside, whatever was split, closed or resized since; with none left, beside
+    /// everything. An unchanged layout is as it was before the leaf was removed.
+    pub fn insert_at(self, place: &Place<T>, new: T) -> Layout<T> {
+        let left: Vec<&T> = place
+            .beside
+            .iter()
+            .filter(|b| self.index_of(b).is_some())
+            .collect();
+        let holds =
+            |l: &Layout<T>| !left.is_empty() && left.iter().all(|b| l.index_of(b).is_some());
+        match self {
+            Layout::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } if holds(&first) => Layout::Split {
+                axis,
+                ratio,
+                first: Box::new(first.insert_at(place, new)),
+                second,
+            },
+            Layout::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } if holds(&second) => Layout::Split {
+                axis,
+                ratio,
+                first,
+                second: Box::new(second.insert_at(place, new)),
+            },
+            all => {
+                let new = Layout::Pane(new);
+                let (a, b) = if place.first { (new, all) } else { (all, new) };
+                Layout::split(place.axis, place.ratio, a, b)
+            }
+        }
+    }
+}
+
 impl<T: PartialEq> Layout<T> {
     /// Leaf position of `leaf` in [`Layout::leaves`] order.
     pub fn index_of(&self, leaf: &T) -> Option<usize> {
@@ -1141,6 +1222,39 @@ mod tests {
         let l = l.remove_leaf(&1).unwrap().unwrap();
         assert_eq!(l, Layout::Pane(3));
         assert_eq!(l.remove_leaf(&3), Ok(None), "the last leaf");
+    }
+
+    #[test]
+    fn a_closed_leaf_goes_back_to_its_place() {
+        // 1 | (2 over 3), with shares of their own.
+        let was = Layout::split(
+            Axis::Row,
+            0.62,
+            Layout::Pane(1),
+            Layout::split(Axis::Column, 0.3, Layout::Pane(2), Layout::Pane(3)),
+        );
+        for leaf in [1, 2, 3] {
+            let place = was.place_of(&leaf).unwrap();
+            let without = was.clone().remove_leaf(&leaf).unwrap().unwrap();
+            assert_eq!(without.insert_at(&place, leaf), was, "leaf {leaf}");
+        }
+        assert_eq!(was.place_of(&9), None);
+        assert_eq!(Layout::Pane(1).place_of(&1), None);
+
+        // 1's neighbors were split since: it goes back beside all of them.
+        let place = was.place_of(&1).unwrap();
+        let now = was.clone().remove_leaf(&1).unwrap().unwrap();
+        let now = now.split_leaf(&2, Axis::Row, 4).unwrap();
+        let back = now.insert_at(&place, 1);
+        assert_eq!(back.leaves(), vec![&1, &2, &4, &3]);
+        // One of its neighbors is gone: beside the other. Both: beside everything.
+        let back = Layout::Pane(3).insert_at(&place, 1);
+        assert_eq!(
+            back,
+            Layout::split(Axis::Row, 0.62, Layout::Pane(1), Layout::Pane(3))
+        );
+        let back = Layout::Pane(7).insert_at(&place, 1);
+        assert_eq!(back.leaves(), vec![&1, &7]);
     }
 
     #[test]

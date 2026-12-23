@@ -602,6 +602,7 @@ pub fn tab_items(m: &TabMenu) -> Vec<MenuItem> {
         "Workspace",
         "",
         vec![
+            MenuItem::of(Command::Save, false),
             MenuItem::of(Command::SaveAs, false),
             MenuItem::of(Command::Open, false),
             MenuItem::of(Command::OpenRecording, false),
@@ -1131,7 +1132,7 @@ mod tests {
                 "Recording",
                 "---",
                 "New tab",
-                "Reopen closed tab",
+                "Reopen closed tab or pane",
                 "---",
                 "Close pane"
             ]
