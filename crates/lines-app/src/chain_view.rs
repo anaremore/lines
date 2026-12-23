@@ -2828,6 +2828,12 @@ impl ChainView {
         let Some(shot) = self.shot.clone() else {
             return;
         };
+        // On the laid-out table: the first layout settling would switch One-click off.
+        if shot.one_click && self.frame.table_at.is_none() {
+            let v = cx.entity();
+            cx.defer(move |cx| v.update(cx, |_, cx| cx.notify()));
+            return;
+        }
         self.shot_restored = shot.restored;
         self.pnl_on |= shot.pnl;
         if let Some((kind, level)) = shot.drag.clone()
