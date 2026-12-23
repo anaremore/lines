@@ -1,7 +1,8 @@
 //! The command palette's order (the owner's palette item; the idea, not the code, from Zed's
-//! palette): commands the trader has run from the palette come first, by how often, then fuzzy
-//! matches by score (the symbol picker's scorer, `picker::Searcher`). ↑ in an empty palette
-//! recalls recent queries. GPUI-free.
+//! palette): commands the trader has run from the palette come first, by how often, when what
+//! is typed is a part of their name or its words' starts ([`names`]); then fuzzy matches by
+//! score (the symbol picker's scorer, `picker::Searcher`). ↑ in an empty palette recalls recent
+//! queries. GPUI-free.
 //!
 //! - **Saved:** [`PaletteHistory`] on the settings file (`palette`, optional, no migration): a
 //!   use count per command (keyed by [`key`]: the command's name, a setting's by its stable
@@ -100,8 +101,38 @@ fn key(c: Command) -> String {
     }
 }
 
+/// Whether `query` names `label`, not just letters scattered through it: each typed word is a
+/// part of it ("alend" in "Economic calendar") or the starts of its words in order ("nt" and
+/// "newt" for "New tab"). An empty query names every label.
+fn names(query: &str, label: &str) -> bool {
+    /// `q` is made of the starts of some of `words`, in order.
+    fn starts(q: &str, words: &[&str]) -> bool {
+        q.is_empty()
+            || words.iter().enumerate().any(|(i, w)| {
+                let mut end = 0;
+                q.chars()
+                    .zip(w.chars())
+                    .take_while(|(a, b)| a == b)
+                    .any(|(a, _)| {
+                        end += a.len_utf8();
+                        starts(&q[end..], &words[i + 1..])
+                    })
+            })
+    }
+    let label = label.to_lowercase();
+    let words: Vec<&str> = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|q| label.contains(q) || starts(q, &words))
+}
+
 /// The palette's list for `query`: the matching commands (every one for an empty query), those
-/// run before first by use count, then the rest by fuzzy score; ties keep `items`' order.
+/// run before that it [`names`] first by use count, then the rest by fuzzy score; ties keep
+/// `items`' order.
 pub fn rank(
     items: &[Command],
     query: &str,
@@ -113,7 +144,11 @@ pub fn rank(
     let mut hits: Vec<(usize, u32, u32)> = scores
         .into_iter()
         .enumerate()
-        .filter_map(|(i, s)| s.map(|s| (i, history.uses_of(items[i]), s)))
+        .filter_map(|(i, s)| {
+            let uses =
+                Some(history.uses_of(items[i])).filter(|n| *n > 0 && names(query, &labels[i]));
+            s.map(|s| (i, uses.unwrap_or(0), s))
+        })
         .collect();
     // Used first (more uses first), then by score; ties in the palette's order.
     hits.sort_by(|a, b| {
@@ -220,12 +255,51 @@ mod tests {
         let mut h2 = PaletteHistory::default();
         h2.record(C::NewTab, "");
         assert!(!ranked("zzzzqqq", &h2).contains(&C::NewTab));
-        // Among matches, the used one first even when another scores higher.
+        // Among commands the query names, the used one first even when another scores higher.
         let base = ranked("tab", &PaletteHistory::default());
-        let last = *base.iter().rev().find(|c| !never_boosted(**c)).unwrap();
+        let last = *base
+            .iter()
+            .rev()
+            .find(|c| !never_boosted(**c) && commands::label(**c).to_lowercase().contains("tab"))
+            .unwrap();
+        assert_ne!(base[0], last);
         let mut h3 = PaletteHistory::default();
         h3.record(last, "tab");
         assert_eq!(ranked("tab", &h3)[0], last);
+    }
+
+    /// A command run before isn't lifted for letters scattered through its name: "dom" lists it
+    /// where it would be had it never run.
+    #[test]
+    fn scattered_letters_never_lift_a_used_command() {
+        let base = ranked("dom", &PaletteHistory::default());
+        let weak: Vec<Command> = base
+            .iter()
+            .copied()
+            .filter(|c| !never_boosted(*c) && !names("dom", &commands::label(*c)))
+            .collect();
+        assert!(!weak.is_empty(), "the case exists: {:?}", labels(&base));
+        let mut h = PaletteHistory::default();
+        for c in weak {
+            h.record(c, "");
+        }
+        assert_eq!(ranked("dom", &h), base);
+    }
+
+    /// What counts as naming a command: a part of its name or its words' starts in order, per
+    /// typed word, in any case.
+    #[test]
+    fn a_query_names_a_part_or_the_words_starts() {
+        for q in ["", "tab", "NEW", "w t", "nt", "newt", "neta", "tab new"] {
+            assert!(names(q, "New tab"), "{q}");
+        }
+        for q in ["nwtb", "tn", "nn", "ntx", "new dom"] {
+            assert!(!names(q, "New tab"), "{q}");
+        }
+        assert!(!names("dom", "Economic calendar: upcoming releases"));
+        // The first word that fits isn't the only one tried.
+        assert!(names("stb", "Show Stop buttons"));
+        assert!(names("éc", "Été: Éco"));
     }
 
     /// The same query and history always give the same list (nothing moves under the
