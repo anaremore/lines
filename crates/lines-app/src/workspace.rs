@@ -6702,6 +6702,34 @@ fn tick_mode_notice(on: bool, tf: lines_core::Timeframe) -> String {
 
 #[cfg(test)]
 #[test]
+fn a_chart_never_docks_beside_itself() {
+    let (a, b) = (PaneId(1), PaneId(2));
+    assert_eq!(dock_target(Some(a), b), Some(a));
+    assert_eq!(dock_target(Some(a), a), None);
+    assert_eq!(dock_target(None, a), None);
+}
+
+/// Startup and Open workspace… take every saved setting of a workspace, crosshair price sync
+/// included (startup used to drop it, and the autosave then erased it).
+#[cfg(test)]
+#[test]
+fn a_workspace_meta_takes_every_saved_setting() {
+    let mut doc = WorkspaceDoc::first_run(None);
+    doc.name = "desk".into();
+    doc.crosshair_sync = true;
+    doc.crosshair_sync_price = true;
+    doc.show_perf_stats = true;
+    doc.show_latency_hud = true;
+    doc.hidden_footer_links = vec!["not-a-link".into()];
+    let m = Meta::of(&doc);
+    assert_eq!(m.hidden_links_unknown, ["not-a-link"]);
+    assert_eq!(m.name, "desk");
+    assert!(m.crosshair_sync && m.crosshair_sync_price);
+    assert!(m.show_perf_stats && m.show_latency_hud);
+}
+
+#[cfg(test)]
+#[test]
 fn tick_mode_notice_text() {
     assert_eq!(
         tick_mode_notice(true, lines_core::Timeframe::Minutes(5)),
@@ -6960,15 +6988,67 @@ fn unknown_links(doc: &WorkspaceDoc) -> Vec<String> {
         .collect()
 }
 
+/// A workspace's name and settings (not its windows): what startup and Open workspace… both
+/// take from its file, in one place so neither drops a field.
+#[derive(Clone, Debug, PartialEq)]
+struct Meta {
+    name: String,
+    crosshair_sync: bool,
+    crosshair_sync_price: bool,
+    hidden_links: Vec<crate::footer::LinkKind>,
+    hidden_links_unknown: Vec<String>,
+    show_perf_stats: bool,
+    show_latency_hud: bool,
+}
+
+impl Meta {
+    fn of(doc: &WorkspaceDoc) -> Meta {
+        // Taken apart whole: a saved setting that doesn't reach `Meta` doesn't compile.
+        let WorkspaceDoc {
+            name,
+            crosshair_sync,
+            crosshair_sync_price,
+            hidden_footer_links: _, // `hidden_links` and `unknown_links` read it
+            show_perf_stats,
+            show_latency_hud,
+            windows: _,
+        } = doc;
+        Meta {
+            name: name.clone(),
+            crosshair_sync: *crosshair_sync,
+            crosshair_sync_price: *crosshair_sync_price,
+            hidden_links: hidden_links(doc),
+            hidden_links_unknown: unknown_links(doc),
+            show_perf_stats: *show_perf_stats,
+            show_latency_hud: *show_latency_hud,
+        }
+    }
+
+    fn apply(self, cx: &mut App) {
+        // Taken apart whole: a field added to `Meta` and not applied doesn't compile.
+        let Meta {
+            name,
+            crosshair_sync,
+            crosshair_sync_price,
+            hidden_links,
+            hidden_links_unknown,
+            show_perf_stats,
+            show_latency_hud,
+        } = self;
+        let ws = cx.global_mut::<Workspace>();
+        ws.name = name;
+        ws.crosshair_sync = crosshair_sync;
+        ws.crosshair_sync_price = crosshair_sync_price;
+        ws.hidden_links = hidden_links;
+        ws.hidden_links_unknown = hidden_links_unknown;
+        ws.show_perf_stats = show_perf_stats;
+        set_show_latency_hud(show_latency_hud, cx);
+    }
+}
+
 /// Take a workspace's name and settings (not its windows).
 pub fn set_meta(doc: &WorkspaceDoc, cx: &mut App) {
-    let ws = cx.global_mut::<Workspace>();
-    ws.name = doc.name.clone();
-    ws.crosshair_sync = doc.crosshair_sync;
-    ws.hidden_links = hidden_links(doc);
-    ws.hidden_links_unknown = unknown_links(doc);
-    ws.show_perf_stats = doc.show_perf_stats;
-    set_show_latency_hud(doc.show_latency_hud, cx);
+    Meta::of(doc).apply(cx);
 }
 
 /// Open a whole workspace (startup).
@@ -6994,16 +7074,7 @@ fn switch_workspace(doc: WorkspaceDoc, keep: gpui::AnyWindowHandle, cx: &mut App
         .iter()
         .map(|t| WindowView::build_tab(t, cx))
         .collect();
-    {
-        let ws = cx.global_mut::<Workspace>();
-        ws.name = doc.name.clone();
-        ws.crosshair_sync = doc.crosshair_sync;
-        ws.crosshair_sync_price = doc.crosshair_sync_price;
-        ws.hidden_links = hidden_links(&doc);
-        ws.hidden_links_unknown = unknown_links(&doc);
-        ws.show_perf_stats = doc.show_perf_stats;
-    }
-    set_show_latency_hud(doc.show_latency_hud, cx);
+    set_meta(&doc, cx);
     for w in &doc.windows {
         if let Err(e) = open_doc_window(w, None, cx) {
             cx.global_mut::<Workspace>()
@@ -7153,15 +7224,25 @@ pub(crate) fn reattach_pane(id: PaneId, cx: &mut App) {
     }
 }
 
+/// The chart a detached pane docks beside: the one that last had focus, never the pane itself
+/// (a popped-out chart that was the last focused one would be taken out of its tab and then
+/// find no chart to go beside, and be lost).
+fn dock_target(last_chart: Option<PaneId>, id: PaneId) -> Option<PaneId> {
+    last_chart.filter(|&c| c != id)
+}
+
 /// A detached pane docked beside the chart that last had focus (right of it), wherever that
 /// is; it leaves its old spot. Falls back to re-attaching.
 pub(crate) fn dock_beside_chart(id: PaneId, cx: &mut App) {
-    let chart = cx.global::<Workspace>().last_chart;
+    let last = cx.global::<Workspace>().last_chart;
+    let chart = dock_target(last, id);
     let (Some(chart), Some(from)) = (chart, window_with(id, cx)) else {
-        notice(
-            "no chart to dock beside yet: re-attached instead".into(),
-            cx,
-        );
+        let why = if last == Some(id) {
+            "this was the last focused chart: re-attached instead"
+        } else {
+            "no chart to dock beside yet: re-attached instead"
+        };
+        notice(why.into(), cx);
         reattach_pane(id, cx);
         return;
     };
