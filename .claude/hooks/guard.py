@@ -82,8 +82,40 @@ def current_branch(cwd):
         return None
 
 
-def split_parts(cmd):
-    return [p.strip() for p in re.split(r"&&|\|\||[;|\n]", cmd) if p.strip()]
+def split_parts(cmd, powershell=False):
+    """The simple commands of a compound one. A continued line is joined first: a backslash ends it
+    in Bash, a backtick in PowerShell (where a last `\\` is just a folder). A single `&` splits too,
+    except inside quotes, in a redirect (`2>&1`, `&>`), or as PowerShell's call operator. So does
+    the `)` that ends a group (`(cd x && git …) 2>&1`), but not one in an argument (`-m $(date)`)."""
+    if powershell:
+        cmd = re.sub(r"(?<!`)((?:``)*)`[ \t]*\r?\n", r"\1 ", cmd)
+    else:
+        cmd = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", cmd)
+    out = []
+    for part in re.split(r"&&|\|\||[;|\n]", cmd):
+        start, i, quote, depth = 0, 0, "", 0
+        while i < len(part):
+            c = part[i]
+            if c == ("`" if powershell else "\\") and quote != "'":
+                i += 1  # the next character is itself, not a quote, a bracket or an `&`
+            elif quote:
+                quote = "" if c == quote else quote
+            elif c in "\"'":
+                quote = c
+            elif (c == "&" and part[i - 1:i] not in ("<", ">") and part[i + 1:i + 2] != ">"
+                  and part[start:i].strip(" \t(")):
+                out.append(part[start:i])
+                start, depth = i + 1, 0
+            elif c == "("and part[start:i].strip(" \t("):
+                depth += 1
+            elif c == ")" and depth:
+                depth -= 1
+            elif c == ")":
+                out.append(part[start:i])
+                start = i + 1
+            i += 1
+        out.append(part[start:])
+    return [p.strip() for p in out if p.strip()]
 
 
 def tokens(part):
@@ -96,6 +128,9 @@ def prog_name(tok):
 
 def command_of(part):
     """The program a simple command runs: env assignments and wrappers (`&`, `command`, `(`) skipped."""
+    part = part.lstrip("(& \t")  # `(git …`, `&"git.exe" …`, `& (git …)`
+    if part.count(")") > part.count("("):
+        part = part.rstrip().removesuffix(")")
     toks = tokens(part)
     i = 0
     while i < len(toks) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i]) or toks[i].lower() in WRAPPERS):
@@ -170,21 +205,74 @@ def check_git(args, cwd, raw):
         ask("changing the agent rules, guardrails or CI with git (tier C)")
 
 
-def check_gh(args):
-    sub = " ".join(a.lower() for a in args[:2])
-    joined = " ".join(args)
+# The flags of `gh pr merge` and `gh api` that take a value, and those of every gh command.
+GH_VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject",
+                  "-A", "--author-email", "--match-head-commit", "-f",
+                  "--raw-field", "--field", "-H", "--header", "-q", "--jq", "--input", "--cache",
+                  "--hostname", "--template", "-p", "--preview"}
+
+
+def gh_words(args):
+    """gh's words, its flags without their values, and the `--repo` and `--method` values ("" when
+    none)."""
+    words, flags, repo, method, i = [], [], "", "", 0
+    while i < len(args):
+        a = args[i]
+        flag, eq, value = a.partition("=")
+        if a.startswith("-R") and len(a) > 2:  # `-Rowner/repo`, `-R=owner/repo`
+            repo = a[2:].lstrip("=")
+        elif a.startswith("-X") and len(a) > 2:  # `-XPUT`, `-X=PUT`
+            method = a[2:].lstrip("=")
+        elif re.match(r"-[fF].", a):  # `-fbase=main`
+            flags.append(a[:2])
+        elif flag in ("-X", "--method"):
+            if not eq:
+                i += 1
+                value = args[i] if i < len(args) else ""
+            method = value
+        elif flag in GH_VALUE_FLAGS:
+            flags.append(flag)
+            if not eq:
+                i += 1
+                value = args[i] if i < len(args) else ""
+            if flag in ("-R", "--repo"):
+                repo = value
+        elif a.startswith("-"):
+            flags.append(a)
+        else:
+            words.append(a)
+        i += 1
+    return words, flags, repo, method.upper()
+
+
+def check_gh_api(words, flags, method, joined):
+    if method == "DELETE":
+        deny("DELETE through the GitHub API")
+    endpoint = re.sub(r"^https?://[^/]+/|^/+", "", words[1]).split("?")[0] if len(words) > 1 else ""
+    # A field or a body makes it a POST; a plain GET only asks whether a PR is merged.
+    writes = method not in ("", "GET") or (
+        not method and any(f in ("-f", "-F", "--field", "--raw-field", "--input") for f in flags))
+    if (writes and re.search(r"/pulls/[^/]+/merge$|/merges$", endpoint)) or (
+            endpoint == "graphql" and re.search(r"mergePullRequest|enablePullRequestAutoMerge", joined)):
+        ask("merging through the GitHub API (use `gh pr merge <n> --merge`)")
+
+
+def check_gh(args, cwd):
+    words, flags, repo, method = gh_words(args)
+    sub = " ".join(w.lower() for w in words[:2])
     if sub in ("repo delete", "release delete"):
         deny("deleting a repo or release")
-    if args[:1] == ["api"] and re.search(r"(-X|--method)[=\s]*DELETE\b", joined, re.I):
-        deny("DELETE through the GitHub API")
+    if sub.split(" ")[0] == "api":
+        check_gh_api(words, flags, method, " ".join(args))
     if sub == "pr merge":
-        if re.search(r"--admin\b|--delete-branch\b|(^|\s)-d(\s|$)", joined):
+        if any(re.match(r"--(admin|delete-branch)\b|-[mrs]*d[mrsd]*$", f) for f in flags):
             deny("merging with --admin or deleting the branch")
-        num = next((a for a in args[2:] if re.match(r"^(\d+|https?://\S+/pull/\d+)$", a)), "")
+        # The PR as gh takes it: a number, URL or branch; none is the current branch's.
+        pr = words[2:3] + (["--repo", repo] if repo else [])
         try:
             out = subprocess.run(
-                ["gh", "pr", "diff", *([num] if num else []), "--name-only"],
-                capture_output=True, text=True, timeout=30,
+                ["gh", "pr", "diff", *pr, "--name-only"],
+                cwd=native_path(cwd) or None, capture_output=True, text=True, timeout=30,
             )
             files = out.stdout.splitlines() if out.returncode == 0 else None
         except Exception:
@@ -197,8 +285,8 @@ def check_gh(args):
         ask("creating or changing a GitHub release")
 
 
-def check_shell(cmd, cwd):
-    for part in split_parts(cmd):
+def check_shell(cmd, cwd, powershell=False):
+    for part in split_parts(cmd, powershell):
         prog, args = command_of(part)
         if prog in ("cd", "pushd", "set-location", "sl", "chdir") and args:
             cwd = args[0]
@@ -210,7 +298,7 @@ def check_shell(cmd, cwd):
         if prog == "git":
             check_git(args, cwd, part)
         elif prog == "gh":
-            check_gh(args)
+            check_gh(args, cwd)
         # Writes: a write program (or sed -i), or an output redirect that isn't 2>&1 / >&2.
         writes = prog in WRITE_PROGS or (prog == "sed" and any(a.startswith("-i") for a in args))
         target = " ".join(args) if writes else ""
@@ -220,7 +308,8 @@ def check_shell(cmd, cwd):
             continue
         if re.search(r"sierra\s?chart", target, re.I):
             deny("modifying Sierra Chart files")
-        if "disableAllHooks" in part:
+        # A group's redirect (`(echo …) > x`) is a part of its own: what it writes came before it.
+        if "disableAllHooks" in (cmd if part.startswith(">") else part):
             deny("disabling hooks")
         if GUARD_IN_SHELL.search(target):
             ask("changing the agent rules, guardrails or CI (tier C)")
@@ -261,7 +350,7 @@ def main():
     tool = ev.get("tool_name", "")
     inp = ev.get("tool_input") or {}
     if tool in ("Bash", "PowerShell"):
-        check_shell(inp.get("command", ""), ev.get("cwd"))
+        check_shell(inp.get("command", ""), ev.get("cwd"), tool == "PowerShell")
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         check_file(inp)
     finish()
