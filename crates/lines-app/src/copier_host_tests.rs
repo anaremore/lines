@@ -425,6 +425,26 @@ fn manual_drift_and_match_leader() {
     assert!(r.reply(req).is_err(), "opening while paused");
 }
 
+/// The published row carries the order Match leader sends (the size in force now) beside the
+/// drift (the open copies' size): g long 1 of a copied 2, then its ratio set to 2:1.
+#[test]
+fn a_changed_ratio_publishes_the_order_match_leader_sends() {
+    let mut r = Rig::new(None);
+    r.copy(leader_only());
+    r.order("l", Side::Buy, 2, OrderKind::Market);
+    r.order("g", Side::Sell, 1, OrderKind::Market);
+    let mut s = CopySettings::of(&r.t.cache.read().groups()[0]);
+    s.sizing.insert(id("g"), MemberSize { num: 2, den: 1 });
+    r.copy(s);
+    let g = r.view("g");
+    assert_eq!(g.drift[0].view.drift, Drift::Exact(1));
+    assert_eq!(g.drift[0].matched, Drift::Exact(3));
+    let req = r.t.copier().match_leader("Copy", &id("g"), es());
+    assert!(r.reply(req).is_ok());
+    r.wait();
+    assert_eq!(r.pos("g", es()), 4, "sent what it showed");
+}
+
 /// A persisted run keeps `copier/origins.jsonl` beside its trading file, one record per copy;
 /// a restart continues the origin ids after the file's and appends.
 #[test]
