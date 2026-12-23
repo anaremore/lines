@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD_SH = os.path.join(HERE, "guard.sh")
@@ -88,7 +89,26 @@ CASES = [
     ("git push -u origin feat && echo main", "allow"),
     ("cargo fmt --all --check && git push origin main", "deny"),
     ("gh release create v0.2.0 && git push origin main", "deny"),
+    ("git status & git push origin main", "deny"),
+    ("git status &git push origin main", "deny"),
+    ("git push \\\n  origin main", "deny"),
+    ("git push \\\r\n  --force origin feature", "deny"),
+    ("cargo build 2>&1 && git status", "allow"),
+    ("cargo build &> D:/lines-tmp/logs/b.txt", "allow"),
+    ("echo x >&2", "allow"),
+    ('curl "https://example.com/?a=1&git push origin main"', "allow"),
+    ('git commit -m "a & git push origin main"', "allow"),
     # GitHub.
+    ("gh pr merge no-such-branch-x --merge", "ask"),  # a branch, not the current branch's PR
+    ("gh pr merge --merge -R nobody/no-such-repo 1", "ask"),
+    ("gh -R anaremore/lines pr merge 12 --merge --admin", "deny"),
+    ("gh --repo=anaremore/lines pr merge 12 --delete-branch", "deny"),
+    ("gh -R anaremore/lines release delete v0.1.0", "deny"),
+    ("gh api -X PUT repos/a/b/pulls/12/merge", "ask"),
+    ("gh api repos/a/b/pulls/12/merge --method PUT -f merge_method=merge", "ask"),
+    ("gh api repos/a/b/merges -f base=main -f head=x", "ask"),
+    ("gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'", "ask"),
+    ("gh api repos/a/b/pulls/12", "allow"),
     ("gh pr merge 999999 --merge", "ask"),  # changed files can't be listed: ask
     ("gh pr merge 12 --merge --admin", "deny"),
     ("gh pr merge 12 --merge --delete-branch", "deny"),
@@ -219,8 +239,10 @@ def main():
     if not BASH:
         print("bash not found: the guard runs through guard.sh")
         sys.exit(1)
-    results = [(sh(c), want, c) for c, want in CASES]
-    results += [(edit(p, new), want, f"edit {p} <- {new}") for p, new, want in FILES]
+    # Each case is its own process and touches nothing shared: a few at a time.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda c: (sh(c[0]), c[1], c[0]), CASES))
+        results += pool.map(lambda c: (edit(c[0], c[1]), c[2], f"edit {c[0]} <- {c[1]}"), FILES)
     results += main_branch_cases() + decision_cases()
     failed = [(label, got, want) for got, want, label in results if got != want]
     for label, got, want in failed:

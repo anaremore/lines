@@ -83,7 +83,22 @@ def current_branch(cwd):
 
 
 def split_parts(cmd):
-    return [p.strip() for p in re.split(r"&&|\|\||[;|\n]", cmd) if p.strip()]
+    """The simple commands of a compound one. A backslash-newline joins lines. A single `&` splits
+    too, except inside quotes, in a redirect (`2>&1`, `&>`), or as PowerShell's call operator."""
+    cmd = re.sub(r"\\\r?\n", " ", cmd)
+    out = []
+    for part in re.split(r"&&|\|\||[;|\n]", cmd):
+        start, quote = 0, ""
+        for i, c in enumerate(part):
+            if quote:
+                quote = "" if c == quote else quote
+            elif c in "\"'":
+                quote = c
+            elif c == "&" and part[i - 1:i] not in ("<", ">") and part[i + 1:i + 2] != ">" and part[start:i].strip(" \t("):
+                out.append(part[start:i])
+                start = i + 1
+        out.append(part[start:])
+    return [p.strip() for p in out if p.strip()]
 
 
 def tokens(part):
@@ -170,21 +185,51 @@ def check_git(args, cwd, raw):
         ask("changing the agent rules, guardrails or CI with git (tier C)")
 
 
-def check_gh(args):
-    sub = " ".join(a.lower() for a in args[:2])
+# `gh pr merge` flags that take a value (`gh pr merge --help`), and those of every gh command.
+GH_VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject",
+                  "-A", "--author-email", "--match-head-commit"}
+
+
+def gh_words(args):
+    """gh's words without its flags (or their values), and the `--repo` value ("" when none)."""
+    words, repo, i = [], "", 0
+    while i < len(args):
+        a = args[i]
+        flag, eq, value = a.partition("=")
+        if a.startswith("-R") and len(a) > 2:  # `-Rowner/repo`, `-R=owner/repo`
+            repo = a[2:].lstrip("=")
+        elif flag in GH_VALUE_FLAGS:
+            if not eq:
+                i += 1
+                value = args[i] if i < len(args) else ""
+            if flag in ("-R", "--repo"):
+                repo = value
+        elif not a.startswith("-"):
+            words.append(a)
+        i += 1
+    return words, repo
+
+
+def check_gh(args, cwd):
+    words, repo = gh_words(args)
+    sub = " ".join(w.lower() for w in words[:2])
     joined = " ".join(args)
     if sub in ("repo delete", "release delete"):
         deny("deleting a repo or release")
-    if args[:1] == ["api"] and re.search(r"(-X|--method)[=\s]*DELETE\b", joined, re.I):
-        deny("DELETE through the GitHub API")
+    if words[:1] == ["api"]:
+        if re.search(r"(-X|--method)[=\s]*DELETE\b", joined, re.I):
+            deny("DELETE through the GitHub API")
+        if re.search(r"/pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|enablePullRequestAutoMerge", joined):
+            ask("merging through the GitHub API (use `gh pr merge <n> --merge`)")
     if sub == "pr merge":
         if re.search(r"--admin\b|--delete-branch\b|(^|\s)-d(\s|$)", joined):
             deny("merging with --admin or deleting the branch")
-        num = next((a for a in args[2:] if re.match(r"^(\d+|https?://\S+/pull/\d+)$", a)), "")
+        # The PR as gh takes it: a number, URL or branch; none is the current branch's.
+        pr = words[2:3] + (["--repo", repo] if repo else [])
         try:
             out = subprocess.run(
-                ["gh", "pr", "diff", *([num] if num else []), "--name-only"],
-                capture_output=True, text=True, timeout=30,
+                ["gh", "pr", "diff", *pr, "--name-only"],
+                cwd=native_path(cwd) or None, capture_output=True, text=True, timeout=30,
             )
             files = out.stdout.splitlines() if out.returncode == 0 else None
         except Exception:
@@ -210,7 +255,7 @@ def check_shell(cmd, cwd):
         if prog == "git":
             check_git(args, cwd, part)
         elif prog == "gh":
-            check_gh(args)
+            check_gh(args, cwd)
         # Writes: a write program (or sed -i), or an output redirect that isn't 2>&1 / >&2.
         writes = prog in WRITE_PROGS or (prog == "sed" and any(a.startswith("-i") for a in args))
         target = " ".join(args) if writes else ""
