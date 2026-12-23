@@ -2583,12 +2583,7 @@ impl ChartView {
         if (self.ct.drag.is_some() || self.ct.adding.is_some() || self.ct.pos_drag)
             && k.key == "escape"
         {
-            self.ct.drag = None;
-            self.ct.drag_stack.clear();
-            self.ct.stack_tag = None;
-            self.ct.adding = None;
-            self.ct.pos_drag = false;
-            self.ct.add_from = None;
+            self.ct.abort_drags();
             cx.stop_propagation();
             cx.notify();
             return;
@@ -2768,13 +2763,12 @@ impl ChartView {
         Ok(())
     }
 
-    /// This chart's own switch (its picker): the new feed and the new product's drawings and
-    /// plugin drawing tools. (Linked panes take the switch through `set_feed`; the workspace
-    /// never sends it back to the pane that switched.)
+    /// This chart's own switch (its picker, a typed order for another product): everything a
+    /// linked pane's switch does (`set_feed`: the new product's studies, drawings and plugin
+    /// tools, the old markers dropped, trading following the new feed), since the workspace
+    /// never sends the switch back to the pane that made it.
     fn switched_own(&mut self, feed: PaneFeed, cx: &mut Context<Self>) {
-        self.apply_feed(feed);
-        self.drawings
-            .set_data(crate::drawings_store::for_product(&self.instrument, cx));
+        self.set_feed(feed, cx);
     }
 
     fn apply_feed(&mut self, feed: PaneFeed) {
@@ -13017,6 +13011,67 @@ mod symbol_studies_tests {
             a.read_with(cx, |c, _| c.drawings.data().product.id),
             catalog::NQ
         );
+    }
+
+    /// The chart's own switch takes the new symbol's studies as a linked switch does: an ES
+    /// chart's VWAP neither stays on NQ nor becomes NQ's set, and ES's comes back with ES.
+    #[gpui::test]
+    fn a_chart_switched_by_its_picker_takes_the_new_symbols_studies(cx: &mut TestAppContext) {
+        let _serial = serial();
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let a = chart(catalog::ES, cx);
+        sync(&a, cx);
+        edit(&a, vwap("eth"), cx);
+        sync(&a, cx);
+        a.update(cx, |c, cx| c.switched_own(feed(catalog::NQ), cx));
+        sync(&a, cx);
+        assert_eq!(indicators(&a, cx), vec![], "NQ's own set");
+        let b = chart(catalog::NQ, cx);
+        sync(&b, cx);
+        assert_eq!(indicators(&b, cx), vec![], "ES's studies never became NQ's");
+        a.update(cx, |c, cx| c.switched_own(feed(catalog::ES), cx));
+        sync(&a, cx);
+        assert_eq!(indicators(&a, cx), vec![vwap("eth")]);
+    }
+
+    /// The chart's own switch ends what the old market had: its trade markers are built again
+    /// (the same key would else keep them), and an open account list or typed size closes.
+    #[gpui::test]
+    fn a_chart_switched_by_its_picker_drops_the_old_markets_trade_state(cx: &mut TestAppContext) {
+        let _serial = serial();
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let a = chart(catalog::ES, cx);
+        let key = crate::trade_marks::BuildKey {
+            journal: 1,
+            contract: lines_core::ContractKey::monthly(
+                catalog::ES,
+                2026,
+                lines_core::Month::new(12).unwrap(),
+            ),
+            account: None,
+            period: Default::default(),
+            today: lines_core::CivilDate::new(2026, 11, 5).unwrap(),
+            mode: Default::default(),
+            zone_epoch: 0,
+        };
+        let builds = |c: &mut ChartView| {
+            let mut built = false;
+            c.trade_marks.update(key.clone(), || {
+                built = true;
+                Default::default()
+            });
+            built
+        };
+        a.update(cx, |c, cx| {
+            assert!(builds(c));
+            assert!(!builds(c), "kept while nothing changed");
+            c.trade.account_menu = true;
+            c.trade.qty_edit = Some("3".into());
+            c.switched_own(feed(catalog::NQ), cx);
+            assert!(builds(c), "the old market's markers are gone");
+            assert!(!c.trade.account_menu);
+            assert_eq!(c.trade.qty_edit, None);
+        });
     }
 
     #[gpui::test]

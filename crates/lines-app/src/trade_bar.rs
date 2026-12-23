@@ -2172,6 +2172,9 @@ struct BarData {
     /// Signed qty, average price (price units), open P&L in ticks (when the mark is known)
     /// and money.
     position: Option<(i64, Option<f64>, Option<f64>, Money)>,
+    /// A group whose members hold opposite positions: no one position to show, but never
+    /// "Flat" either.
+    mixed: bool,
     /// The nearest working stop and target of the position (bracket exits and exits added on
     /// the chart): price and quantity left.
     stop: Option<(Price, i64)>,
@@ -2240,6 +2243,7 @@ fn empty_data(info: &crate::trading::AccountInfo, t: &Trading) -> BarData {
         prices_from: None,
         venue_warning: info.venue.and_then(|i| t.venue_warning(i)),
         position: None,
+        mixed: false,
         stop: None,
         target: None,
         day_pnl: None,
@@ -2359,6 +2363,7 @@ fn group_baseline() -> BarData {
         prices_from: None,
         venue_warning: None,
         position: None,
+        mixed: false,
         stop: None,
         target: None,
         day_pnl: None,
@@ -2553,6 +2558,7 @@ fn group_data(
     data.rules.clear();
     data.guard = None;
     data.position = None;
+    data.mixed = false;
     data.stop = None;
     data.target = None;
     if let Some(k) = contract {
@@ -2571,6 +2577,7 @@ fn group_data(
             // Long and short members: no one position to show (and no new order goes).
             if p.mixed {
                 data.position = None;
+                data.mixed = true;
                 data.stop = None;
             }
         }
@@ -3470,16 +3477,25 @@ pub fn close_editor_too_short(pt: &mut PaneTrade) {
     pt.notice("Bracket editor closed: pane too short");
 }
 
-/// The position once the card has gone, as whole items: the side and quantity (or "Flat"), the
-/// average, and the P&L as the display allows with its sign.
+/// What a pane with no one position says: "Flat", or [`MIXED`] for a group whose members hold
+/// opposite positions (never read as flat while contracts are open).
+pub const MIXED: &str = "Mixed";
+
+fn no_position_word(mixed: bool) -> &'static str {
+    if mixed { MIXED } else { "Flat" }
+}
+
+/// The position once the card has gone, as whole items: the side and quantity (or "Flat", or
+/// "Mixed"), the average, and the P&L as the display allows with its sign.
 fn position_items(
     position: Option<(i64, Option<f64>, Option<f64>, Money)>,
+    mixed: bool,
     mode: crate::pnl::PnlDisplay,
     product: &Product,
     narrow: bool,
 ) -> (String, Option<String>, Option<(String, f64)>) {
     let Some((q, avg, ticks, money)) = position else {
-        return ("Flat".to_owned(), None, None);
+        return (no_position_word(mixed).to_owned(), None, None);
     };
     let arrow = if q > 0 { "▲" } else { "▼" };
     let side = if narrow {
@@ -3909,10 +3925,10 @@ pub fn card_avg_fits(width: f32, side: &str, avg: &str, pnl: Option<&str>, big: 
         <= card_inner(width)
 }
 
-/// Where a flat card shows the day's P&L: on its first line beside "Flat" where it fits (the mock),
-/// else on the last line's right, as in a position.
-pub fn flat_day_on_first_line(width: f32, day: &str) -> bool {
-    text_w("Flat", 13.0) + 8.0 + text_w("Day ", 12.0) + text_w(day, 13.0) <= card_inner(width)
+/// Where a flat card shows the day's P&L: on its first line beside `word` ("Flat", or "Mixed")
+/// where it fits (the mock), else on the last line's right, as in a position.
+pub fn flat_day_on_first_line(width: f32, word: &str, day: &str) -> bool {
+    text_w(word, 13.0) + 8.0 + text_w("Day ", 12.0) + text_w(day, 13.0) <= card_inner(width)
 }
 
 /// The trading switch's words below [`EXITS_ONE_ROW`]: none (its track shows the state by the
@@ -4363,7 +4379,7 @@ pub fn dom_bar<V: TradePane>(
                             let (side, avg, pnl) = if rows.card {
                                 (String::new(), None, None)
                             } else {
-                                position_items(d.position, mode, product, narrow)
+                                position_items(d.position, d.mixed, mode, product, narrow)
                             };
                             // Beside the account (which gives way) and the switch.
                             let room = account_row_room(
@@ -4735,7 +4751,7 @@ pub fn dom_bar<V: TradePane>(
         if width >= POSITION_BESIDE_EXITS
             && let Some(d) = data.as_ref()
         {
-            let (side, _, _) = position_items(d.position, mode, product, false);
+            let (side, _, _) = position_items(d.position, d.mixed, mode, product, false);
             row = row.child(
                 div()
                     .flex_shrink_0()
@@ -4930,11 +4946,13 @@ fn position_card(d: Option<&BarData>, product: &Product, width: f32, t: &Theme) 
                 }))
         }
         None => {
+            let mixed = d.is_some_and(|d| d.mixed);
+            let word = no_position_word(mixed);
             let mut text = String::new();
             let here = day.filter(|m| {
                 text.clear();
                 let _ = crate::pnl::write_money(&mut text, *m);
-                flat_day_on_first_line(width, &text)
+                flat_day_on_first_line(width, word, &text)
             });
             day_below = day.is_some() && here.is_none();
             line(22.0)
@@ -4942,8 +4960,9 @@ fn position_card(d: Option<&BarData>, product: &Product, width: f32, t: &Theme) 
                     div()
                         .text_size(crate::zoom::ui(13.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(t.text_dim)
-                        .child("Flat"),
+                        // Mixed: contracts are open, so not dimmed like flat.
+                        .text_color(if mixed { t.text_main } else { t.text_dim })
+                        .child(word),
                 )
                 .children(here.map(|m| day_el(m, Some(13.0))))
         }
@@ -8777,19 +8796,34 @@ mod tests {
         use crate::pnl::PnlDisplay as P;
         let es = lines_feed::catalog::get(lines_feed::catalog::ES).unwrap();
         let long = Some((2, Some(599_425.0), Some(-17.0), Money::cents(-42_500)));
-        let (side, avg, pnl) = position_items(long, P::Both, &es, false);
+        let (side, avg, pnl) = position_items(long, false, P::Both, &es, false);
         assert_eq!(side, "▲ LONG 2");
         assert!(avg.unwrap().starts_with("@ "));
         assert_eq!(pnl.unwrap().0, "−$425.00");
-        assert_eq!(position_items(long, P::Both, &es, true).0, "▲ 2", "narrow");
-        assert_eq!(position_items(long, P::Off, &es, false).2, None);
         assert_eq!(
-            position_items(long, P::Ticks, &es, false).2.unwrap().0,
+            position_items(long, false, P::Both, &es, true).0,
+            "▲ 2",
+            "narrow"
+        );
+        assert_eq!(position_items(long, false, P::Off, &es, false).2, None);
+        assert_eq!(
+            position_items(long, false, P::Ticks, &es, false)
+                .2
+                .unwrap()
+                .0,
             "−17.0 t"
         );
         let short = Some((-3, None, None, Money::cents(5_000)));
-        assert_eq!(position_items(short, P::Both, &es, false).0, "▼ SHORT 3");
-        assert_eq!(position_items(None, P::Both, &es, false).0, "Flat");
+        assert_eq!(
+            position_items(short, false, P::Both, &es, false).0,
+            "▼ SHORT 3"
+        );
+        assert_eq!(position_items(None, false, P::Both, &es, false).0, "Flat");
+        assert_eq!(
+            position_items(None, true, P::Both, &es, false).0,
+            "Mixed",
+            "a group with opposite positions is never read as flat"
+        );
     }
 
     /// The account row never cuts the switch's count or takes the account's last hit target: Keys
@@ -9172,8 +9206,12 @@ mod tests {
             Some("+$50,000.00"),
             13.0
         ));
-        assert!(flat_day_on_first_line(420.0, "−$13,408.75"));
-        assert!(!flat_day_on_first_line(MIN_DOM_WIDTH, "−$13,408.75"));
+        assert!(flat_day_on_first_line(420.0, "Flat", "−$13,408.75"));
+        assert!(!flat_day_on_first_line(
+            MIN_DOM_WIDTH,
+            "Flat",
+            "−$13,408.75"
+        ));
     }
 
     /// The Qty and Bracket fields always show their values, a size over the account's maximum
@@ -9774,7 +9812,10 @@ mod exit_tests {
         /// A pane long 2 ES on the paper account.
         fn long_two(cx: &mut TestAppContext) -> Entity<Pane> {
             let mut setup = TradingSetup::manual();
-            setup.accounts = Some(vec![AccountConfig::paper("paper", 50_000)]);
+            setup.accounts = Some(vec![
+                AccountConfig::paper("paper", 50_000),
+                AccountConfig::paper("paper-eval", 50_000),
+            ]);
             let base = FeedConfig::new(FeedSource::Replay {
                 path: "unused.lfr".into(),
                 speed: 0.0,
@@ -9820,6 +9861,37 @@ mod exit_tests {
                 let t = Trading::try_global(cx).unwrap();
                 t.settle();
                 market(t, ms);
+            });
+        }
+
+        /// A group with a long and a short member: the panel's data says mixed, not flat.
+        #[gpui::test]
+        fn a_group_with_opposite_positions_reads_mixed(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            let (paper, eval) = (AccountId::new("paper"), AccountId::new("paper-eval"));
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                t.submit(
+                    Source::Dom,
+                    Instant::now(),
+                    TradeCommand::PlaceOrder(lines_trading::OrderSpec {
+                        account: eval.clone(),
+                        contract: es(12),
+                        side: Side::Sell,
+                        qty: Qty(1),
+                        kind: lines_trading::OrderKind::Market,
+                    }),
+                );
+            });
+            settle(2_000, cx);
+            p.update(cx, |v, _| {
+                v.pt.group = Some(("Mix".to_owned(), vec![paper, eval]));
+            });
+            p.read_with(cx, |v, cx| {
+                let data = gather(v, &v.product, cx).expect("the panel's data");
+                assert!(data.mixed);
+                assert_eq!(data.position, None);
+                assert_eq!(no_position_word(data.mixed), MIXED);
             });
         }
 

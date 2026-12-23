@@ -611,11 +611,14 @@ pub enum PositionExit {
 /// The exits of a signed `position` among its contract's open `orders`: `[target, stop]`. Only
 /// orders that close this position now: on its closing side, with something left, and not a
 /// bracket's leg still waiting for its entry's first fill (`waits`: whether that entry is). Such
-/// a leg protects what the entry will open, never what is already held.
+/// a leg protects what the entry will open, never what is already held. A plain working stop
+/// that protects its own account's position (`trade_bar::protects`, `own`: that account's
+/// signed position here; a group's members each their own) is a stop too.
 pub fn position_exits<'a>(
     orders: impl Iterator<Item = &'a lines_trading::Order>,
     position: i64,
     waits: impl Fn(lines_trading::OrderId) -> bool,
+    own: impl Fn(&lines_trading::AccountId) -> i64,
 ) -> [PositionExit; 2] {
     use lines_trading::OrderState;
     let mut out = [PositionExit::None; 2];
@@ -628,6 +631,9 @@ pub fn position_exits<'a>(
         let slot = match order_mark(o).map(|m| MarkRole::of(&m)) {
             Some(MarkRole::Target) => &mut out[0],
             Some(MarkRole::Stop) => &mut out[1],
+            // A plain stop that protects the position (placed on the DOM, no larger than it)
+            // is its stop, as BE and the position card count it (`trade_bar::protects`).
+            Some(MarkRole::Entry) if crate::trade_bar::protects(o, own(&o.account)) => &mut out[1],
             Some(MarkRole::Entry) | None => continue,
         };
         *slot = match slot {
@@ -1670,6 +1676,11 @@ impl ChartTradeState {
                 s.order(entry)
                     .is_some_and(|e| e.is_open() && e.filled.0 == 0)
             },
+            // No key built (paint path).
+            |a| {
+                s.position_in(std::slice::from_ref(a), contract)
+                    .map_or(0, |p| p.qty)
+            },
         );
         self.resize_grows = self
             .resize_hover
@@ -1718,7 +1729,31 @@ impl ChartTradeState {
     pub fn feed_changed(&mut self) -> Option<&'static str> {
         self.strip_pick = None;
         self.group_menu = None;
+        // A drag in progress belongs to the old market: its release would modify that order at a
+        // price read from the new axis; so do the ghosts of drags sent (old prices).
+        self.abort_drags();
+        self.ghosts.clear();
+        // Nor can a press find one of its tags before the next frame reads the new market.
+        self.marks.clear();
+        self.position = None;
+        self.pos_exits = Default::default();
+        self.n_tags = 0;
+        self.markers = [None, None];
+        self.handles = [None, None];
+        self.pos_tag = None;
         self.discard(DISCARDED_SYMBOL)
+    }
+
+    /// End every order drag (a tag, a stack, a handle, the position line) and a pressed ×,
+    /// nothing sent.
+    pub fn abort_drags(&mut self) {
+        self.drag = None;
+        self.drag_stack.clear();
+        self.stack_tag = None;
+        self.adding = None;
+        self.pos_drag = false;
+        self.add_from = None;
+        self.closing = None;
     }
 
     /// Drop the staged order (and a drag of it), nothing sent: `why` if one was staged.
@@ -2786,7 +2821,9 @@ mod tests {
                 order(3, Role::StopLoss, Side::Sell, true, state, Some(parent)),
             ]
         };
-        let exits = |o: &[Order], position| position_exits(o.iter(), position, |e| e == OrderId(1));
+        let exits = |o: &[Order], position| {
+            position_exits(o.iter(), position, |e| e == OrderId(1), |_| position)
+        };
         // Entry 1 has no fill: its legs wait, acknowledged or not.
         for state in [OrderState::Submitted, OrderState::Acked] {
             assert_eq!(exits(&legs(state.clone(), 1), 1), [No, No]);
@@ -2813,7 +2850,34 @@ mod tests {
         let mut done = legs(OrderState::Working, 1);
         done[1].filled = Qty(1);
         assert_eq!(exits(&done, 1), [One(OrderId(2)), No]);
-        // A reduce-only exit counts once sent; a plain order never does.
+        // A plain working stop on the closing side, no larger than the position, is its stop
+        // (as BE and the position card count it); one larger than the position, or a plain
+        // limit, isn't.
+        let plain = order(9, Role::Single, Side::Sell, true, OrderState::Working, None);
+        assert_eq!(
+            exits(std::slice::from_ref(&plain), 1),
+            [No, One(OrderId(9))]
+        );
+        let mut big = plain.clone();
+        big.qty = Qty(2);
+        assert_eq!(exits(std::slice::from_ref(&big), 1), [No, No]);
+        let limit = order(
+            10,
+            Role::Single,
+            Side::Sell,
+            false,
+            OrderState::Working,
+            None,
+        );
+        assert_eq!(exits(std::slice::from_ref(&limit), 1), [No, No]);
+        // On a group: judged against its own account's position, not the group's (a flat
+        // member's plain stop opens a short there; it isn't the group's stop).
+        let flat_member = |_: &AccountId| 0;
+        assert_eq!(
+            position_exits(std::iter::once(&plain), 1, |_| false, flat_member),
+            [No, No]
+        );
+        // A reduce-only exit counts once sent; a plain order not yet working never does.
         let mut single = order(
             8,
             Role::Single,
@@ -2828,6 +2892,66 @@ mod tests {
             exits(std::slice::from_ref(&single), 1),
             [No, One(OrderId(8))]
         );
+    }
+
+    /// A symbol change ends any order drag in progress (its release would modify the old
+    /// market's order at a price read from the new axis) and a pressed ×.
+    #[test]
+    fn a_symbol_change_ends_order_drags() {
+        let mut ct = ChartTradeState {
+            drag: Some(crate::dom_orders::DragOrder::new(
+                OrderId(1),
+                p(5800.0),
+                [None; 2],
+            )),
+            drag_stack: vec![OrderId(1), OrderId(2)],
+            stack_tag: Some((1, 10.0)),
+            adding: Some(AddExit {
+                target: false,
+                to: p(5790.0),
+            }),
+            pos_drag: true,
+            add_from: Some(p(5800.0)),
+            closing: Some(1),
+            ghosts: vec![crate::dom_trade::Ghost {
+                order: OrderId(1),
+                price: p(5801.0),
+                command: lines_trading::CommandId(1),
+                qty: None,
+                leg: None,
+            }],
+            position: Some((1, 5800.0)),
+            pos_exits: [PositionExit::None, PositionExit::One(OrderId(1))],
+            n_tags: 1,
+            markers: [
+                Some(EdgeMarker {
+                    id: 1,
+                    price: p(5700.0),
+                    n: 1,
+                    above: false,
+                    left: 0.0,
+                    top: 0.0,
+                    w: 80.0,
+                    h: 20.0,
+                }),
+                None,
+            ],
+            ..Default::default()
+        };
+        ct.feed_changed();
+        assert!(ct.ghosts.is_empty(), "old prices");
+        assert!(ct.drag.is_none() && ct.drag_stack.is_empty() && ct.stack_tag.is_none());
+        assert!(ct.adding.is_none() && !ct.pos_drag && ct.add_from.is_none());
+        assert!(ct.closing.is_none());
+        assert_eq!((ct.position, ct.n_tags), (None, 0), "nothing old to press");
+        assert!(
+            ct.markers.iter().all(Option::is_none),
+            "no jump to an old price"
+        );
+        assert!(matches!(
+            ct.pos_exits,
+            [PositionExit::None, PositionExit::None]
+        ));
     }
 
     /// A chart shows no switch: its exits go out only through a linked DOM's switch, on the
