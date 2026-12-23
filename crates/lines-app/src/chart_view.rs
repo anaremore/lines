@@ -3046,8 +3046,11 @@ impl ChartView {
             STRIP_GAP, STRIP_LMT_W, STRIP_MKT_W, STRIP_PAD, STRIP_QTY_W, StripOrder,
         };
         let b = self.strip_box()?;
-        let denied = crate::trade_bar::sides_denied(self, &self.instrument, cx);
-        let (dim_buy, dim_sell) = (!self.live || denied.0, !self.live || denied.1);
+        let (dim_buy, dim_sell) = if self.live {
+            crate::trade_bar::sides_denied(self, &self.instrument, cx)
+        } else {
+            (true, true)
+        };
         let pick = self.ct.strip_pick;
         let size = crate::trade_bar::pane_size(self, cx);
         let over = crate::dom_trade::over_max(size, crate::trade_bar::max_order_qty(self, cx));

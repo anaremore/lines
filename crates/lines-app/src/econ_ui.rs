@@ -258,13 +258,21 @@ pub fn chip_text(c: &Chip, now: UtcMillis) -> String {
     }
 }
 
-/// The switch's short reason when the chip refuses entries.
-pub fn blocker(c: &Chip) -> Option<&'static str> {
-    match c {
-        Chip::Blackout { refusing: true, .. } => Some("news blackout"),
-        Chip::Unknown { reason } if reason.contains("stale") => Some("calendar stale"),
-        Chip::Unknown { .. } => Some("no calendar"),
-        _ => None,
+/// The switch's short reason while `rule` refuses entries on `symbol`.
+pub fn refuses(
+    schedule: Option<&EconSchedule>,
+    rule: &NewsBlackout,
+    symbol: &str,
+    now: UtcMillis,
+) -> Option<&'static str> {
+    if rule.action == NewsAction::Warn {
+        return None;
+    }
+    match news::status(schedule, rule, symbol, now) {
+        NewsStatus::Blackout { .. } => Some("news blackout"),
+        NewsStatus::Unknown { reason } if reason.contains("stale") => Some("calendar stale"),
+        NewsStatus::Unknown { .. } => Some("no calendar"),
+        NewsStatus::Clear => None,
     }
 }
 
@@ -358,12 +366,12 @@ source https://www.bls.gov/schedule/news_release/ppi.htm
             chip_text(&c, now),
             "News blackout · CPI, October 2026 · ends in 2:30"
         );
-        assert_eq!(blocker(&c), Some("news blackout"));
+        assert_eq!(refuses(Some(&s), &block, "ES", now), Some("news blackout"));
         assert!(warns(&c));
         let warn = NewsBlackout::new(NewsAction::Warn);
         let c = chip(Some(&s), Some(&warn), "ES", now).unwrap();
         assert!(chip_text(&c, now).starts_with("News blackout (warn) · CPI"));
-        assert_eq!(blocker(&c), None);
+        assert_eq!(refuses(Some(&s), &warn, "ES", now), None);
         // Another product: no window.
         assert_eq!(chip(Some(&s), Some(&block), "BTC", now), None);
     }
@@ -379,12 +387,15 @@ source https://www.bls.gov/schedule/news_release/ppi.htm
             chip_text(&c, now),
             "No economic calendar loaded: entries refused"
         );
-        assert_eq!(blocker(&c), Some("no calendar"));
+        assert_eq!(refuses(None, &block, "ES", now), Some("no calendar"));
         let s = schedule();
         let later = at("2027-03-10T15:00:00Z");
         let c = chip(Some(&s), Some(&block), "ES", later).unwrap();
         assert!(matches!(c, Chip::Unknown { .. }), "stale: {c:?}");
-        assert_eq!(blocker(&c), Some("calendar stale"));
+        assert_eq!(
+            refuses(Some(&s), &block, "ES", later),
+            Some("calendar stale")
+        );
         let warn = NewsBlackout::new(NewsAction::Warn);
         assert_eq!(chip(None, Some(&warn), "ES", now), None);
     }

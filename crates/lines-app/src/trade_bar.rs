@@ -87,6 +87,9 @@ pub struct PaneTrade {
     last_bar: std::cell::RefCell<Option<(AccountId, BarData)>>,
     /// As `last_bar`, for a pane that asks only what its rules refuse (`sides_denied`).
     last_denial: std::cell::RefCell<Option<(AccountId, Denial)>>,
+    /// The cache was busy when the pane last read it: [`PaneTrade::changed`] asks for another
+    /// frame, so one kept for a frame never stays on a quiet feed.
+    reread: std::cell::Cell<bool>,
     pub account: Option<AccountId>,
     pub bracket: Option<BracketPreset>,
     pub arming: Arming,
@@ -312,6 +315,7 @@ impl PaneTrade {
         PaneTrade {
             last_bar: std::cell::RefCell::new(None),
             last_denial: std::cell::RefCell::new(None),
+            reread: std::cell::Cell::new(false),
             account,
             bracket: saved.and_then(|s| s.bracket),
             // Sticky: restored as saved (new panes: disabled).
@@ -579,7 +583,7 @@ impl PaneTrade {
 
     /// The trading state moved for this pane's account (or a local flash expired).
     pub fn changed(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.reread.take();
         let e = crate::pnl::display_epoch();
         if e != self.seen_display {
             self.seen_display = e;
@@ -1113,7 +1117,7 @@ pub fn misaligned<V: TradePane>(v: &V, cx: &App) -> Option<&'static str> {
     if let Some((_, members)) = &pt.group {
         return members
             .iter()
-            .filter(|m| t.account(m).is_some_and(|a| a.read_only.is_none()))
+            .filter(|m| t.venue_of(m).is_some() && !t.is_read_only(m))
             .find_map(|m| {
                 misaligned_on(
                     t,
@@ -1164,7 +1168,7 @@ pub fn misaligned_on(
     frozen: bool,
     store: &ChartStore,
 ) -> Option<&'static str> {
-    t.account(account)?.venue?;
+    t.venue_of(account)??;
     let today = crate::pane::today(frozen, store);
     // Read under the store's lock now (never a remembered one), released before the venue's.
     let contract = contract_now(store)?;
@@ -2197,6 +2201,9 @@ struct BarData {
     blocked: Option<String>,
     /// The account's venue warns about a setting that changes Lines' orders there.
     venue_warning: Option<String>,
+    /// Read from the cache for this account or group, now or a few frames ago (`false`: the
+    /// cache has been busy since the pane came to it, so what is missing is only unknown).
+    read: bool,
     /// What the account's (or every member's) rules refuse now, per side.
     denial: Denial,
     /// The guardrail lockout in force, as words (`guard_line`), and its state.
@@ -2256,6 +2263,7 @@ fn empty_data(info: &crate::trading::AccountInfo, t: &Trading) -> BarData {
         mode: crate::pnl::PnlDisplay::default(),
         rules: Vec::new(),
         blocked: None,
+        read: false,
         denial: Denial::default(),
         guard: None,
         news: None,
@@ -2348,6 +2356,8 @@ fn bar_data(
     // frame's panel for this account or group, never one without its position, orders or
     // exits.
     let mut kept = pt.last_bar.borrow_mut();
+    data.read = fresh;
+    pt.reread.set(!fresh);
     if fresh {
         *kept = Some((key, data.clone()));
     } else if let Some((a, prev)) = kept.as_ref()
@@ -2380,6 +2390,7 @@ fn group_baseline() -> BarData {
         mode: crate::pnl::PnlDisplay::default(),
         rules: Vec::new(),
         blocked: None,
+        read: false,
         denial: Denial::default(),
         guard: None,
         news: None,
@@ -2618,6 +2629,10 @@ fn group_data(
         return finish_group(data, s, members, contract, &member_name);
     }
     data.blocked = members.iter().find_map(|m| {
+        if t.is_read_only(m) {
+            return None;
+        }
+        let now = t.account_now(m, now);
         let why = account_denial(s, m, contract, product, size, now).why?;
         let what = if why == HALTED { "orders" } else { "entries" };
         Some(format!(
@@ -2672,6 +2687,7 @@ fn finish_group(
 }
 
 const HALTED: &str = "halted";
+const MARKET_CLOSED: &str = "market closed";
 /// Some of a group's members may not enter: the other members' orders still go.
 const MEMBER_LIMITED: &str = "a member limited";
 /// None of a group's members may enter.
@@ -2689,7 +2705,8 @@ struct Denial {
 }
 
 /// One account's [`Denial`], as the core would decide it (`check_guardrails`, then the prop
-/// rules): a halt refuses everything, the rest whatever would do more than close.
+/// rules): a halt refuses everything, the rest whatever would do more than close. Not what
+/// depends on the order's own size (a largest position or contract cap): the press is answered.
 fn account_denial(
     s: &crate::trading::TradeState,
     account: &AccountId,
@@ -2698,28 +2715,46 @@ fn account_denial(
     size: i64,
     now: Option<lines_core::UtcMillis>,
 ) -> Denial {
+    use lines_core::SessionKind;
     use lines_trading::rules::TradingState;
     use lines_trading::{GuardState, Side};
     let view = s.account(account);
     let state = view.map_or(TradingState::Active, |a| a.trading);
-    let why = match (s.guard(account).map(|g| g.state), state) {
-        (Some(GuardState::Cooldown), _) => Some("cooldown"),
-        (Some(_), _) => Some("locked"),
-        (None, TradingState::Halted) => Some(HALTED),
-        (None, TradingState::ReducingOnly) => Some("reducing only"),
-        (None, TradingState::Active) => view
-            .and_then(|a| crate::econ_ui::rule_of(&a.limits))
-            .zip(now)
-            .and_then(|(rule, now)| {
-                let schedule = crate::econ_ui::schedule();
-                crate::econ_ui::chip(Some(&schedule), Some(&rule), product.symbol, now)
-            })
-            .and_then(|c| crate::econ_ui::blocker(&c)),
+    let near_close = || {
+        let (view, now) = (view?, now?);
+        let min = view
+            .limits
+            .guardrails_in_force
+            .no_entries_before_close_min?;
+        // The session the core reads: an option's market closes with the regular one.
+        let kind = match contract.and_then(|k| k.option_key()) {
+            Some(_) => SessionKind::Rth,
+            None => SessionKind::Eth,
+        };
+        let close = lines_feed::catalog::sessions(product.id)?
+            .session_at(now, kind)?
+            .close;
+        (now.0 >= close.0 - i64::from(min) * 60_000).then_some("near the close")
+    };
+    let news = || {
+        let (rule, now) = (crate::econ_ui::rule_of(&view?.limits)?, now?);
+        crate::econ_ui::refuses(
+            Some(&crate::econ_ui::schedule()),
+            &rule,
+            product.symbol,
+            now,
+        )
+    };
+    let why = match (state, s.guard(account).map(|g| g.state)) {
+        (TradingState::Halted, _) => Some(HALTED),
+        (_, Some(GuardState::Cooldown)) => Some("cooldown"),
+        (_, Some(_)) => Some("locked"),
+        (TradingState::ReducingOnly, None) => Some("reducing only"),
+        (TradingState::Active, None) => near_close().or_else(news),
     };
     let refused = |side: Side| {
         why.is_some()
-            && (state == TradingState::Halted
-                || contract.is_none_or(|k| size > s.closable(account, k, side)))
+            && (why == Some(HALTED) || contract.is_none_or(|k| size > s.closable(account, k, side)))
     };
     Denial {
         why,
@@ -2729,7 +2764,8 @@ fn account_denial(
 }
 
 /// The pane's [`Denial`], under the cache lock. A group's side is refused only when every
-/// member's is (each member's order is checked alone), or when their positions differ.
+/// member's is (each member's order, at its own size, is checked alone), or when their
+/// positions differ.
 fn denial(
     s: &crate::trading::TradeState,
     t: &Trading,
@@ -2738,12 +2774,33 @@ fn denial(
     product: &Product,
     size: i64,
 ) -> Denial {
+    const REFUSED: Denial = Denial {
+        why: None,
+        buy: true,
+        sell: true,
+    };
     let contract = contract_of(store);
-    let now = t.now(store);
-    let Some((_, members)) = &pt.group else {
-        return pt.account.as_ref().map_or_else(Denial::default, |a| {
-            account_denial(s, a, contract, product, size, now)
-        });
+    let market = t.now(store);
+    // The paper broker's own check (exits too); a venue decides for itself.
+    let closed = t.check_sessions
+        && lines_feed::catalog::sessions(product.id)
+            .zip(market)
+            .is_some_and(|(cal, now)| !cal.is_open(now));
+    let one = |a: &AccountId, size: i64| {
+        let d = account_denial(s, a, contract, product, size, t.account_now(a, market));
+        if closed && t.venue_of(a).flatten().is_none() && !(d.buy && d.sell) {
+            return Denial {
+                why: Some(MARKET_CLOSED),
+                ..REFUSED
+            };
+        }
+        d
+    };
+    let Some((name, members)) = &pt.group else {
+        return pt
+            .account
+            .as_ref()
+            .map_or_else(Denial::default, |a| one(a, size));
     };
     if let Some(k) = contract
         && !same_direction(
@@ -2754,36 +2811,36 @@ fn denial(
     {
         return Denial {
             why: Some("positions differ"),
-            buy: true,
-            sell: true,
+            ..REFUSED
         };
     }
-    let mut out = Denial {
-        why: None,
-        buy: !members.is_empty(),
-        sell: !members.is_empty(),
-    };
+    let group = s.groups().iter().find(|g| &g.name == name);
+    let (mut buy, mut sell) = (!members.is_empty(), !members.is_empty());
+    let (mut limited, mut shut) = (false, false);
     for m in members {
-        // A read-only or unlisted member is refused alone, and named by the venue line.
-        let d = if t.is_read_only(m) {
-            Denial {
-                why: None,
-                buy: true,
-                sell: true,
-            }
-        } else {
-            account_denial(s, m, contract, product, size, now)
+        // Each member's own quantity, as the group's order sends it.
+        let own = group.map_or(Ok(Qty(size)), |g| {
+            lines_trading::group::sized(Qty(size), g.size_of(m))
+        });
+        let d = match own {
+            // Read-only or unlisted: refused alone, and named by the venue line.
+            _ if t.is_read_only(m) => REFUSED,
+            Ok(q) => one(m, q.0),
+            Err(_) => REFUSED,
         };
-        if d.why.is_some() {
-            out.why = Some(MEMBER_LIMITED);
-        }
-        out.buy &= d.buy;
-        out.sell &= d.sell;
+        limited |= d.why.is_some();
+        shut |= d.why == Some(MARKET_CLOSED);
+        buy &= d.buy;
+        sell &= d.sell;
     }
-    if out.buy || out.sell {
-        out.why = Some(MEMBERS_LIMITED);
-    }
-    out
+    let why = if buy && sell && shut {
+        Some(MARKET_CLOSED)
+    } else if buy || sell {
+        Some(MEMBERS_LIMITED)
+    } else {
+        limited.then_some(MEMBER_LIMITED)
+    };
+    Denial { why, buy, sell }
 }
 
 /// Why orders from the pane would be denied right now, and on which sides.
@@ -2807,7 +2864,7 @@ impl Blocked {
 
 /// Why orders from this pane would be denied right now, in two or three words, for the
 /// switch's badge ("Enabled · market closed"). The switch never flips for these.
-fn blocker<V: TradePane>(v: &V, product: &Product, rules: Denial, cx: &App) -> Option<Blocked> {
+fn blocker<V: TradePane>(v: &V, rules: Denial, cx: &App) -> Option<Blocked> {
     if let Some(why) = cant_trade(v, cx) {
         return Some(Blocked::all(match why {
             "this pane has no market data" => "no market data",
@@ -2824,20 +2881,6 @@ fn blocker<V: TradePane>(v: &V, product: &Product, rules: Denial, cx: &App) -> O
     }
     if let Some(quiet) = v.trade_store().stale_for() {
         return Some(Blocked::all(format!("feed stale {} s", quiet.as_secs())));
-    }
-    let t = Trading::try_global(cx)?;
-    let closed = t.check_sessions
-        && matches!(
-            (
-                lines_feed::catalog::sessions(product.id),
-                t.now(v.trade_store()),
-            ),
-            (Some(cal), Some(now)) if !cal.is_open(now)
-        );
-    if closed {
-        // A closed market stops exits too. What a rule refuses is still said first.
-        let rule = rules.why.filter(|_| rules.buy || rules.sell);
-        return Some(Blocked::all(rule.unwrap_or("market closed")));
     }
     rules.why.map(|why| Blocked {
         why: why.into(),
@@ -2857,14 +2900,17 @@ pub fn sides_denied<V: TradePane>(v: &V, product: &Product, cx: &App) -> (bool, 
         if let Some(s) = t.cache.try_read() {
             rules = denial(&s, t, pt, v.trade_store(), product, pane_size(v, cx));
             *kept = Some((key, rules));
-        } else if let Some((k, d)) = kept.as_ref()
-            && *k == key
-        {
+        } else {
             // The cache busy: as last known, never lit for a frame.
-            rules = *d;
+            pt.reread.set(true);
+            if let Some((k, d)) = kept.as_ref()
+                && *k == key
+            {
+                rules = *d;
+            }
         }
     }
-    blocker(v, product, rules, cx).map_or((false, false), |b| (b.buy, b.sell))
+    blocker(v, rules, cx).map_or((false, false), |b| (b.buy, b.sell))
 }
 
 /// The switch's text: `Trading: Enabled`, `Trading: Disabled`, and, when enabled but orders
@@ -4425,7 +4471,8 @@ fn close_undrawn_list<V: TradePane>(
     let Some(t) = Trading::try_global(cx) else {
         return;
     };
-    let rules = data.is_some_and(|d| !d.rules.is_empty());
+    // Rules not read yet aren't gone.
+    let rules = data.is_some_and(|d| !d.read || !d.rules.is_empty());
     let list = pt
         .panel_menu
         .filter(|m| !list_drawn(*m, rows, width, panel_editing(pt), rules))
@@ -4434,7 +4481,15 @@ fn close_undrawn_list<V: TradePane>(
     // Before the pane's first layout nothing is known to be gone.
     if width > 0.0 && (list.is_some() || accounts) {
         let pane = cx.entity();
-        cx.defer(move |cx| pane.update(cx, |v, cx| close_account_menu(v, cx)));
+        cx.defer(move |cx| {
+            pane.update(cx, |v, cx| {
+                // Still that one: never a list opened since.
+                let pt = v.trade_ref();
+                if (list.is_some() && pt.panel_menu == list) || (accounts && pt.account_menu) {
+                    close_account_menu(v, cx);
+                }
+            })
+        });
     }
 }
 
@@ -4461,7 +4516,7 @@ pub fn dom_bar<V: TradePane>(
     let enabled = pt.arming.is_armed();
     let mode = data.as_ref().map(|d| d.mode).unwrap_or_default();
     let rules = data.as_ref().map(|d| d.denial).unwrap_or_default();
-    let blocked = blocker(v, product, rules, cx);
+    let blocked = blocker(v, rules, cx);
     let blocker = blocked.as_ref().map(|b| &*b.why);
     // Whatever would deny a side's order dims it (the core still decides; a click is denied with
     // the reason): under a rule that stops entries, never the side that closes the position.
@@ -10246,7 +10301,7 @@ mod exit_tests {
             p.read_with(cx, |v, cx| {
                 let (buy, sell) = sides_denied(v, &v.product, cx);
                 let data = gather(v, &v.product, cx).expect("the panel's data");
-                let b = blocker(v, &v.product, data.denial, cx);
+                let b = blocker(v, data.denial, cx);
                 // The panel and the chart's strip say the same.
                 assert_eq!(
                     b.as_ref().map_or((false, false), |b| (b.buy, b.sell)),
@@ -10358,6 +10413,77 @@ mod exit_tests {
             );
         }
 
+        /// Entries stop some minutes before the close without a lockout: dimmed all the same,
+        /// the closing side live.
+        #[gpui::test]
+        fn entries_dim_near_the_close(cx: &mut TestAppContext) {
+            let p = long_two(cx);
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                let id = t.submit(
+                    Source::Dom,
+                    Instant::now(),
+                    TradeCommand::SetGuardrails {
+                        account: AccountId::new("paper"),
+                        guardrails: lines_trading::Guardrails {
+                            // The session is far from closing: a window as long as the day.
+                            no_entries_before_close_min: Some(24 * 60),
+                            ..Default::default()
+                        },
+                    },
+                );
+                t.settle();
+                assert!(t.cache.read().result(id).unwrap().is_ok());
+            });
+            // The pane's clock is its feed's: the same Tuesday afternoon.
+            p.read_with(cx, |v, _| {
+                let now = UtcMillis::parse_iso("2026-11-10T15:00:01Z").unwrap();
+                v.store.set_frame_time(now);
+            });
+            let why = Some("near the close".to_owned());
+            assert_eq!(denied(&p, 2, cx), (true, false, why.clone()));
+            assert!(!taken("paper", Side::Buy, 1, Some(599_000), cx));
+            assert_eq!(denied(&p, 3, cx), (true, true, why));
+            assert!(taken("paper", Side::Sell, 2, Some(601_000), cx));
+        }
+
+        /// A group's member is judged at the size it would be sent, not the pane's.
+        #[gpui::test]
+        fn a_group_member_is_judged_at_its_own_size(cx: &mut TestAppContext) {
+            use lines_trading::group::MemberSize;
+            let p = long_two(cx);
+            drop_a_point(cx);
+            lock("paper", cx);
+            let paper = AccountId::new("paper");
+            cx.read(|cx| {
+                let t = Trading::try_global(cx).unwrap();
+                for c in [
+                    TradeCommand::CreateGroup {
+                        name: "Twice".into(),
+                        members: vec![paper.clone()],
+                    },
+                    TradeCommand::SetCopy {
+                        group: "Twice".into(),
+                        settings: lines_trading::group::CopySettings {
+                            sizing: [(paper.clone(), MemberSize { num: 2, den: 1 })].into(),
+                            ..Default::default()
+                        },
+                    },
+                ] {
+                    let id = t.submit(Source::Dom, Instant::now(), c);
+                    t.settle();
+                    let result = t.cache.read().result(id).unwrap().clone();
+                    assert!(result.is_ok(), "{result:?}");
+                }
+            });
+            p.update(cx, |v, _| v.pt.group = Some(("Twice".into(), vec![paper])));
+            // Twice 1 closes the 2 held; twice 2 would go through flat.
+            let (buy, sell, _) = denied(&p, 1, cx);
+            assert_eq!((buy, sell), (true, false));
+            let (buy, sell, _) = denied(&p, 2, cx);
+            assert_eq!((buy, sell), (true, true));
+        }
+
         /// An open list whose control the pane no longer draws closes itself; one still drawn
         /// stays.
         #[gpui::test]
@@ -10367,6 +10493,9 @@ mod exit_tests {
                 p.update(cx, |v, cx| {
                     toggle_panel_menu(v, PanelMenu::Limits, cx);
                     assert!(v.pt.menu_open());
+                    // Rules not read yet (the cache busy) close nothing.
+                    let unread = group_baseline();
+                    close_undrawn_list(v, PanelRows::ALL, NARROW_BELOW - 1.0, Some(&unread), cx);
                     let mut d = gather(v, &v.product, cx).expect("the panel's data");
                     d.rules = vec![("Daily loss", Money::whole(1), Money::whole(2))];
                     close_undrawn_list(v, PanelRows::ALL, width, Some(&d), cx);

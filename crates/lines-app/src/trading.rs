@@ -2213,6 +2213,29 @@ impl Trading {
         !self.venues.is_empty()
     }
 
+    /// A listed account's venue (`Some(None)`: paper), without copying the rest (render paths).
+    pub fn venue_of(&self, id: &AccountId) -> Option<Option<usize>> {
+        self.accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|a| &a.id == id)
+            .map(|a| a.venue)
+    }
+
+    /// The account's core's clock, given the market's ([`Trading::now`]): a venue's core runs on
+    /// the wall clock also in a replay.
+    pub fn account_now(
+        &self,
+        id: &AccountId,
+        market: Option<lines_core::UtcMillis>,
+    ) -> Option<lines_core::UtcMillis> {
+        match self.venue_of(id) {
+            Some(Some(_)) if self.clock == Clock::Market => Some(lines_feed::now_utc()),
+            _ => market,
+        }
+    }
+
     /// Whether the account is read-only (no copy: render paths call this). An account no one
     /// lists while brokers are configured is a broker account not connected yet: read-only.
     pub fn is_read_only(&self, id: &AccountId) -> bool {
