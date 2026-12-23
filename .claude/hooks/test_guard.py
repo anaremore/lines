@@ -116,6 +116,11 @@ CASES = [
     ("gh api repos/a/b/pulls/12", "allow"),
     ("gh api repos/a/b/pulls/12/merge", "allow"),  # asks GitHub whether it is merged
     ("gh api -X GET repos/a/b/pulls/12/merge", "allow"),
+    ("gh api -XDELETE repos/a/b/git/refs/heads/x", "deny"),
+    ("gh api repos/a/b/issues/1/comments -f body='never run gh api -X DELETE'", "allow"),
+    ("gh api repos/a/b/merges -f base=main -f commit_message='fix -X GET handling'", "ask"),
+    ("gh api -X PUT repos/a/b/pulls/12/merge?merge_method=merge", "ask"),
+    ("gh api /graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'", "ask"),
     ("gh api repos/a/b/issues/1/comments -f body='see /merges or mergePullRequest'", "allow"),
     ("gh pr merge 999999 --merge", "ask"),  # changed files can't be listed: ask
     ("gh pr merge 12 --merge --admin", "deny"),

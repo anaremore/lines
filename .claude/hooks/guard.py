@@ -198,19 +198,27 @@ def check_git(args, cwd, raw):
 
 # The flags of `gh pr merge` and `gh api` that take a value, and those of every gh command.
 GH_VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject",
-                  "-A", "--author-email", "--match-head-commit", "-X", "--method", "-f",
+                  "-A", "--author-email", "--match-head-commit", "-f",
                   "--raw-field", "--field", "-H", "--header", "-q", "--jq", "--input", "--cache",
                   "--hostname", "--template"}
 
 
 def gh_words(args):
-    """gh's words, its flags without their values, and the `--repo` value ("" when none)."""
-    words, flags, repo, i = [], [], "", 0
+    """gh's words, its flags without their values, and the `--repo` and `--method` values ("" when
+    none)."""
+    words, flags, repo, method, i = [], [], "", "", 0
     while i < len(args):
         a = args[i]
         flag, eq, value = a.partition("=")
         if a.startswith("-R") and len(a) > 2:  # `-Rowner/repo`, `-R=owner/repo`
             repo = a[2:].lstrip("=")
+        elif a.startswith("-X") and len(a) > 2:  # `-XPUT`, `-X=PUT`
+            method = a[2:].lstrip("=")
+        elif flag in ("-X", "--method"):
+            if not eq:
+                i += 1
+                value = args[i] if i < len(args) else ""
+            method = value
         elif flag in GH_VALUE_FLAGS:
             flags.append(flag)
             if not eq:
@@ -223,15 +231,13 @@ def gh_words(args):
         else:
             words.append(a)
         i += 1
-    return words, flags, repo
+    return words, flags, repo, method.upper()
 
 
-def check_gh_api(words, flags, joined):
-    method = re.search(r"(?:^|\s)(?:-X|--method)[=\s]*([A-Za-z]+)", joined)
-    method = method.group(1).upper() if method else ""
+def check_gh_api(words, flags, method, joined):
     if method == "DELETE":
         deny("DELETE through the GitHub API")
-    endpoint = words[1] if len(words) > 1 else ""
+    endpoint = words[1].lstrip("/").split("?")[0] if len(words) > 1 else ""
     # A field or a body makes it a POST; a plain GET only asks whether a PR is merged.
     writes = method not in ("", "GET") or (
         not method and any(f in ("-f", "-F", "--field", "--raw-field", "--input") for f in flags))
@@ -241,12 +247,12 @@ def check_gh_api(words, flags, joined):
 
 
 def check_gh(args, cwd):
-    words, flags, repo = gh_words(args)
+    words, flags, repo, method = gh_words(args)
     sub = " ".join(w.lower() for w in words[:2])
     if sub in ("repo delete", "release delete"):
         deny("deleting a repo or release")
     if sub.split(" ")[0] == "api":
-        check_gh_api(words, flags, " ".join(args))
+        check_gh_api(words, flags, method, " ".join(args))
     if sub == "pr merge":
         if any(re.match(r"--(admin|delete-branch)\b|-[mrs]*d[mrsd]*$", f) for f in flags):
             deny("merging with --admin or deleting the branch")
