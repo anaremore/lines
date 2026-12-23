@@ -5395,6 +5395,14 @@ impl WindowView {
     fn prompt_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.prompt.as_ref()?;
         let t = self.theme;
+        // Save as is about to replace another workspace.
+        let replacing = matches!(
+            p,
+            Prompt::SaveAs {
+                replaces: Some(_),
+                ..
+            }
+        );
         // The prompt's field: its caret and selection, then (empty) what to type, dimmed.
         let field = |text: &TextEdit, placeholder: &'static str, cx: &mut Context<Self>| {
             let f = crate::text_field::field("prompt-field", text, &t).on_mouse(
@@ -5807,7 +5815,7 @@ impl WindowView {
                                         .border_t_1()
                                         .border_color(t.axis_line)
                                         .text_size(crate::zoom::ui(11.0))
-                                        .text_color(t.text_main)
+                                        .text_color(if replacing { t.warn } else { t.text_main })
                                         .child(e),
                                 )
                             }),
@@ -7696,6 +7704,8 @@ pub fn start_autosave(cx: &mut App) {
 fn save_named(name: &str, cx: &mut App) {
     let mut doc = snapshot(cx);
     doc.name = name.to_owned();
+    // The footers show the new name, or why not.
+    cx.defer(notify_windows);
     let ws = cx.global_mut::<Workspace>();
     if doc.windows.len() != ws.windows.len() || doc.windows.is_empty() {
         ws.add_report(format!(

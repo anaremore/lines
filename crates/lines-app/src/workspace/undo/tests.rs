@@ -393,6 +393,77 @@ fn an_unsaved_layout_is_never_lost(cx: &mut TestAppContext) {
     assert_eq!((tabs(w, cx), name(cx)), (changed, "morning".to_owned()));
 }
 
+/// Going back and forth lists a layout only when it has changes, and once.
+#[gpui::test]
+fn only_changed_layouts_are_listed(cx: &mut TestAppContext) {
+    let dir = lines_core::scratch::Scratch::new("undo");
+    let w = open_app(Some(&dir), cx);
+    run(w, Command::SaveAs, cx);
+    typed(w, "swing", cx);
+    enter(w, cx);
+    file(&dir, "swing", cx);
+    let builtin = |w, name: &str, cx: &mut TestAppContext| {
+        cx.update(|cx| open(wsdoc::builtin(name).unwrap(), false, w, cx));
+        cx.run_until_parked();
+    };
+    // A built-in looked at, another opened, taken back, and left again: nothing changed.
+    builtin(w.into(), "trading", cx);
+    builtin(w.into(), "chart", cx);
+    run(w, Command::Undo, cx);
+    builtin(w.into(), "chart", cx);
+    assert_eq!(rows(w, cx), ["swing"]);
+    // After a restart the file alone says what was saved, a source it left out aside.
+    pick(w, 0, cx);
+    cx.update(|cx| {
+        let ws = cx.global_mut::<Workspace>();
+        let mut old = ws.saved.take().unwrap();
+        let t = &mut old.windows[0].tabs[0];
+        t.layout = t.layout.map(&mut |p| PaneDoc {
+            source: None,
+            ..p.clone()
+        });
+        let bytes = versioned::encode(&wsdoc::FORMAT, &old).unwrap();
+        std::fs::write(persist::named_path(&dir, "swing"), bytes).unwrap();
+    });
+    builtin(w.into(), "chart", cx);
+    assert_eq!(rows(w, cx), ["swing"]);
+    // The same change left twice is one row.
+    for _ in 0..2 {
+        rows(w, cx);
+        let last = w
+            .update(cx, |wv, _, _| match &wv.prompt {
+                Some(Prompt::Open { items, .. }) => items
+                    .iter()
+                    .position(|r| matches!(r, OpenRow::Named(n) if n == "swing"))
+                    .unwrap(),
+                _ => panic!("open"),
+            })
+            .unwrap();
+        pick(w, last, cx);
+        focus(w, 1, cx);
+        run(w, Command::ClosePane, cx);
+        builtin(w.into(), "chart", cx);
+    }
+    assert_eq!(rows(w, cx), ["*swing", "swing"]);
+}
+
+/// The built-in pair never passes for a saved workspace: Save asks for a name.
+#[gpui::test]
+fn save_never_writes_a_built_in_over_a_saved_one(cx: &mut TestAppContext) {
+    let dir = lines_core::scratch::Scratch::new("undo");
+    let w = open_app(Some(&dir), cx);
+    run(w, Command::SaveAs, cx);
+    typed(w, "default", cx);
+    enter(w, cx);
+    let was = file(&dir, "default", cx);
+    cx.update(|cx| open(wsdoc::builtin("pair").unwrap(), false, w.into(), cx));
+    cx.run_until_parked();
+    run(w, Command::Save, cx);
+    typed(w, "default", cx);
+    assert!(enter(w, cx).unwrap().contains("exists"));
+    assert_eq!(file(&dir, "default", cx), was);
+}
+
 /// A file with no windows in it (as Save as once wrote): it says so, and nothing changes.
 #[gpui::test]
 fn an_empty_workspace_says_so(cx: &mut TestAppContext) {

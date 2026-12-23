@@ -476,12 +476,7 @@ impl<T> ClosedTabs<T> {
         }
     }
 
-    /// The newest closed tab and the index to reopen it at among `len` open tabs.
-    pub fn pop(&mut self, len: usize) -> Option<(T, usize)> {
-        self.stack.pop().map(|(t, i)| (t, i.min(len)))
-    }
-
-    /// Take out the newest that `is`, wherever it is.
+    /// Take out the newest that `is`, with the index it had.
     pub fn take(&mut self, is: impl Fn(&T) -> bool) -> Option<(T, usize)> {
         let i = self.stack.iter().rposition(|(t, _)| is(t))?;
         Some(self.stack.remove(i))
@@ -849,7 +844,8 @@ mod tests {
     }
 
     fn reopen(tabs: &mut Vec<&'static str>, closed: &mut ClosedTabs<&'static str>) -> usize {
-        let (t, i) = closed.pop(tabs.len()).unwrap();
+        let (t, i) = closed.take(|_| true).unwrap();
+        let i = i.min(tabs.len());
         tabs.insert(i, t);
         i
     }
@@ -940,7 +936,7 @@ mod tests {
             closed.push(t, i);
         }
         let mut got = Vec::new();
-        while let Some((t, _)) = closed.pop(0) {
+        while let Some((t, _)) = closed.take(|_| true) {
             got.push(t);
         }
         assert_eq!(got.len(), 10);

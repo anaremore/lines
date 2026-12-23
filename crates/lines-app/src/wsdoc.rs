@@ -841,7 +841,11 @@ pub fn is_builtin(name: &str) -> bool {
 
 pub fn builtin(name: &str) -> Option<WorkspaceDoc> {
     if name.eq_ignore_ascii_case("pair") {
-        return Some(WorkspaceDoc::pair());
+        // Its own name, not the first run's "default", which a saved workspace may have.
+        return Some(WorkspaceDoc {
+            name: "pair".to_owned(),
+            ..WorkspaceDoc::pair()
+        });
     }
     if name.eq_ignore_ascii_case("6c2d") {
         return Some(WorkspaceDoc::bench());
@@ -2512,6 +2516,7 @@ mod tests {
         assert!(valid_name("2x2").is_err(), "built-in");
         assert!(valid_name("Pair").is_err(), "built-in");
         for b in ["pair", "6c2d", "1x2", "2x2", "1+2", "trading", "chart"] {
+            assert_eq!(builtin(b).unwrap().name, b, "Save asks for a name");
             assert!(builtin(b).is_some(), "{b}");
         }
     }

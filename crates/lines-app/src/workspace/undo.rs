@@ -19,7 +19,8 @@ use super::{
 use crate::chart_view::ChartView;
 use crate::layout::{Axis, Layout, PaneKind, Place};
 use crate::tabstate::ClosedTabs;
-use crate::wsdoc::{PaneDoc, TabDoc, WorkspaceDoc};
+use crate::versioned;
+use crate::wsdoc::{self, PaneDoc, TabDoc, WorkspaceDoc};
 
 /// Closed tabs, panes and replaced layouts kept for "Reopen closed tab or pane".
 const CLOSED: usize = 30;
@@ -98,8 +99,8 @@ pub(crate) enum What {
     Template(crate::study_menu::TemplateUndo),
     /// A closed or replaced tab or pane, by its number in [`Closed`].
     Gone(u64),
-    /// The workspace another one replaced.
-    Workspace(Box<WorkspaceDoc>),
+    /// The workspace another one replaced, and that one as last saved ([`Workspace::saved`]).
+    Workspace(Box<WorkspaceDoc>, Option<Box<WorkspaceDoc>>),
 }
 
 pub(crate) struct FooterUndo {
@@ -166,6 +167,8 @@ pub(crate) fn undo(from: WindowId, cx: &mut App) {
                 crate::picker_view::update_settings(cx, |s| {
                     back = t.restore(&mut s.study_templates)
                 });
+                // Charts with the Studies menu open list the templates.
+                cx.refresh_windows();
                 (!back).then_some("that template was changed again")
             }
             What::Gone(n) => {
@@ -174,10 +177,9 @@ pub(crate) fn undo(from: WindowId, cx: &mut App) {
                 }
                 None
             }
-            What::Workspace(doc) => {
-                let doc = *doc;
+            What::Workspace(doc, saved) => {
                 if let Some(keep) = main_window(from, cx) {
-                    replace(doc, keep.into(), false, cx);
+                    replace(*doc, keep.into(), Baseline::Was(saved.map(|s| *s)), cx);
                 }
                 None
             }
@@ -204,7 +206,10 @@ pub(super) fn reopen(from: WindowId, cx: &mut App) {
     {
         ws.undo = None;
     }
-    cx.defer(move |cx| bring_back(gone, tab, false, from, cx));
+    cx.defer(move |cx| {
+        bring_back(gone, tab, false, from, cx);
+        notify_windows(cx);
+    });
 }
 
 /// Main window `id`, else the first one (a popped-out pane's footer was pressed).
@@ -383,14 +388,19 @@ impl WindowView {
 
 /// "ES 5m chart", "ES DOM", "Journal": a pane as the footer's Undo names it.
 pub(super) fn pane_name(h: &PaneHandle, cx: &App) -> String {
-    let symbol = h.symbol(cx);
-    match h {
+    let name = match h {
         PaneHandle::Chart(c) => {
             let tf = crate::pane::timeframe_name(c.read(cx).timeframe());
-            format!("{symbol} {tf} chart")
+            format!("{tf} chart")
         }
-        _ if h.kind().is_market() => format!("{symbol} {}", kind_name(h.kind())),
         _ => kind_name(h.kind()).to_owned(),
+    };
+    // Empty while the feed is writing.
+    let symbol = h.symbol(cx);
+    if h.kind().is_market() && !symbol.is_empty() {
+        format!("{symbol} {name}")
+    } else {
+        name
     }
 }
 
@@ -447,35 +457,81 @@ fn content(doc: &WorkspaceDoc) -> WorkspaceDoc {
     d
 }
 
-/// Whether `now` has changes that its saved workspace (`saved`) doesn't.
+/// Whether `now` has changes that its saved workspace (`saved`) doesn't. A source or symbol
+/// the saved one left to the app (an older file, a built-in) is no change once filled in.
 fn differs(now: &WorkspaceDoc, saved: Option<&WorkspaceDoc>) -> bool {
-    saved.is_none_or(|s| content(s) != content(now))
+    let Some(saved) = saved.map(content) else {
+        return true;
+    };
+    let mut now = content(now);
+    let tabs = |d: &WorkspaceDoc| -> Vec<Vec<PaneDoc>> {
+        d.windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .map(|t| t.layout.leaves().into_iter().cloned().collect())
+            .collect()
+    };
+    let was = tabs(&saved);
+    for (t, was) in now.windows.iter_mut().flat_map(|w| &mut w.tabs).zip(&was) {
+        let mut was = was.iter();
+        t.layout = t.layout.map(&mut |p| {
+            let mut p = p.clone();
+            if let Some(w) = was.next() {
+                p.source = p.source.filter(|_| w.source.is_some());
+                p.target = p.target.filter(|_| w.target.is_some());
+            }
+            p
+        });
+    }
+    saved != now
 }
 
-/// The open workspace as it was last saved or opened, read from its file after a restart.
-fn saved_now(name: &str, cx: &mut App) -> Option<WorkspaceDoc> {
+/// The open workspace as it was last saved or opened; after a restart, as its file has it.
+/// Only read: a file that needs migrating or mending is left for when it is opened.
+fn saved_now(name: &str, cx: &App) -> Option<WorkspaceDoc> {
     let ws = cx.global::<Workspace>();
     if let Some(s) = ws.saved.as_ref().filter(|s| s.name == name) {
         return Some(s.clone());
     }
-    super::named_exists(name, cx)
-        .then(|| super::load_named(name, cx).ok())
-        .flatten()
+    let path = crate::persist::named_path(ws.config_dir()?, name);
+    match versioned::decode(&wsdoc::FORMAT, &std::fs::read(path).ok()?) {
+        versioned::Decoded::Ok { value, .. } => Some(value),
+        _ => None,
+    }
+}
+
+/// What the workspace being opened is compared with later, for changes not saved.
+enum Baseline {
+    /// Itself, as it opens.
+    AsOpened,
+    /// This (`None`: its file).
+    Was(Option<WorkspaceDoc>),
 }
 
 /// Open workspace: `doc` in place of the open one, which stays a press away (Undo) and, if it
 /// has changes its file doesn't, listed under Open workspace until Lines closes. `left`: `doc`
 /// is such a layout itself. Outside any window's update.
 pub(super) fn open(doc: WorkspaceDoc, left: bool, keep: gpui::AnyWindowHandle, cx: &mut App) {
-    let old = snapshot(cx);
-    let name = doc.name.clone();
-    if replace(doc, keep, !left, cx) {
-        offer(format!("Opened {name}"), What::Workspace(Box::new(old)), cx);
+    let old = Box::new(snapshot(cx));
+    let saved = cx.global::<Workspace>().saved.clone().map(Box::new);
+    let text = format!("Opened {}", doc.name);
+    let baseline = if left {
+        Baseline::Was(None)
+    } else {
+        Baseline::AsOpened
+    };
+    if replace(doc, keep, baseline, cx) {
+        offer(text, What::Workspace(old, saved), cx);
     }
 }
 
-/// Show `doc`; `clean`: it is as its file has it. False (with a notice): it couldn't be.
-fn replace(mut doc: WorkspaceDoc, keep: gpui::AnyWindowHandle, clean: bool, cx: &mut App) -> bool {
+/// Show `doc`. False (with a notice): it has nothing to show.
+fn replace(
+    mut doc: WorkspaceDoc,
+    keep: gpui::AnyWindowHandle,
+    baseline: Baseline,
+    cx: &mut App,
+) -> bool {
     if doc.normalise().is_err() {
         notice(format!("{} has no windows saved in it", doc.name), cx);
         return false;
@@ -484,13 +540,17 @@ fn replace(mut doc: WorkspaceDoc, keep: gpui::AnyWindowHandle, clean: bool, cx: 
     let saved = saved_now(&old.name, cx);
     let changed = differs(&old, saved.as_ref());
     switch_workspace(doc.clone(), keep, cx);
-    // As it opened, with what its panes filled in (their contracts), so only later changes
-    // count.
-    let baseline = clean.then(|| snapshot(cx));
+    let baseline = match baseline {
+        // With what its panes filled in (their contracts), so only later changes count.
+        Baseline::AsOpened => Some(snapshot(cx)),
+        Baseline::Was(s) => s,
+    };
     let ws = cx.global_mut::<Workspace>();
     ws.saved = baseline;
-    // On screen again: no longer one to go back to.
-    ws.left.retain(|l| content(&l.doc) != content(&doc));
+    // On screen again: no longer one to go back to. The one left is listed once, as of now.
+    let (shown, gone) = (content(&doc), content(&old));
+    ws.left
+        .retain(|l| !matches!(content(&l.doc), d if d == shown || d == gone));
     if changed && !old.windows.is_empty() {
         ws.left.insert(
             0,
