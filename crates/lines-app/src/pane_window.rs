@@ -704,9 +704,9 @@ impl PaneWindow {
         if let Some(menu) = self.menu.as_mut() {
             match menu.press(&ev.keystroke) {
                 MenuKey::Close => self.menu = None,
+                // A held key runs nothing: it was pressed to open the submenu, or on another row.
+                MenuKey::Run(_) | MenuKey::Switch(_) if ev.is_held => {}
                 MenuKey::Run(cmd) => self.run(cmd, window, cx),
-                // A held key never flips a switch again and again.
-                MenuKey::Switch(_) if ev.is_held => {}
                 MenuKey::Switch(cmd) => self.run_switch(cmd, window, cx),
                 MenuKey::Moved | MenuKey::Ignored => {}
             }
@@ -723,7 +723,7 @@ impl PaneWindow {
             // The replay's plain keys, by the main window's rule (`replay_bar::key_goes_to_pane`).
             if let Command::Replay(rc) = cmd {
                 let replaying = cx.has_global::<crate::replay_bar::Replay>();
-                let typing = self.handle.takes_text(cx);
+                let typing = self.handle.takes_text(cx) || self.handle.list_open(cx);
                 let chain = matches!(self.handle, PaneHandle::Chain(_));
                 if crate::replay_bar::key_goes_to_pane(rc, replaying, typing, chain) {
                     return;
@@ -822,6 +822,10 @@ impl Render for PaneWindow {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    // A press on the pane gives it the keys, its header included.
+                    .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                        this.handle.focus(window, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {

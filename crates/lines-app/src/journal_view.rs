@@ -1044,6 +1044,11 @@ impl JournalView {
         cx.notify();
     }
 
+    /// The account list is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.filter_list.is_some()
+    }
+
     fn close_filter_list(&mut self, cx: &mut Context<Self>) {
         if self.filter_list.take().is_some() {
             popover::closed(cx, popover::Kind::Account);

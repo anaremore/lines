@@ -517,9 +517,17 @@ impl DomView {
     pub fn change_symbol(&mut self, cx: &mut Context<Self>) {
         if !self.picker.is_open() {
             trade_bar::close_account_menu(self, cx);
+            // The panel's preset editor goes too: the picker takes the keys.
+            self.trade.editor = None;
+            self.trade.editor_msg = None;
             self.picker.open("", cx);
             cx.notify();
         }
+    }
+
+    /// One of the header's or panel's lists is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.trade.menu_open()
     }
 
     pub fn picker_open(&self) -> bool {
@@ -1061,6 +1069,16 @@ impl DomView {
             cx.notify();
             return;
         }
+        if self.picker.is_open() {
+            let today = pane::today(self.frozen, &self.store);
+            let outcome = self
+                .picker
+                .key(ev, today, &crate::sources::pick(&self.feed, cx), cx);
+            self.picked(outcome, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.trade.menu_open() && crate::popover::closes_on_key(&k.key) {
             trade_bar::close_account_menu(self, cx);
             cx.stop_propagation();
@@ -1072,16 +1090,6 @@ impl DomView {
         }
         if trade_bar::editor_key(self, ev, cx) {
             cx.stop_propagation();
-            return;
-        }
-        if self.picker.is_open() {
-            let today = pane::today(self.frozen, &self.store);
-            let outcome = self
-                .picker
-                .key(ev, today, &crate::sources::pick(&self.feed, cx), cx);
-            self.picked(outcome, cx);
-            cx.stop_propagation();
-            cx.notify();
             return;
         }
         // A working order's size being typed (Alt+Enter: one leg of a linked pair).
@@ -1580,13 +1588,14 @@ impl DomView {
             .overflow_hidden()
             .px_2()
             .pr(px(gutter))
-            .py_1()
+            .py(pane::small_header_pad())
             .bg(t.panel)
             .border_b_1()
             .border_color(t.axis_line)
             .text_size(crate::zoom::ui(12.0))
             .child(
                 pane::header_content()
+                    .min_h(pane::small_header_line())
                     .child(
                         div()
                             .flex()
@@ -2180,6 +2189,27 @@ mod typing_tests {
             });
         });
     }
+    /// Change symbol with the panel's bracket editor open: what is typed is the picker's.
+    #[gpui::test]
+    fn the_picker_takes_the_keys_from_the_bracket_editor(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let feed = crate::chart_view::symbol_studies_tests::feed(lines_feed::catalog::ES);
+        let theme = Theme::dark(Default::default());
+        let d = cx.new(|cx| DomView::new(feed, theme, true, Default::default(), cx));
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            d.update(cx, |d, cx| {
+                d.feed.unavailable = None;
+                d.trade.account = Some(lines_trading::AccountId("paper".into()));
+                let edit = crate::commands::TradeCmd::EditBrackets;
+                trade_bar::run(d, edit, std::time::Instant::now(), cx);
+                assert!(d.trade.editor.is_some());
+                d.change_symbol(cx);
+                assert!(d.picker_open() && d.trade.editor.is_none());
+            });
+        });
+    }
+
     /// Qty ▾ and Bracket ▾ from the keyboard: the arrows, Enter; a switch leaves its list
     /// open; no key reaches the DOM's own meanwhile.
     #[gpui::test]
@@ -2231,6 +2261,11 @@ mod typing_tests {
                     d.on_key_down(&key(k, false), window, cx);
                 }
                 assert!(d.trade.menu_open(), "Distances in points: a switch");
+                // Space only flips a switch.
+                d.on_key_down(&key("home", false), window, cx);
+                let was = d.trade.bracket;
+                d.on_key_down(&key("space", false), window, cx);
+                assert!(d.trade.menu_open() && d.trade.bracket == was);
             });
         });
     }

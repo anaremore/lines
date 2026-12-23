@@ -420,18 +420,17 @@ impl Menu {
     /// same row highlighted, the same submenu open, scrolled as it was.
     pub fn set_items(&mut self, items: Vec<MenuItem>) {
         let kept = self.kept.min(self.items.len());
-        let old = std::mem::take(&mut self.items);
+        let mut old = std::mem::take(&mut self.items);
         let sub_old_at = self.open;
-        let selected = self.selected;
-        let mut old = old;
         let rest = old.split_off(kept);
-        let in_rest = |i: usize| i.checked_sub(kept);
-        let to = |i: usize| match in_rest(i) {
-            Some(k) if k < rest.len() => kept + follow(&rest, &items, k),
-            _ => i,
-        };
-        self.selected = to(selected);
-        self.open = sub_old_at.map(to);
+        let [selected, open] = [Some(self.selected), sub_old_at].map(|at| {
+            at.map(|i| match i.checked_sub(kept) {
+                Some(k) if k < rest.len() => kept + follow(&rest, &items, k),
+                _ => i,
+            })
+        });
+        self.selected = selected.unwrap_or(self.selected);
+        self.open = open;
         if let Some((was, now)) = sub_old_at.zip(self.open) {
             let now_sub = now
                 .checked_sub(kept)

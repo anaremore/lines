@@ -367,6 +367,20 @@ impl PaneHandle {
         }
     }
 
+    /// A list of its header or panel is open: the plain keys, the replay's too, are its own.
+    pub(crate) fn list_open(&self, cx: &App) -> bool {
+        match self {
+            PaneHandle::Chart(e) => e.read(cx).list_open(),
+            PaneHandle::Dom(e) => e.read(cx).list_open(),
+            PaneHandle::Tape(e) => e.read(cx).list_open(),
+            PaneHandle::Chain(e) => e.read(cx).list_open(),
+            PaneHandle::Journal(e) => e.read(cx).list_open(),
+            PaneHandle::Positions(e) => e.read(cx).list_open(),
+            PaneHandle::Calendar(e) => e.read(cx).list_open(),
+            PaneHandle::Strategies(_) => false,
+        }
+    }
+
     /// Taking typed text now (symbol search, a note, a timeframe being typed).
     pub(crate) fn takes_text(&self, cx: &App) -> bool {
         if let PaneHandle::Chain(c) = self
@@ -1702,12 +1716,17 @@ impl WindowView {
     /// whatever the command put off until this window is free). A command that opened something
     /// of its own keeps the window.
     fn run_switch(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let menu = self.menu.take();
+        let Some(menu) = self.menu.take() else {
+            return self.run(cmd, window, cx);
+        };
+        // Off the popovers' slot meanwhile: a command that closes every popover (a pane shown
+        // or hidden) closes it only after this returns.
+        crate::popover::closed(cx, crate::popover::Kind::Menu);
         self.run(cmd, window, cx);
         if self.menu.is_some() || self.prompt.is_some() || self.tabs.is_empty() {
             return;
         }
-        self.menu = menu;
+        self.show_menu(menu, cx);
         let me = cx.entity();
         cx.defer(move |cx| me.update(cx, |v, cx| v.refresh_menu(cx)));
     }
@@ -1721,9 +1740,8 @@ impl WindowView {
         let items = match source {
             Source::Fixed => return,
             Source::Pane(id) => {
-                let focused = self.tabs.get(self.active).map(|t| t.focused);
-                let h = self.tab().focused_handle().cloned();
-                h.filter(|_| focused == Some(id))
+                let tab = self.tabs.get(self.active).filter(|t| t.focused == id);
+                tab.and_then(|t| t.focused_handle().cloned())
                     .map(|h| crate::pane_menu::items(&self.focused_menu_state(&h, None, cx)))
             }
             Source::Tab => Some(self.tab_menu_items(cx)),
@@ -1734,7 +1752,8 @@ impl WindowView {
                 .and_then(|h| column_items(h, cx)),
             Source::Footer(folded) => Some(footer_menu_items(folded, cx)),
             Source::Object(o) => {
-                let h = self.tab().focused_handle().cloned();
+                let tab = self.tabs.get(self.active);
+                let h = tab.and_then(|t| t.focused_handle().cloned());
                 Some(crate::pane_menu::object_items(&object_now(
                     o,
                     h.as_ref(),
@@ -3372,12 +3391,12 @@ impl WindowView {
         };
         match menu.press(&ev.keystroke) {
             MenuKey::Close => self.menu = None,
+            // A held key runs nothing: it was pressed to open the submenu, or on another row.
+            MenuKey::Run(_) | MenuKey::Switch(_) if ev.is_held => {}
             MenuKey::Run(cmd) => {
                 self.menu = None;
                 self.run(cmd, window, cx);
             }
-            // A held key never flips a switch again and again.
-            MenuKey::Switch(_) if ev.is_held => {}
             MenuKey::Switch(cmd) => self.run_switch(cmd, window, cx),
             MenuKey::Moved | MenuKey::Ignored => {}
         }
@@ -4561,6 +4580,7 @@ impl WindowView {
             if let Command::Replay(rc) = cmd {
                 let chain = matches!(focused, Some(PaneHandle::Chain(_)));
                 let replaying = self.replay_bar.is_some();
+                let typing = typing || focused.is_some_and(|h| h.list_open(cx));
                 if crate::replay_bar::key_goes_to_pane(rc, replaying, typing, chain) {
                     return;
                 }

@@ -228,6 +228,11 @@ impl PositionsView {
         self.theme = theme;
     }
 
+    /// The account list is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.filter_list.is_some()
+    }
+
     /// Nothing here takes typed text.
     pub fn takes_text(&self) -> bool {
         false

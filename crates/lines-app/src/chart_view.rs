@@ -2711,7 +2711,7 @@ impl ChartView {
             !m.control && !m.alt && !m.platform && c.len() == 1 && c.as_bytes()[0].is_ascii_digit()
         }) {
             // Type a timeframe: digits, then an optional unit (m, h, d, w), then Enter.
-            self.tf_menu = false;
+            self.close_popover(Kind::Timeframe, cx);
             self.tf_entry = Some(digit.to_owned());
         } else if let Some(letter) = k.key_char.as_deref().filter(|c| {
             !m.control
@@ -2737,6 +2737,11 @@ impl ChartView {
             self.open_picker("", cx);
             cx.notify();
         }
+    }
+
+    /// One of the header's or panel's lists is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.tf_menu || self.trade.menu_open()
     }
 
     pub fn picker_open(&self) -> bool {
@@ -2949,6 +2954,8 @@ impl ChartView {
         self.close_popover(Kind::Account, cx);
         self.tf_entry = None;
         self.tf_menu = true;
+        self.tf_lit = None;
+        self.tf_scroll = gpui::ScrollHandle::new();
         popover::opened(
             cx,
             Kind::Timeframe,
@@ -10848,7 +10855,7 @@ impl ChartView {
         let digit = k
             .key_char
             .as_deref()
-            .is_some_and(|c| c.bytes().all(|b| b.is_ascii_digit()));
+            .is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()));
         if m.control || m.alt || m.platform || digit {
             return false;
         }
@@ -13103,6 +13110,7 @@ pub(crate) mod symbol_studies_tests {
                 c.toggle_timeframe_menu(cx);
                 c.on_key_down(&key("7"), window, cx);
                 assert_eq!(c.tf_entry.as_deref(), Some("7"));
+                assert!(!c.tf_menu && c.tf_lit.is_none(), "the list goes");
             });
         });
     }

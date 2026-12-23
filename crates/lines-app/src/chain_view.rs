@@ -1639,6 +1639,9 @@ impl ChainView {
         self.account_list = true;
         self.account_lit = Default::default();
         self.account_scroll = gpui::ScrollHandle::new();
+        if let (_, places, Some(i)) = self.account_rows(cx) {
+            self.account_scroll.scroll_to_item(places[i]);
+        }
         crate::popover::opened(
             cx,
             crate::popover::Kind::Account,
@@ -1692,7 +1695,7 @@ impl ChainView {
                     self.account_scroll.scroll_to_item(places[i]);
                 }
             }
-            LitKey::Kept => {}
+            LitKey::Flip(_) | LitKey::Kept => {}
         }
     }
 
@@ -3165,6 +3168,11 @@ impl ChainView {
             self.picker.open("", cx);
             cx.notify();
         }
+    }
+
+    /// The account list is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.account_list
     }
 
     pub fn picker_open(&self) -> bool {

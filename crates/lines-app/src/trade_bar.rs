@@ -4450,7 +4450,7 @@ pub fn list_key<V: TradePane>(
                 }
                 cx.notify();
             }
-            LitKey::Kept => {}
+            LitKey::Flip(_) | LitKey::Kept => {}
         }
         return true;
     }
@@ -4471,15 +4471,23 @@ pub fn list_key<V: TradePane>(
         LitKey::Pick(act) => run_panel_act(v, act, window, cx),
         LitKey::Moved => {
             if let Some(i) = pt.panel_lit.row(&named, current) {
-                // Each divider is a child of the list too.
-                let dividers = rows[..=i].iter().filter(|r| r.divided).count();
-                pt.panel_scroll.scroll_to_item(i + dividers);
+                reveal_panel_row(v, &rows, i);
             }
             cx.notify();
         }
-        LitKey::Kept => {}
+        LitKey::Flip(act @ (PanelAct::PositionBracket | PanelAct::Units)) if !ev.is_held => {
+            run_panel_act(v, act, window, cx);
+        }
+        LitKey::Flip(_) | LitKey::Kept => {}
     }
     true
+}
+
+/// Scroll row `i` of the open Qty or Bracket list into view.
+fn reveal_panel_row<V: TradePane>(v: &mut V, rows: &[PanelRow], i: usize) {
+    // Each divider is a child of the list too.
+    let dividers = rows[..=i].iter().filter(|r| r.divided).count();
+    v.trade().panel_scroll.scroll_to_item(i + dividers);
 }
 
 /// What a row of the Qty or Bracket list does.
@@ -4800,6 +4808,13 @@ pub fn toggle_panel_menu<V: TradePane>(v: &mut V, which: PanelMenu, cx: &mut Con
     t.panel_menu = Some(which);
     t.panel_lit = Lit::default();
     t.panel_scroll = gpui::ScrollHandle::new();
+    if which != PanelMenu::Limits {
+        let product = v.trade_product().clone();
+        let rows = panel_list(v, which, &product, cx);
+        if let Some(i) = rows.iter().position(|r| r.mark == Mark::Check) {
+            reveal_panel_row(v, &rows, i);
+        }
+    }
     // One popover kind for the panel's lists: they and the account's open one at a time.
     crate::popover::opened(
         cx,
@@ -6883,11 +6898,9 @@ pub fn toggle_account_menu<V: TradePane>(v: &mut V, cx: &mut Context<V>) {
     pt.panel_menu = None;
     pt.account_lit = Lit::default();
     pt.account_scroll = gpui::ScrollHandle::new();
-    if let Some((rows, current)) = account_rows(v, cx) {
+    if let Some((rows, Some(i))) = account_rows(v, cx) {
         // The one in force in view.
-        if let Some(i) = current {
-            v.trade().account_scroll.scroll_to_item(rows[i].child);
-        }
+        v.trade().account_scroll.scroll_to_item(rows[i].child);
     }
     crate::popover::opened(
         cx,

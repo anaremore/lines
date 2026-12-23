@@ -72,12 +72,65 @@ fn switches_keep_the_menu_open(cx: &mut TestAppContext) {
         press(w, &["escape", "escape"], cx);
         assert_eq!(at(w, cx), None);
     }
+    // One that hides a pane, which closes every other popover.
+    for pane in 0..3 {
+        focus(w, pane, cx);
+        run(w, Command::SetLink(Some(0)), cx);
+    }
+    focus(w, 0, cx);
+    run(w, Command::Menu, cx);
+    go_to(w, "Pane", cx);
+    press(w, &["right"], cx);
+    go_to(w, "Chart only", cx);
+    press(w, &["enter"], cx);
+    assert_eq!(at(w, cx), Some(("Chart only".to_owned(), true)));
+    press(w, &["enter", "escape", "escape"], cx);
     // An action closes it.
     focus(w, 1, cx);
     run(w, Command::Menu, cx);
     go_to(w, "Symbol…", cx);
     press(w, &["enter"], cx);
     assert_eq!(at(w, cx), None);
+}
+
+/// The Enter that opened a submenu, held, runs nothing in it.
+#[gpui::test]
+fn a_held_enter_runs_no_row(cx: &mut TestAppContext) {
+    let w = open_app(None, cx);
+    run(w, Command::Menu, cx);
+    go_to(w, "Pane", cx);
+    press(w, &["enter"], cx);
+    let was = at(w, cx);
+    w.update(cx, |wv, window, cx| {
+        let ev = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        };
+        wv.menu_key(&ev, window, cx);
+        assert_eq!(wv.tabs.len(), 1);
+    })
+    .unwrap();
+    assert!(was.is_some() && at(w, cx) == was);
+}
+
+/// A replay's keys are an open list's while one is open.
+#[gpui::test]
+fn an_open_list_keeps_the_replays_keys(cx: &mut TestAppContext) {
+    let w = open_app(None, cx);
+    focus(w, 0, cx);
+    let list_open = |w: WindowHandle<WindowView>, cx: &mut TestAppContext| {
+        w.update(cx, |wv, _, cx| {
+            wv.tab().focused_handle().unwrap().list_open(cx)
+        })
+        .unwrap()
+    };
+    assert!(!list_open(w, cx));
+    run(w, Command::TimeframeMenu, cx);
+    assert!(list_open(w, cx));
+    use crate::commands::ReplayCmd;
+    use crate::replay_bar::key_goes_to_pane;
+    assert!(key_goes_to_pane(ReplayCmd::StepBack, true, true, false));
 }
 
 /// Change symbol opens the picker of whichever market pane has the keys.

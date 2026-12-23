@@ -325,10 +325,20 @@ pub fn header_content() -> Div {
 /// Line height of a DOM or time & sales header's text at 100 % (its 12 px text).
 const SMALL_HEADER_LINE_100: f32 = 18.0;
 
-/// The line of a chip in such a header: with the chip's 1 px edges it is no taller than the
-/// header's text at any UI zoom, so the header keeps its height.
+/// Such a header's content height: its text's line, or a chip (a hit target) where that is
+/// taller, at a small UI zoom.
+pub fn small_header_line() -> gpui::Pixels {
+    crate::zoom::ui(SMALL_HEADER_LINE_100).max(gpui::px(20.0))
+}
+
+/// Its padding above and below: what the line leaves of the height it has at any zoom.
+pub fn small_header_pad() -> gpui::Pixels {
+    (crate::zoom::ui(SMALL_HEADER_LINE_100) + gpui::px(8.0) - small_header_line()) * 0.5
+}
+
+/// The text line of a chip there: with its 1 px edges it fills the header's line.
 pub fn small_chip_line() -> gpui::Pixels {
-    crate::zoom::ui(SMALL_HEADER_LINE_100 - 3.0)
+    small_header_line() - gpui::px(2.0)
 }
 
 /// A DOM or time & sales header item that shows whole or not at all: it wraps onto a hidden

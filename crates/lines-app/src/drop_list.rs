@@ -100,6 +100,8 @@ impl<T> Default for Lit<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LitKey<T> {
     Pick(T),
+    /// Space: for a switch's row only.
+    Flip(T),
     Close,
     /// The keys are on another row.
     Moved,
@@ -134,8 +136,11 @@ impl<T: Clone + PartialEq> Lit<T> {
             return LitKey::Kept;
         }
         let at = self.row(rows, current);
-        if matches!(key, "enter" | "space") {
-            return at.map_or(LitKey::Kept, |i| LitKey::Pick(rows[i].0.clone()));
+        let lit = |on: fn(T) -> LitKey<T>| at.map_or(LitKey::Kept, |i| on(rows[i].0.clone()));
+        match key {
+            "enter" => return lit(LitKey::Pick),
+            "space" => return lit(LitKey::Flip),
+            _ => {}
         }
         // Its row has gone: ↓ starts over at the top, ↑ at the bottom.
         let from = at.unwrap_or(if key == "down" { n - 1 } else { 0 });
@@ -385,6 +390,10 @@ mod tests {
         assert_eq!(
             l.key(&abc, Some(1), "enter", None, t),
             LitKey::Pick("Bravo")
+        );
+        assert_eq!(
+            l.key(&abc, Some(1), "space", None, t),
+            LitKey::Flip("Bravo")
         );
         assert_eq!(l.key(&abc, Some(1), "down", None, t), LitKey::Moved);
         let more = rows(&["New", "Alpha", "Bravo", "Charlie"]);
