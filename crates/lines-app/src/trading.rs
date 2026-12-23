@@ -650,6 +650,46 @@ impl TradeState {
             .filter(|p| p.qty != 0)
     }
 
+    /// What an order on `side` may still close, as the core counts it: the position less what
+    /// open orders already close (an OCO pair once; a held bracket exit not at all).
+    pub fn closable(
+        &self,
+        account: &AccountId,
+        contract: ContractKey,
+        side: lines_trading::Side,
+    ) -> i64 {
+        use lines_trading::{OrderState, Role, Side};
+        let held = match (side, self.position(account, contract).map_or(0, |p| p.qty)) {
+            (Side::Sell, q) if q > 0 => q,
+            (Side::Buy, q) if q < 0 => -q,
+            _ => return 0,
+        };
+        let waits = |o: &Order| {
+            matches!(o.role, Role::TakeProfit | Role::StopLoss)
+                && (matches!(o.state, OrderState::Submitted | OrderState::Acked)
+                    || o.remaining().0 == 0)
+                && o.parent
+                    .and_then(|p| self.orders.get(&p))
+                    .is_some_and(Order::is_open)
+        };
+        let closing: i64 = self
+            .open_orders(account, contract)
+            .filter(|o| o.is_open() && o.side == side && !waits(o))
+            .map(|o| {
+                let sibling = o
+                    .oco
+                    .and_then(|i| self.orders.get(&i))
+                    .filter(|x| x.is_open() && x.side == o.side && !waits(x));
+                match sibling {
+                    Some(x) if x.id < o.id => 0, // counted with the pair's first
+                    Some(x) => o.remaining().0.max(x.remaining().0),
+                    None => o.remaining().0,
+                }
+            })
+            .sum();
+        (held - closing).max(0)
+    }
+
     /// How many of the account's orders have no known outcome.
     pub fn unresolved(&self, account: &AccountId) -> usize {
         self.unresolved
@@ -2171,6 +2211,29 @@ impl Trading {
     /// Whether broker venues are configured.
     pub fn has_venues(&self) -> bool {
         !self.venues.is_empty()
+    }
+
+    /// A listed account's venue (`Some(None)`: paper), without copying the rest (render paths).
+    pub fn venue_of(&self, id: &AccountId) -> Option<Option<usize>> {
+        self.accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|a| &a.id == id)
+            .map(|a| a.venue)
+    }
+
+    /// The account's core's clock, given the market's ([`Trading::now`]): a venue's core runs on
+    /// the wall clock also in a replay.
+    pub fn account_now(
+        &self,
+        id: &AccountId,
+        market: Option<lines_core::UtcMillis>,
+    ) -> Option<lines_core::UtcMillis> {
+        match self.venue_of(id) {
+            Some(Some(_)) if self.clock == Clock::Market => Some(lines_feed::now_utc()),
+            _ => market,
+        }
     }
 
     /// Whether the account is read-only (no copy: render paths call this). An account no one

@@ -322,7 +322,7 @@ pub fn render(
     let (fg, edge) = if selected {
         (t.destructive, t.destructive)
     } else {
-        (t.text_dim, t.axis_line)
+        (t.text_dim, t.border_disabled)
     };
     let del = div()
         .id("draw-delete")

@@ -991,7 +991,9 @@ impl DomView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ladder_showing() {
+        // An order being dragged goes where the pointer last put it: the rows hold still under it,
+        // and the wheel never changes its size.
+        if !self.ladder_showing() || self.orders.drag.is_some() {
             return;
         }
         // Under the pointer now, and hovered since the pointer last moved.
@@ -1083,6 +1085,9 @@ impl DomView {
             return;
         }
         match k.key.as_str() {
+            // Not under an order being dragged: the release would send it to the price the
+            // pointer left (as the wheel).
+            "c" | "g" if self.orders.drag.is_some() => {}
             "c" => {
                 let units = self.row_units();
                 let inside = self
@@ -2061,6 +2066,81 @@ mod typing_tests {
             assert!(!d.takes_text());
             d.trade.qty_edit = Some("3".into());
             assert!(d.takes_text());
+        });
+    }
+
+    /// The narrow panel's limits are one of its lists: one open at a time, closed by the press
+    /// that opened them and as every other list is (Esc, a press outside).
+    #[gpui::test]
+    fn the_limits_open_and_close_as_the_panels_lists(cx: &mut TestAppContext) {
+        use crate::trade_bar::{PanelMenu, close_account_menu, toggle_panel_menu};
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let feed = crate::chart_view::symbol_studies_tests::feed(lines_feed::catalog::ES);
+        let theme = Theme::dark(Default::default());
+        let d = cx.new(|cx| DomView::new(feed, theme, true, Default::default(), cx));
+        let cx = cx.add_empty_window();
+        let esc = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        cx.update(|window, cx| {
+            d.update(cx, |d, cx| {
+                toggle_panel_menu(d, PanelMenu::Qty, cx);
+                toggle_panel_menu(d, PanelMenu::Limits, cx);
+                assert_eq!(d.trade.panel_menu, Some(PanelMenu::Limits));
+                assert!(d.trade.menu_open());
+                toggle_panel_menu(d, PanelMenu::Limits, cx);
+                assert!(!d.trade.menu_open());
+                toggle_panel_menu(d, PanelMenu::Limits, cx);
+                d.on_key_down(&esc, window, cx);
+                assert!(!d.trade.menu_open(), "Esc");
+                toggle_panel_menu(d, PanelMenu::Limits, cx);
+                close_account_menu(d, cx);
+                assert!(!d.trade.menu_open(), "a press outside");
+            });
+        });
+    }
+
+    /// The wheel scrolls the ladder, but not under an order being dragged: the release would
+    /// send it to the price the pointer left, not the one now under it.
+    #[gpui::test]
+    fn the_ladder_holds_still_while_an_order_is_dragged(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let feed = crate::chart_view::symbol_studies_tests::feed(lines_feed::catalog::ES);
+        let theme = Theme::dark(Default::default());
+        let d = cx.new(|cx| DomView::new(feed, theme, true, Default::default(), cx));
+        let cx = cx.add_empty_window();
+        // Half a row, so what it scrolled stays in `scroll_rows`.
+        let half = ScrollEvent {
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(row_h() / 2.0))),
+            ..Default::default()
+        };
+        cx.update(|window, cx| {
+            d.update(cx, |d, cx| {
+                d.bounds.size = size(px(400.0), px(900.0));
+                assert!(d.ladder_showing());
+                let order = lines_trading::OrderId(1);
+                let at = lines_core::Price(602_000);
+                d.orders.drag = Some(DragOrder::new(order, at, [None; 2]));
+                d.on_scroll(&half, window, cx);
+                assert_eq!(d.scroll_rows, 0.0);
+                assert_eq!(d.orders.drag.map(|o| o.to), Some(at));
+                // Nor its keys: G regroups the rows.
+                let g = KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("g").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                let grouping = d.grouping;
+                d.on_key_down(&g, window, cx);
+                assert_eq!(d.grouping, grouping);
+                d.orders.drag = None;
+                d.on_key_down(&g, window, cx);
+                assert_ne!(d.grouping, grouping);
+                d.on_scroll(&half, window, cx);
+                assert_eq!(d.scroll_rows, 0.5);
+            });
         });
     }
 }

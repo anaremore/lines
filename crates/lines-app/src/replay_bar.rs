@@ -39,11 +39,27 @@ pub struct Replay {
     /// A replay window opened from another (`--replay-window`): the bar's ✕ closes it.
     pub closable: bool,
     /// ✕ was pressed once with these replay positions and orders open: the next press closes
-    /// while they are the same (any change warns again).
-    pub close_armed: Option<(usize, usize)>,
+    /// while they are the same (any change warns again) and its note still shows
+    /// ([`close_armed_now`]).
+    pub close_armed: Option<CloseArmed>,
 }
 
 impl Global for Replay {}
+
+/// ✕'s first press: what was open, and when.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CloseArmed {
+    pub open: (usize, usize),
+    pub at: Instant,
+}
+
+/// What ✕'s first press saw, while a second may still close (as a paper reset's: both presses
+/// within [`crate::paper_reset::CONFIRM`]).
+pub fn close_armed_now(armed: Option<CloseArmed>, now: Instant) -> Option<(usize, usize)> {
+    armed
+        .filter(|a| now.saturating_duration_since(a.at) <= crate::paper_reset::CONFIRM)
+        .map(|a| a.open)
+}
 
 /// Open the replay of `path` (a recording or a stored day) in a Lines window of its own: a
 /// separate run (`--source replay --replay <path> --replay-window`) that saves no workspace,
@@ -119,7 +135,8 @@ pub fn close(cx: &mut App) -> Result<Option<String>, &'static str> {
     if !r.closable {
         return Err("this replay was started with --replay: close the window");
     }
-    let armed = r.close_armed;
+    let now = Instant::now();
+    let armed = close_armed_now(r.close_armed, now);
     let (positions, orders) = crate::trading::Trading::try_global(cx).map_or((0, 0), |t| {
         let paper: Vec<_> = t
             .accounts()
@@ -149,7 +166,10 @@ pub fn close(cx: &mut App) -> Result<Option<String>, &'static str> {
         }
         Err(note) => {
             let r = cx.global_mut::<Replay>();
-            r.close_armed = Some((positions, orders));
+            r.close_armed = Some(CloseArmed {
+                open: (positions, orders),
+                at: now,
+            });
             r.note = Some(note.clone());
             Ok(Some(note))
         }
@@ -436,7 +456,10 @@ pub fn seek(t: UtcMillis, cx: &mut App) -> Option<String> {
     control.seek(t);
     let note = canceled.note();
     if note.is_some() {
-        cx.global_mut::<Replay>().note = note.clone();
+        let r = cx.global_mut::<Replay>();
+        r.note = note.clone();
+        // It takes the place of ✕'s warning, so ✕ warns again.
+        r.close_armed = None;
     }
     note
 }
@@ -557,11 +580,19 @@ impl ReplayBar {
                     .timer(Duration::from_millis(200))
                     .await;
                 let alive = this.update(cx, |v, cx| {
-                    // A jump back from another window (a popped-out chart's key): its note.
-                    if let Some(n) = cx.try_global::<Replay>().and_then(|r| r.note.clone())
-                        && v.note.as_ref() != Some(&n)
+                    // ✕'s warning shows for exactly as long as a second press closes.
+                    let armed = cx.try_global::<Replay>().and_then(|r| r.close_armed);
+                    let arming = close_armed_now(armed, Instant::now()).is_some();
+                    if armed.is_some() && !arming {
+                        let r = cx.global_mut::<Replay>();
+                        r.close_armed = None;
+                        r.note = None;
+                    }
+                    // The replay's note, whichever window it came from, until it goes.
+                    if let Some(r) = cx.try_global::<Replay>()
+                        && v.note != r.note
                     {
-                        v.note = Some(n);
+                        v.note = r.note.clone();
                         cx.notify();
                     }
                     // The window's width crossed the collapse point.
@@ -572,7 +603,7 @@ impl ReplayBar {
                     let now = (v.control.revision(), s.clock.map(|c| c.0 / 1000));
                     if now != v.seen {
                         v.seen = now;
-                        if !s.paused && v.note.is_some() && s.seeking.is_none() {
+                        if !s.paused && v.note.is_some() && s.seeking.is_none() && !arming {
                             v.note = None;
                             if cx.has_global::<Replay>() {
                                 cx.global_mut::<Replay>().note = None;
@@ -987,8 +1018,10 @@ impl Render for ReplayBar {
             )
             .child(div().flex_none().text_color(t.text_dim).child(day))
             .children(self.note.clone().map(|n| {
+                // Cut short before it pushes ✕ out of the bar.
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .px_1()
                     .rounded_sm()
                     .bg(t.warn)
@@ -1134,6 +1167,14 @@ mod tests {
         assert_eq!(close_step(2, 3, Some((2, 3))), Ok(()));
         // ...and warns again once something changed since the first.
         assert!(close_step(3, 3, Some((2, 3))).is_err());
+        // The first press holds only while its warning shows, never minutes later.
+        let at = Instant::now();
+        let armed = Some(CloseArmed { open: (2, 3), at });
+        let wait = crate::paper_reset::CONFIRM;
+        assert_eq!(close_armed_now(armed, at + wait), Some((2, 3)));
+        let late = at + wait + Duration::from_millis(1);
+        assert_eq!(close_armed_now(armed, late), None);
+        assert_eq!(close_armed_now(None, at), None);
     }
 
     /// A replay window's run: the replay, its own window, no workspace saves or update checks.

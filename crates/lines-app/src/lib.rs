@@ -1114,8 +1114,9 @@ struct Cli {
     /// daily loss cap $500).
     #[arg(long, requires = "screenshot")]
     journal_what_if: bool,
-    /// Screenshot: DOMs start with this trade panel list open: `qty` or `bracket`.
-    #[arg(long, requires = "screenshot", value_parser = ["qty", "bracket"])]
+    /// Screenshot: DOMs start with this trade panel list open: `qty`, `bracket`, or a narrow
+    /// panel's prop-rule `limits`.
+    #[arg(long, requires = "screenshot", value_parser = ["qty", "bracket", "limits"])]
     panel_menu: Option<String>,
     /// Screenshot: chain panes with a ticket open (`buy|sell STRIKE call|put [at PRICE] [close]`)
     /// on the soonest expiry, and/or the One-click switch on (`one-click`).
@@ -2667,6 +2668,7 @@ where
                 journal_what_if: cli.journal_what_if,
                 panel_menu: cli.panel_menu.as_deref().map(|m| match m {
                     "bracket" => trade_bar::PanelMenu::Bracket,
+                    "limits" => trade_bar::PanelMenu::Limits,
                     _ => trade_bar::PanelMenu::Qty,
                 }),
                 chain_ticket: cli

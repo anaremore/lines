@@ -1531,7 +1531,8 @@ mod tests {
 
     /// A dimmed Buy or Sell (entries locked) is drawn unfilled on the panel: its words and
     /// price in dim text (AA) and its dashed edge in the side's color (3:1, a UI part), in
-    /// every theme and palette; BE and Reverse dimmed: a dashed `control_edge`, dim text.
+    /// every theme and palette; BE and Reverse dimmed: a dashed
+    /// `border_disabled`, dim text (the edge is quiet: the words and the dash carry the state).
     #[test]
     fn dimmed_trade_buttons_stay_readable() {
         for t in Theme::all() {
@@ -1541,7 +1542,6 @@ mod tests {
                 for side in [t.up, t.down] {
                     assert!(contrast(side, under) >= 3.0, "{}", t.name);
                 }
-                assert!(contrast(t.control_edge, under) >= 3.0, "{}", t.name);
             }
         }
     }

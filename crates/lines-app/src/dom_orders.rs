@@ -964,6 +964,7 @@ fn row_marks(
             stop: false,
             role: lines_trading::order::Role::Single,
             exit: false,
+            waits_for: None,
         },
         0,
         0,
@@ -1067,6 +1068,7 @@ mod tests {
             stop: false,
             role: lines_trading::order::Role::Single,
             exit: false,
+            waits_for: None,
         };
         assert!(edge_row_free(&[mark], 11, 25, None, None));
         assert!(
@@ -1284,6 +1286,7 @@ mod tests {
                 lines_trading::order::Role::TakeProfit
             },
             exit: true,
+            waits_for: None,
         };
         l.marks = vec![t(1, false), t(2, false), t(3, true), t(4, true)];
         // Two slots: targets on the left half, stops on the right.
@@ -1320,6 +1323,7 @@ mod tests {
                 lines_trading::order::Role::Single
             },
             exit,
+            waits_for: None,
         }
     }
 
