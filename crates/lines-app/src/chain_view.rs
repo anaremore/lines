@@ -3050,7 +3050,7 @@ impl ChainView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.picker.is_open() && pane::unavailable_key(self, ev, cx) {
+        if !self.picker.is_open() && !self.account_list && pane::unavailable_key(self, ev, cx) {
             return;
         }
         let k = &ev.keystroke;
@@ -3170,9 +3170,9 @@ impl ChainView {
         }
     }
 
-    /// The account list is open: the plain keys are its own.
-    pub fn list_open(&self) -> bool {
-        self.account_list
+    /// The account list, or one of its chart's, is open: the plain keys are the list's.
+    pub fn list_open(&self, cx: &App) -> bool {
+        self.account_list || self.chart.as_ref().is_some_and(|c| c.read(cx).list_open())
     }
 
     pub fn picker_open(&self) -> bool {

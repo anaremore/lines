@@ -2467,7 +2467,7 @@ impl ChartView {
         {
             t.clear_sanity();
         }
-        if !self.picker.is_open() && pane::unavailable_key(self, ev, cx) {
+        if !self.picker.is_open() && !self.list_open() && pane::unavailable_key(self, ev, cx) {
             return;
         }
         if self.picker.is_open() {
@@ -2737,6 +2737,15 @@ impl ChartView {
             self.open_picker("", cx);
             cx.notify();
         }
+    }
+
+    /// A press anywhere on the chart, its header too, gives it the keys. In an option chart the
+    /// chain around it takes them first (its pane's press): an Enter meant for a list opened
+    /// here would send the chain's ticket.
+    fn take_focus(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        // Nor does what is around it take them by its own focus after.
+        window.prevent_default();
     }
 
     /// One of the header's or panel's lists is open: the plain keys are its own.
@@ -12229,6 +12238,7 @@ impl Render for ChartView {
                 .flex()
                 .flex_col()
                 .bg(t.bg)
+                .capture_any_mouse_down(cx.listener(Self::take_focus))
                 .child(self.header(window, cx))
                 .child(
                     div()
@@ -12388,7 +12398,13 @@ impl Render for ChartView {
             .when_some(self.drawing_banner(&t, has_tool_strip), |d, b| d.child(b))
             .when_some(self.strategy_mark_tip(&t), |d, b| d.child(b))
             .when_some(self.trade_mark_tip(&t), |d, b| d.child(b));
-        let root = div().size_full().flex().flex_col().bg(t.bg).child(header);
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.bg)
+            .capture_any_mouse_down(cx.listener(Self::take_focus))
+            .child(header);
         // The bar is the body's sibling after it (reversed order puts it first on screen), so
         // it paints over anything of the body's that overflows its edge (a centered banner
         // on a narrow pane).
@@ -13076,6 +13092,52 @@ pub(crate) mod symbol_studies_tests {
             assert!(c.takes_text());
             assert!(!c.overlay_open());
         });
+    }
+
+    /// A view around a chart that takes the keys at any press on it, as an option chart's chain.
+    struct Around {
+        focus: FocusHandle,
+        chart: Entity<ChartView>,
+    }
+
+    impl Render for Around {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .capture_any_mouse_down(cx.listener(|v, _: &MouseDownEvent, window, cx| {
+                    v.focus.focus(window, cx);
+                }))
+                .child(self.chart.clone())
+        }
+    }
+
+    /// A press on the header gives the chart the keys, whatever is around it: what is typed next
+    /// is its open list's, never the option chain's ticket.
+    #[gpui::test]
+    fn a_press_on_the_header_gives_the_chart_the_keys(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let c = chart(lines_feed::catalog::ES, cx);
+        c.update(cx, |c, _| c.pretend_available());
+        let chart = c.clone();
+        let (around, cx) = cx.add_window_view(|_, cx| Around {
+            focus: cx.focus_handle(),
+            chart,
+        });
+        cx.simulate_resize(size(px(1000.0), px(600.0)));
+        cx.run_until_parked();
+        for y in [16.0, 300.0] {
+            cx.update(|window, cx| {
+                let f = around.read(cx).focus.clone();
+                f.focus(window, cx);
+            });
+            let at = point(px(3.0), px(y));
+            cx.simulate_mouse_down(at, MouseButton::Left, gpui::Modifiers::default());
+            cx.update(|window, cx| {
+                assert!(c.read(cx).focus.is_focused(window), "a press at y {y}");
+            });
+            cx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::default());
+        }
     }
 
     /// The timeframe list from the keyboard: a letter and Enter pick, "Custom…" starts typing

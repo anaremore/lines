@@ -334,6 +334,10 @@ impl TapeView {
         self.list_open = true;
         self.lit = Default::default();
         self.list_scroll = gpui::ScrollHandle::new();
+        let rows = self.list_rows();
+        if let Some(i) = rows.iter().position(|r| r.on) {
+            self.reveal(&rows, i);
+        }
         crate::popover::opened(
             cx,
             crate::popover::Kind::Menu,
@@ -423,6 +427,16 @@ impl TapeView {
         cx.notify();
     }
 
+    /// Scroll row `i` of the open list into view.
+    fn reveal(&self, rows: &[ListRow], i: usize) {
+        // Its section names and the divider above sweeps are children too.
+        let above = rows[..=i]
+            .iter()
+            .filter(|r| r.section.is_some() || r.pick == TapePick::Sweeps)
+            .count();
+        self.list_scroll.scroll_to_item(i + above);
+    }
+
     fn list_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         use crate::drop_list::LitKey;
         let rows = self.list_rows();
@@ -440,12 +454,7 @@ impl TapeView {
             LitKey::Flip(TapePick::Sweeps) if !ev.is_held => self.pick(TapePick::Sweeps, cx),
             LitKey::Moved => {
                 if let Some(i) = self.lit.row(&named, now) {
-                    // Its section names and the divider above sweeps are children too.
-                    let above = rows[..=i]
-                        .iter()
-                        .filter(|r| r.section.is_some() || r.pick == TapePick::Sweeps)
-                        .count();
-                    self.list_scroll.scroll_to_item(i + above);
+                    self.reveal(&rows, i);
                 }
                 cx.notify();
             }
@@ -614,7 +623,7 @@ impl TapeView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.picker.is_open() && pane::unavailable_key(self, ev, cx) {
+        if !self.picker.is_open() && !self.list_open() && pane::unavailable_key(self, ev, cx) {
             return;
         }
         let k = &ev.keystroke;

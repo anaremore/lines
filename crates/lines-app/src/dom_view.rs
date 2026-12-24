@@ -1052,7 +1052,7 @@ impl DomView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.picker.is_open() && pane::unavailable_key(self, ev, cx) {
+        if !self.picker.is_open() && !self.list_open() && pane::unavailable_key(self, ev, cx) {
             return;
         }
         let k = &ev.keystroke;

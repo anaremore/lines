@@ -373,7 +373,7 @@ impl PaneHandle {
             PaneHandle::Chart(e) => e.read(cx).list_open(),
             PaneHandle::Dom(e) => e.read(cx).list_open(),
             PaneHandle::Tape(e) => e.read(cx).list_open(),
-            PaneHandle::Chain(e) => e.read(cx).list_open(),
+            PaneHandle::Chain(e) => e.read(cx).list_open(cx),
             PaneHandle::Journal(e) => e.read(cx).list_open(),
             PaneHandle::Positions(e) => e.read(cx).list_open(),
             PaneHandle::Calendar(e) => e.read(cx).list_open(),
