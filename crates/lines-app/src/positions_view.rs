@@ -64,7 +64,7 @@ pub struct PositionsView {
     accounts: Vec<model::Listed>,
     /// One account, or all.
     filter: Option<AccountId>,
-    filter_open: bool,
+    filter_list: Option<crate::drop_view::Picker<Option<AccountId>>>,
     /// Flatten all asked; waiting for the answer.
     confirm: bool,
     asked: Vec<Asked>,
@@ -152,7 +152,7 @@ impl PositionsView {
             rows: Vec::new(),
             accounts: Vec::new(),
             filter: None,
-            filter_open: false,
+            filter_list: None,
             confirm: false,
             asked: Vec::new(),
             watching: Vec::new(),
@@ -226,6 +226,11 @@ impl PositionsView {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    /// The account list is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.filter_list.is_some()
     }
 
     /// Nothing here takes typed text.
@@ -729,71 +734,85 @@ impl PositionsView {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.filter_open = !this.filter_open;
-                    cx.notify();
+                    this.toggle_filter(cx);
                 }),
             );
-        let list = self.filter_open.then(|| {
-            let choice = |id: String, name: String, pick: Option<AccountId>, on: bool| {
-                div()
-                    .id(SharedString::from(id))
-                    .px_2()
-                    .py_0p5()
-                    .border_l_2()
-                    .border_color(gpui::transparent_black())
-                    .cursor_pointer()
-                    .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    // As the trade panel's lists: the row under the pointer is the highlight.
-                    .hover(|s| s.bg(t.ghost_selected).border_color(t.accent))
-                    .child(name)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.filter = pick.clone();
-                            this.filter_open = false;
-                            this.confirm = false;
-                            this.cancel_confirm = false;
-                            this.seen_revision = u64::MAX;
-                            cx.notify();
-                        }),
-                    )
-            };
-            let mut list = div()
-                .flex()
-                .flex_col()
-                .py_1()
-                .bg(t.bg)
-                .border_1()
-                .border_color(t.control_edge)
-                .rounded_sm()
-                .text_size(crate::zoom::ui(12.0))
-                .text_color(t.text_main)
-                .child(choice(
-                    "positions-filter-all".into(),
-                    "All accounts".into(),
-                    None,
-                    self.filter.is_none(),
-                ));
-            for (i, (a, _, name)) in self.accounts.iter().enumerate() {
-                let on = self.filter.as_ref() == Some(a);
-                list = list.child(choice(
-                    format!("positions-filter-{i}"),
-                    name.clone(),
-                    Some(a.clone()),
-                    on,
-                ));
-            }
-            list.into_any_element()
+        let list = self.filter_list.as_ref().map(|l| {
+            l.draw(
+                "positions-filter-list",
+                &t,
+                cx,
+                |this: &mut Self, k, _, cx| {
+                    if let Some(l) = this.filter_list.as_mut() {
+                        let p = l.click(k);
+                        this.filter_picked(p, cx);
+                    }
+                },
+            )
         });
         let dismiss: crate::popover::OnDismiss =
-            Box::new(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.filter_open = false;
-                cx.notify();
-            }));
-        crate::dropdown::dropdown(trigger, list)
+            Box::new(cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_filter(cx)));
+        crate::dropdown::dropdown_list(trigger, list)
             .on_dismiss(dismiss)
             .into_any_element()
+    }
+
+    /// Open (or close) the account filter's list: every account, then each one listed.
+    fn toggle_filter(&mut self, cx: &mut Context<Self>) {
+        use crate::drop_list::Entry;
+        if self.filter_list.is_some() {
+            self.close_filter(cx);
+            return;
+        }
+        let mut rows = vec![(None, Entry::new("All accounts"))];
+        let accounts = self.accounts.iter();
+        rows.extend(accounts.map(|(a, _, name)| (Some(a.clone()), Entry::new(name.clone()))));
+        self.filter_list = Some(crate::drop_view::Picker::new(rows, &self.filter));
+        crate::popover::opened(
+            cx,
+            crate::popover::Kind::Account,
+            |v: &mut Self, cx| v.close_filter(cx),
+            |v: &Self| v.filter_list.is_some(),
+        );
+        cx.notify();
+    }
+
+    fn close_filter(&mut self, cx: &mut Context<Self>) {
+        if self.filter_list.take().is_some() {
+            crate::popover::closed(cx, crate::popover::Kind::Account);
+            cx.notify();
+        }
+    }
+
+    fn filter_picked(
+        &mut self,
+        p: crate::drop_view::Picked<Option<AccountId>>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::drop_view::Picked;
+        if let Picked::Pick(f) = &p {
+            self.filter = f.clone();
+            self.confirm = false;
+            self.cancel_confirm = false;
+            self.seen_revision = u64::MAX;
+        }
+        if p != Picked::Open {
+            self.close_filter(cx);
+        }
+        cx.notify();
+    }
+
+    /// Keys while the filter's list is open: it takes them; shortcuts go on.
+    fn on_key_down(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let m = ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform {
+            return;
+        }
+        if let Some(l) = self.filter_list.as_mut() {
+            let p = l.key(ev);
+            cx.stop_propagation();
+            self.filter_picked(p, cx);
+        }
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1444,7 +1463,6 @@ impl PositionsView {
             .flex_1()
             .min_h_0()
             .overflow_scroll()
-            .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|this, _: &gpui::MouseMoveEvent, _, _| {
                 this.order_guard.pointer_moved();
             }))
@@ -1502,7 +1520,6 @@ impl Render for PositionsView {
                 .flex_1()
                 .min_h_0()
                 .overflow_scroll()
-                .track_focus(&self.focus)
                 .on_mouse_move(cx.listener(|this, _: &gpui::MouseMoveEvent, _, _| {
                     this.press_guard.pointer_moved();
                 }))
@@ -1550,6 +1567,8 @@ impl Render for PositionsView {
             .bg(t.bg)
             .text_size(crate::zoom::ui(12.0))
             .text_color(t.text_main)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(measure)
             .child(self.header(cx))
             .child(body)

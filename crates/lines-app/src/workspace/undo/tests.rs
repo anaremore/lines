@@ -51,7 +51,10 @@ fn pane(kind: PaneKind, link: LinkGroup) -> PaneDoc {
 }
 
 /// Chart (62 %) | DOM over time & sales, in one window; `dir` for named workspaces.
-fn open_app(dir: Option<&std::path::Path>, cx: &mut TestAppContext) -> WindowHandle<WindowView> {
+pub(crate) fn open_app(
+    dir: Option<&std::path::Path>,
+    cx: &mut TestAppContext,
+) -> WindowHandle<WindowView> {
     cx.update(|cx| {
         cx.set_global(crate::picker_view::AppSettings::ephemeral());
         cx.set_global(Feeds(Default::default()));
@@ -81,13 +84,13 @@ fn open_app(dir: Option<&std::path::Path>, cx: &mut TestAppContext) -> WindowHan
     })
 }
 
-fn run(w: WindowHandle<WindowView>, c: Command, cx: &mut TestAppContext) {
+pub(crate) fn run(w: WindowHandle<WindowView>, c: Command, cx: &mut TestAppContext) {
     w.update(cx, |wv, window, cx| wv.run(c, window, cx))
         .unwrap();
     cx.run_until_parked();
 }
 
-fn focus(w: WindowHandle<WindowView>, i: usize, cx: &mut TestAppContext) {
+pub(crate) fn focus(w: WindowHandle<WindowView>, i: usize, cx: &mut TestAppContext) {
     w.update(cx, |wv, window, cx| {
         let id = wv.tab().order()[i];
         wv.focus_pane(id, window, cx);

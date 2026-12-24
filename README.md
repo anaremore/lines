@@ -83,7 +83,7 @@ To trade on paper, turn on the Trading switch in the DOM's trade panel (or Ctrl+
 |---|---|
 | Ctrl+Shift+P | Command palette |
 | Ctrl+, | Settings |
-| Ctrl+K, or type a letter on a chart | Symbol picker |
+| Ctrl+K, or type a letter on a chart | Change the symbol |
 | `5` / `1h` / `500t` / `500v` / `10r` / `30s` + Enter | Change the chart's timeframe |
 | Ctrl+I | Studies |
 | Shift+drag on a chart | Ruler |

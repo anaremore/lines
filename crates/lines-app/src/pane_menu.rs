@@ -1,16 +1,18 @@
 //! What a pane's context menu holds, by the menu rules (`docs/design.md`, "Menus";
 //! `crate::menu`): about 12 top-level rows; sets as submenus one level deep, each showing its
-//! value (Timeframe ›, Show ›, Drawings ›, Pane ›, Link ›); show/hide as checkmarks; never a
-//! row per instance; destructive rows last; "Settings…" (at the pane's own section) then "All
+//! value (Timeframe ›, Show ›, Drawings ›, Columns ›, Pane ›, Link ›); show/hide as switches;
+//! never a row per instance; destructive rows last; "Settings…" (at the pane's own section) then "All
 //! commands…" at the end. An object under the
 //! pointer (an order's tag, a drawing) gets its own menu instead, its name and value as a
 //! header. Pure: the workspace and pane windows read the pane's state into [`PaneMenu`].
 
 use lines_core::Timeframe;
+use lines_core::drawings::Tool;
 
 use crate::commands::{Command, DrawCmd, OrderCmd, StrategyCmd};
 use crate::layout::{LinkGroup, PaneKind, link_letter};
 use crate::menu::MenuItem;
+use crate::pane_columns::{Column, ColumnCmd};
 use crate::pnl::PnlDisplay;
 use crate::wsdoc::{JournalGroup, PositionsList};
 
@@ -25,6 +27,16 @@ pub const QUICK_TIMEFRAMES: [Timeframe; 9] = [
     Timeframe::Day,
     Timeframe::Ticks(233),
     Timeframe::Ticks(1000),
+];
+
+/// The drawing tools Drawings › lists.
+const DRAW_TOOLS: [(&str, Tool); 6] = [
+    ("Trend line", Tool::Trend),
+    ("Horizontal line", Tool::HLine),
+    ("Vertical line", Tool::VLine),
+    ("Rectangle", Tool::Rect),
+    ("Text", Tool::Note),
+    ("Measure", Tool::Measure),
 ];
 
 /// A chart's state, as its menu shows it.
@@ -108,6 +120,10 @@ pub struct PositionsMenu {
 #[derive(Clone, Debug)]
 pub struct PaneMenu {
     pub kind: PaneKind,
+    /// The contract a market pane shows (`None`: a pane without a market).
+    pub symbol: Option<String>,
+    /// A table's columns that can be hidden: name, column, shown.
+    pub columns: Option<Vec<(String, Column, bool)>>,
     pub link: LinkGroup,
     pub chart: Option<ChartMenu>,
     pub dom: Option<DomMenu>,
@@ -400,6 +416,7 @@ pub fn items(m: &PaneMenu) -> Vec<MenuItem> {
             v.extend(order_items(o));
         }
         v.push(row("Studies…", Command::Studies));
+        v.extend(symbol(m));
         v.push(timeframe(c));
         v.push(chart_show(c));
         v.push(chart_trades(c));
@@ -413,21 +430,26 @@ pub fn items(m: &PaneMenu) -> Vec<MenuItem> {
         v.push(MenuItem::sep());
         v.push(drawings(c));
         v.push(MenuItem::sep());
+    } else {
+        v.extend(symbol(m));
     }
     if let Some(d) = &m.dom {
-        v.push(MenuItem::submenu(
-            "Show",
-            "",
-            vec![
-                toggle("Price trail", Command::DomTrail, d.trail),
-                MenuItem {
-                    // A value, not a key: never replaced by caps.
-                    hint: format!("{:.1} s", f64::from(d.half_life_ms) / 1000.0),
-                    key: None,
-                    ..row("Next trail half-life", Command::DomTrailHalfLife)
-                },
-            ],
-        ));
+        let mut show = vec![
+            toggle("Price trail", Command::DomTrail, d.trail),
+            MenuItem::header("Trail half-life"),
+        ];
+        let half = |ms: u32| {
+            let label = format!("{:.1} s", f64::from(ms) / 1000.0);
+            pick(&label, Command::DomTrailFor(ms), ms == d.half_life_ms)
+        };
+        let presets = lines_core::trail::HALF_LIFE_PRESETS_MS;
+        show.extend(presets.map(half));
+        // A saved one that is no preset: shown, checked.
+        if !presets.contains(&d.half_life_ms) {
+            show.push(half(d.half_life_ms));
+        }
+        v.push(MenuItem::submenu("Show", "", show));
+        v.extend(columns(m));
         // Which trades the Volume column counts; the current choice is the hint.
         v.push(MenuItem::submenu(
             "Volume",
@@ -491,17 +513,51 @@ pub fn items(m: &PaneMenu) -> Vec<MenuItem> {
         v.push(row("Tags…", Command::JournalEdit));
         v.push(row("Open the trade's snapshot", Command::JournalOpenChart));
         v.push(MenuItem::of(Command::ExportJournal, false));
+        v.extend(columns(m));
         v.push(MenuItem::sep());
     }
     if let Some(p) = &m.positions {
         v.push(positions_show(p));
         v.push(MenuItem::sep());
     }
+    if matches!(
+        m.kind,
+        PaneKind::Tape | PaneKind::Calendar | PaneKind::Chain
+    ) {
+        v.extend(columns(m));
+        if !v.is_empty() {
+            v.push(MenuItem::sep());
+        }
+    }
     v.push(pane(m));
     v.push(link(m.link));
     v.push(MenuItem::sep());
     v.push(settings_row(m.kind));
     v.push(row("All commands…", Command::Palette));
+    v
+}
+
+/// "Symbol…": the contract shown, and the picker that changes it.
+fn symbol(m: &PaneMenu) -> Option<MenuItem> {
+    let now = m.symbol.as_deref()?;
+    Some(row("Symbol…", Command::ChangeSymbol).value(now))
+}
+
+/// Columns ›, the header row's own menu ([`column_rows`]).
+fn columns(m: &PaneMenu) -> Option<MenuItem> {
+    let cols = m.columns.as_deref()?;
+    Some(MenuItem::submenu("Columns", "", column_rows(cols)))
+}
+
+/// A switch per column that can be hidden (one that can't isn't listed), then fit and reset.
+pub fn column_rows(cols: &[(String, Column, bool)]) -> Vec<MenuItem> {
+    let mut v: Vec<MenuItem> = cols
+        .iter()
+        .map(|(name, c, on)| toggle(name, Command::Columns(ColumnCmd::Toggle(*c)), *on))
+        .collect();
+    v.push(MenuItem::sep());
+    v.push(MenuItem::of(Command::Columns(ColumnCmd::AutoFitAll), false));
+    v.push(MenuItem::of(Command::Columns(ColumnCmd::Reset), false));
     v
 }
 
@@ -680,11 +736,6 @@ fn chart_show(c: &ChartMenu) -> MenuItem {
         Command::Strategy(StrategyCmd::ToggleMarks),
         c.strategy_marks_shown,
     ));
-    sub.push(toggle(
-        "Drawing tools",
-        Command::ToggleDrawingTools,
-        c.drawing_tools,
-    ));
     sub.push(MenuItem::sep());
     sub.push(toggle("Clean chart", Command::CleanChart, c.clean));
     MenuItem::submenu("Show", "", sub)
@@ -722,6 +773,16 @@ fn drawings(c: &ChartMenu) -> MenuItem {
         sub.push(row("Drawing style…", Command::Draw(DrawCmd::Style)));
         sub.push(MenuItem::sep());
     }
+    // The everyday tools; the rest are on the toolbar and their keys.
+    for (name, tool) in DRAW_TOOLS {
+        sub.push(row(name, Command::Draw(DrawCmd::Tool(tool))));
+    }
+    sub.push(MenuItem::sep());
+    sub.push(toggle(
+        "Drawing toolbar",
+        Command::ToggleDrawingTools,
+        c.drawing_tools,
+    ));
     sub.push(toggle(
         "Show drawings",
         Command::Draw(DrawCmd::ToggleVisible),
@@ -868,17 +929,72 @@ mod tests {
         }
     }
 
-    /// The trail half-life row shows its value ("1.5 s"), never caps, whatever its command's
-    /// binding (keycaps replace a row's text only for a key).
+    /// The DOM's Show › lists every trail half-life, the one in force checked (one that is no
+    /// preset too).
     #[test]
-    fn the_half_life_row_keeps_its_value() {
-        let rows = items(&pane_of(PaneKind::Dom));
-        let r = rows
-            .iter()
-            .flat_map(|r| std::iter::once(r).chain(r.sub.iter()))
-            .find(|r| r.label == "Next trail half-life")
-            .expect("half-life row");
-        assert_eq!((r.key, r.hint.as_str()), (None, "1.5 s"));
+    fn the_dom_menu_picks_a_trail_half_life() {
+        let mut m = pane_of(PaneKind::Dom);
+        let show = |m: &PaneMenu| {
+            let mut v = items(m);
+            v.swap_remove(1).sub
+        };
+        let rows = show(&m);
+        assert_eq!(
+            labels(&rows),
+            [
+                "Price trail",
+                "Trail half-life",
+                "0.5 s",
+                "1.0 s",
+                "1.5 s",
+                "3.0 s",
+                "5.0 s"
+            ]
+        );
+        let on: Vec<_> = rows.iter().filter(|r| r.checked && !r.toggle).collect();
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].cmd, Some(Command::DomTrailFor(1500)));
+        m.dom.as_mut().unwrap().half_life_ms = 2000;
+        let rows = show(&m);
+        let last = rows.last().unwrap();
+        assert!(last.checked && last.label == "2.0 s");
+    }
+
+    /// Columns ›: a switch for each column that can be hidden, in the DOM's, time & sales',
+    /// journal's and calendar's menus.
+    #[test]
+    fn tables_have_a_columns_submenu_of_switches() {
+        for kind in KINDS {
+            let v = items(&pane_of(kind));
+            let has = matches!(
+                kind,
+                PaneKind::Dom | PaneKind::Tape | PaneKind::Journal | PaneKind::Calendar
+            );
+            let cols = v.iter().find(|i| i.label == "Columns");
+            assert_eq!(cols.is_some(), has, "{kind:?}");
+            if let Some(c) = cols {
+                assert!(c.sub[0].toggle && c.sub[0].checked, "{kind:?}");
+                assert_eq!(c.sub.last().unwrap().label, "Reset columns");
+            }
+        }
+    }
+
+    /// Every market pane's menu names its symbol and opens the picker.
+    #[test]
+    fn market_panes_change_their_symbol_from_the_menu() {
+        for kind in KINDS {
+            let v = items(&pane_of(kind));
+            let has = matches!(
+                kind,
+                PaneKind::Chart | PaneKind::Dom | PaneKind::Tape | PaneKind::Chain
+            );
+            let s = v.iter().find(|i| i.label == "Symbol…");
+            assert_eq!(s.is_some(), has, "{kind:?}");
+            if let Some(s) = s {
+                assert_eq!(s.value, "ESZ26");
+                assert_eq!(s.key, Some(Command::ChangeSymbol), "its key shows too");
+            }
+        }
     }
 
     /// The DOM's Volume submenu names the current window and checks it; every choice is a
@@ -907,8 +1023,21 @@ mod tests {
     }
 
     fn pane_of(kind: PaneKind) -> PaneMenu {
+        let market = matches!(
+            kind,
+            PaneKind::Chart | PaneKind::Dom | PaneKind::Tape | PaneKind::Chain
+        );
+        let column = match kind {
+            PaneKind::Dom => Some(Column::Dom(crate::pane_columns::DomCol::ALL[0])),
+            PaneKind::Tape => Some(Column::Tape(crate::pane_columns::TapeCol::ALL[0])),
+            PaneKind::Journal => Some(Column::Journal(crate::pane_columns::JournalCol::ALL[0])),
+            PaneKind::Calendar => Some(Column::Calendar(crate::pane_columns::CalCol::ALL[0])),
+            _ => None,
+        };
         PaneMenu {
             kind,
+            symbol: market.then(|| "ESZ26".to_owned()),
+            columns: column.map(|c| vec![(c.label(), c, true)]),
             link: Some(0),
             chart: (kind == PaneKind::Chart).then(chart),
             dom: (kind == PaneKind::Dom).then_some(DomMenu {
@@ -1052,6 +1181,7 @@ mod tests {
             labels(&v),
             [
                 "Studies…",
+                "Symbol…",
                 "Timeframe",
                 "Show",
                 "Trades",
@@ -1068,12 +1198,30 @@ mod tests {
                 "All commands…"
             ]
         );
-        assert_eq!(v[1].hint, "5m", "a submenu shows its value");
-        assert_eq!(v[11].hint, "A");
-        assert_eq!(v[10].hint, "Chart");
-        assert_eq!(v[3].hint, "Today", "trades show their period");
+        assert_eq!(v[2].hint, "5m", "a submenu shows its value");
+        assert_eq!(v[12].hint, "A");
+        assert_eq!(v[11].hint, "Chart");
+        assert_eq!(v[4].hint, "Today", "trades show their period");
         assert_eq!(
-            labels(&v[3].sub),
+            labels(&v[9].sub),
+            [
+                "Drawing style…",
+                "---",
+                "Trend line",
+                "Horizontal line",
+                "Vertical line",
+                "Rectangle",
+                "Text",
+                "Measure",
+                "---",
+                "Drawing toolbar",
+                "Show drawings",
+                "---",
+                "Delete all drawings for ES…"
+            ]
+        );
+        assert_eq!(
+            labels(&v[4].sub),
             [
                 "Show trades",
                 "Entry–exit lines",
@@ -1089,7 +1237,7 @@ mod tests {
                 "All dates"
             ]
         );
-        let show = &v[2].sub;
+        let show = &v[3].sub;
         assert_eq!(
             labels(show),
             [
@@ -1104,13 +1252,12 @@ mod tests {
                 "Study labels",
                 "Separate studies",
                 "Strategy markers",
-                "Drawing tools",
                 "---",
                 "Clean chart"
             ]
         );
         assert_eq!(
-            labels(&v[10].sub),
+            labels(&v[11].sub),
             [
                 "Split right",
                 "Split down",

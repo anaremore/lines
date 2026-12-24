@@ -783,6 +783,8 @@ pub struct JournalView {
     all_dates: bool,
     /// Which accounts are shown (`None`: every account).
     filter: Option<JournalFilter>,
+    /// The filter chip's list, while open.
+    filter_list: Option<crate::drop_view::Picker<Option<JournalFilter>>>,
     /// The ids `filter` keeps (a group's members as last read; `None`: every account).
     keep: Option<std::collections::HashSet<String>>,
     /// Each account's consistency rule (max best-day percent), as last read.
@@ -917,6 +919,7 @@ impl JournalView {
             accounts_seen: u64::MAX,
             all_dates: false,
             filter: None,
+            filter_list: None,
             keep: None,
             rules: Default::default(),
             selected: None,
@@ -1009,6 +1012,63 @@ impl JournalView {
             Some(JournalFilter::Group(g)) => format!("Group · {g}"),
             Some(JournalFilter::Account(a)) => account_label(&self.names, a),
         }
+    }
+
+    /// Open (or close) the filter chip's list: every account, each account, then the groups.
+    pub fn toggle_filter_list(&mut self, cx: &mut Context<Self>) {
+        use crate::drop_list::Entry;
+        if self.filter_list.is_some() {
+            self.close_filter_list(cx);
+            return;
+        }
+        let (groups, mut rows): (Vec<_>, Vec<_>) = self
+            .filter_choices(cx)
+            .into_iter()
+            .map(|(f, label)| match &f {
+                Some(JournalFilter::Group(g)) => {
+                    let e = Entry::grouped(g.clone(), "Groups");
+                    (f, e)
+                }
+                _ => (f, Entry::new(label)),
+            })
+            .partition(|(f, _)| matches!(f, Some(JournalFilter::Group(_))));
+        rows.extend(groups);
+        self.close_tags(cx);
+        self.filter_list = Some(crate::drop_view::Picker::new(rows, &self.filter));
+        popover::opened(
+            cx,
+            popover::Kind::Account,
+            |v: &mut Self, cx| v.close_filter_list(cx),
+            |v: &Self| v.filter_list.is_some(),
+        );
+        cx.notify();
+    }
+
+    /// The account list is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.filter_list.is_some()
+    }
+
+    fn close_filter_list(&mut self, cx: &mut Context<Self>) {
+        if self.filter_list.take().is_some() {
+            popover::closed(cx, popover::Kind::Account);
+            cx.notify();
+        }
+    }
+
+    fn filter_picked(
+        &mut self,
+        p: crate::drop_view::Picked<Option<JournalFilter>>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::drop_view::Picked;
+        if p != Picked::Open {
+            self.close_filter_list(cx);
+        }
+        if let Picked::Pick(f) = p {
+            self.set_filter(f, cx);
+        }
+        cx.notify();
     }
 
     /// The next choice after the one shown (wrapping to every account).
@@ -1665,6 +1725,15 @@ impl JournalView {
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        // The filter's open list takes the keys; shortcuts go on.
+        if let Some(l) = self.filter_list.as_mut()
+            && !(m.control || m.alt || m.platform)
+        {
+            let p = l.key(ev);
+            cx.stop_propagation();
+            self.filter_picked(p, cx);
+            return;
+        }
         if let Some(ed) = &mut self.tags {
             if crate::field_clip::with(k, cx, |op, pasted| ed.clip(op, pasted)) {
                 cx.stop_propagation();
@@ -2176,17 +2245,16 @@ impl JournalView {
             }))
     }
 
-    /// Which accounts are shown, in words; a click shows the next (every account, each group,
-    /// each account). The pane menu's Accounts list picks one directly.
+    /// Which accounts are shown, in words, and their list.
     fn filter_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        div()
+        let chip = div()
             .id("journal-filter")
             .flex_shrink_0()
             .px_1()
             .rounded_sm()
             .border_1()
-            .border_color(t.axis_line)
+            .border_color(t.control_edge)
             .cursor_pointer()
             .text_color(if self.filter.is_some() {
                 t.text_main
@@ -2196,14 +2264,30 @@ impl JournalView {
             .when(self.filter.is_some(), |d| {
                 d.font_weight(gpui::FontWeight::SEMIBOLD)
             })
-            .child(self.filter_label())
+            .child(format!("{} ▾", self.filter_label()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.next_filter(cx);
+                    this.toggle_filter_list(cx);
                 }),
+            );
+        let list = self.filter_list.as_ref().map(|l| {
+            l.draw(
+                "journal-filter-list",
+                &t,
+                cx,
+                |this: &mut Self, k, _, cx| {
+                    if let Some(l) = this.filter_list.as_mut() {
+                        let p = l.click(k);
+                        this.filter_picked(p, cx);
+                    }
+                },
             )
+        });
+        let dismiss: popover::OnDismiss =
+            Box::new(cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_filter_list(cx)));
+        crate::dropdown::dropdown_list(chip, list).on_dismiss(dismiss)
     }
 
     /// What-if, on or off: on is the accent outline, the selected fill and semibold words (not

@@ -38,6 +38,7 @@ use crate::commands::TradeCmd;
 use crate::dom_trade::{
     self, ArmEvent, Arming, BracketPreset, next_bracket, open_ticks, parse_qty, step_qty,
 };
+use crate::drop_list::{Lit, LitKey};
 use crate::theme::Theme;
 use crate::trading::{TradeCache, Trading};
 
@@ -111,6 +112,11 @@ pub struct PaneTrade {
     /// The Qty or Bracket field's list, or the narrow panel's limits, while open (one popover
     /// with the account list).
     pub panel_menu: Option<PanelMenu>,
+    /// The open list's row the keys are on: the account list's, then the panel lists'.
+    account_lit: Lit<AccountPick>,
+    panel_lit: Lit<PanelAct>,
+    account_scroll: gpui::ScrollHandle,
+    panel_scroll: gpui::ScrollHandle,
     /// A refusal made in the UI (not by the core), with when.
     local_flash: Option<(String, Instant)>,
     /// The local message's word: NOT SENT for an order action, CONFIRM for a press waiting for
@@ -328,6 +334,10 @@ impl PaneTrade {
             seen_size: SIZE_EPOCH.load(Ordering::Relaxed),
             account_menu: trading.is_some_and(|t| t.start_account_menu),
             panel_menu: trading.and_then(|t| t.start_panel_menu),
+            account_lit: Lit::default(),
+            panel_lit: Lit::default(),
+            account_scroll: gpui::ScrollHandle::new(),
+            panel_scroll: gpui::ScrollHandle::new(),
             local_flash: None,
             local_flash_label: "NOT SENT",
             keys_shown: std::cell::Cell::new(true),
@@ -4349,6 +4359,345 @@ pub enum PanelMenu {
     Limits,
 }
 
+/// What a row of the account list picks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AccountPick {
+    Account(AccountId),
+    Group(String),
+}
+
+/// A row of the account list, for the keys: what it picks, its name, and its place among the
+/// list's children (section names count).
+struct AccountRow {
+    pick: AccountPick,
+    name: String,
+    child: usize,
+}
+
+/// The account list's rows as it draws them, and the one in force.
+fn account_rows<V: TradePane>(v: &V, cx: &App) -> Option<(Vec<AccountRow>, Option<usize>)> {
+    let trading = Trading::try_global(cx)?;
+    let accounts = trading.accounts();
+    let sections = crate::account_menu::sections(&accounts, |v| trading.venue_short(v));
+    let mut rows = Vec::new();
+    let mut child = 0;
+    for sec in &sections {
+        child += 1;
+        for r in &sec.rows {
+            let Some(a) = accounts.get(r.index) else {
+                continue;
+            };
+            rows.push(AccountRow {
+                pick: AccountPick::Account(a.id.clone()),
+                name: r.name.clone(),
+                child,
+            });
+            child += 1;
+        }
+    }
+    if let Some(cache) = trading.cache.try_read() {
+        // Past the section's name.
+        for (i, g) in cache.groups().iter().enumerate() {
+            rows.push(AccountRow {
+                pick: AccountPick::Group(g.name.clone()),
+                name: g.name.clone(),
+                child: child + 1 + i,
+            });
+        }
+    }
+    let pt = v.trade_ref();
+    let now = match (&pt.group, &pt.account) {
+        (Some((g, _)), _) => Some(AccountPick::Group(g.clone())),
+        (None, a) => a.clone().map(AccountPick::Account),
+    };
+    let current = now.and_then(|now| rows.iter().position(|r| r.pick == now));
+    Some((rows, current))
+}
+
+/// A key while one of the pane's lists is open (the account's, Qty's, Bracket's): it is the
+/// list's, but for shortcuts, and for every key over the limits, which pick nothing. Whether it
+/// took the key.
+pub fn list_key<V: TradePane>(
+    v: &mut V,
+    ev: &gpui::KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> bool {
+    let k = &ev.keystroke;
+    let m = k.modifiers;
+    if m.control || m.alt || m.platform {
+        return false;
+    }
+    let (key, ch, now) = (k.key.as_str(), k.key_char.as_deref(), Instant::now());
+    if v.trade_ref().account_menu {
+        let Some((rows, current)) = account_rows(v, cx) else {
+            return false;
+        };
+        let named: Vec<_> = rows
+            .iter()
+            .map(|r| (r.pick.clone(), r.name.clone()))
+            .collect();
+        let pt = v.trade();
+        match pt.account_lit.key(&named, current, key, ch, now) {
+            LitKey::Close => close_account_menu(v, cx),
+            // A held Enter picks nothing: it was pressed for something else.
+            LitKey::Pick(_) if ev.is_held => {}
+            LitKey::Pick(AccountPick::Account(a)) => set_account(v, Some(a), cx),
+            LitKey::Pick(AccountPick::Group(g)) => set_group(v, g, cx),
+            LitKey::Moved => {
+                if let Some(i) = pt.account_lit.row(&named, current) {
+                    pt.account_scroll.scroll_to_item(rows[i].child);
+                }
+                cx.notify();
+            }
+            LitKey::Flip(_) | LitKey::Kept => {}
+        }
+        return true;
+    }
+    let Some(which @ (PanelMenu::Qty | PanelMenu::Bracket)) = v.trade_ref().panel_menu else {
+        return false;
+    };
+    let product = v.trade_product().clone();
+    let rows = panel_list(v, which, &product, cx);
+    let current = rows.iter().position(|r| r.mark == Mark::Check);
+    let named: Vec<_> = rows
+        .iter()
+        .map(|r| (r.act.clone(), r.label.clone()))
+        .collect();
+    let pt = v.trade();
+    match pt.panel_lit.key(&named, current, key, ch, now) {
+        LitKey::Close => close_account_menu(v, cx),
+        LitKey::Pick(_) if ev.is_held => {}
+        LitKey::Pick(act) => run_panel_act(v, act, window, cx),
+        LitKey::Moved => {
+            if let Some(i) = pt.panel_lit.row(&named, current) {
+                reveal_panel_row(v, &rows, i);
+            }
+            cx.notify();
+        }
+        LitKey::Flip(act @ (PanelAct::PositionBracket | PanelAct::Units)) if !ev.is_held => {
+            run_panel_act(v, act, window, cx);
+        }
+        LitKey::Flip(_) | LitKey::Kept => {}
+    }
+    true
+}
+
+/// Scroll row `i` of the open Qty or Bracket list into view.
+fn reveal_panel_row<V: TradePane>(v: &mut V, rows: &[PanelRow], i: usize) {
+    // Each divider is a child of the list too.
+    let dividers = rows[..=i].iter().filter(|r| r.divided).count();
+    v.trade().panel_scroll.scroll_to_item(i + dividers);
+}
+
+/// What a row of the Qty or Bracket list does.
+#[derive(Clone, Debug, PartialEq)]
+enum PanelAct {
+    Qty(i64),
+    TypeQty,
+    Bracket(Option<BracketPreset>),
+    /// One bracket for the position: a switch.
+    PositionBracket,
+    /// Distances in points: a switch.
+    Units,
+    EditPresets,
+}
+
+/// A row of the Qty or Bracket list.
+struct PanelRow {
+    mark: Mark,
+    label: String,
+    key: Option<TradeCmd>,
+    act: PanelAct,
+    /// A divider above it.
+    divided: bool,
+}
+
+/// The Qty or Bracket list's rows, drawn and walked by the keys alike.
+fn panel_list<V: TradePane>(v: &V, which: PanelMenu, product: &Product, cx: &App) -> Vec<PanelRow> {
+    let pt = v.trade_ref();
+    let check = |on: bool| if on { Mark::Check } else { Mark::None };
+    let row = |mark, label: String, key, act| PanelRow {
+        mark,
+        label,
+        key,
+        act,
+        divided: false,
+    };
+    if which == PanelMenu::Qty {
+        let size = pane_size(v, cx);
+        let mut rows: Vec<PanelRow> = dom_trade::QTY_PRESETS
+            .into_iter()
+            .enumerate()
+            .map(|(i, q)| {
+                row(
+                    check(size == q && pt.qty_edit.is_none()),
+                    q.to_string(),
+                    Some(TradeCmd::QtyPreset(i as u8)),
+                    PanelAct::Qty(q),
+                )
+            })
+            .collect();
+        let custom = !dom_trade::QTY_PRESETS.contains(&size);
+        let label = if custom {
+            format!("Custom… ({size})")
+        } else {
+            "Custom…".to_owned()
+        };
+        rows.push(PanelRow {
+            divided: true,
+            ..row(
+                check(custom),
+                label,
+                Some(TradeCmd::TypeQty),
+                PanelAct::TypeQty,
+            )
+        });
+        return rows;
+    }
+    let (presets, units) = presets_and_units(v, product, cx);
+    let position = pt
+        .account
+        .as_ref()
+        .is_some_and(|a| saved_on(cx, a, product.symbol));
+    let current = bracket_now(pt.bracket, &presets, position);
+    let mut rows = vec![row(
+        check(current.is_none()),
+        "None".to_owned(),
+        None,
+        PanelAct::Bracket(None),
+    )];
+    for p in &presets {
+        let b = p.preset();
+        let distances = crate::brackets::label(b, product, units);
+        let label = if p.name.is_empty() {
+            distances
+        } else {
+            format!("{} · {distances}", p.name)
+        };
+        rows.push(row(
+            check(current == Some(b)),
+            label,
+            None,
+            PanelAct::Bracket(Some(b)),
+        ));
+    }
+    // A custom bracket in force that no preset names: shown, checked.
+    if let Some(c) = current.filter(|c| !presets.iter().any(|p| p.preset() == *c)) {
+        rows.push(row(
+            Mark::Check,
+            crate::brackets::label(c, product, units),
+            None,
+            PanelAct::Bracket(Some(c)),
+        ));
+    }
+    let label = if pt.bracket_refused.is_some() && position {
+        "One bracket for the position (refused)"
+    } else {
+        "One bracket for the position"
+    };
+    rows.push(PanelRow {
+        divided: true,
+        ..row(
+            Mark::Box(position),
+            label.to_owned(),
+            Some(TradeCmd::BracketMode),
+            PanelAct::PositionBracket,
+        )
+    });
+    rows.push(row(
+        Mark::Box(units == crate::brackets::BracketUnits::Points),
+        "Distances in points".to_owned(),
+        Some(TradeCmd::BracketUnits),
+        PanelAct::Units,
+    ));
+    rows.push(row(
+        Mark::None,
+        "Edit presets…".to_owned(),
+        Some(TradeCmd::EditBrackets),
+        PanelAct::EditPresets,
+    ));
+    rows
+}
+
+/// The bracket in force: the pane's own, or in position mode (which always uses a preset) the
+/// first when none is picked.
+fn bracket_now(
+    picked: Option<BracketPreset>,
+    presets: &[crate::brackets::NamedBracket],
+    position: bool,
+) -> Option<BracketPreset> {
+    picked.or_else(|| {
+        position
+            .then(|| presets.first().map(|p| p.preset()))
+            .flatten()
+    })
+}
+
+/// A row of the Qty or Bracket list, pressed or entered: a switch leaves the list open (what it
+/// changed shows in it), any other row closes it.
+fn run_panel_act<V: TradePane>(v: &mut V, act: PanelAct, window: &mut Window, cx: &mut Context<V>) {
+    let from_dom = |v: &mut V, c: TradeCmd, cx: &mut Context<V>| {
+        run_from(v, c, Instant::now(), Source::Dom, cx);
+    };
+    match act {
+        PanelAct::PositionBracket => from_dom(v, TradeCmd::BracketMode, cx),
+        PanelAct::Units => from_dom(v, TradeCmd::BracketUnits, cx),
+        act => {
+            close_account_menu(v, cx);
+            match act {
+                PanelAct::Qty(q) => set_size(v, q, cx),
+                PanelAct::TypeQty => {
+                    // The keys must reach the pane: in a popped-out window focus may sit on its
+                    // root.
+                    v.trade_focus().clone().focus(window, cx);
+                    open_size_field(v);
+                }
+                PanelAct::Bracket(None) if position_on_now(v, cx) => v.trade().flash(
+                    "None isn't available with one bracket for the position: turn it off first",
+                ),
+                PanelAct::Bracket(b) => v.trade().bracket = b,
+                _ => from_dom(v, TradeCmd::EditBrackets, cx),
+            }
+        }
+    }
+    cx.notify();
+}
+
+/// The Qty or Bracket list, while open.
+fn panel_list_el<V: TradePane>(
+    v: &V,
+    which: PanelMenu,
+    product: &Product,
+    t: &Theme,
+    cx: &mut Context<V>,
+) -> Option<crate::dropdown::OpenList> {
+    let pt = v.trade_ref();
+    if pt.panel_menu != Some(which) {
+        return None;
+    }
+    let (id, item) = if which == PanelMenu::Qty {
+        ("qty-list", "qty-item")
+    } else {
+        ("bracket-list", "bracket-item")
+    };
+    let rows = panel_list(v, which, product, cx);
+    let current = rows.iter().position(|r| r.mark == Mark::Check);
+    let named: Vec<_> = rows
+        .iter()
+        .map(|r| (r.act.clone(), r.label.clone()))
+        .collect();
+    let lit = pt.panel_lit.row(&named, current);
+    let mut list = menu_list(id, t);
+    for (i, r) in rows.into_iter().enumerate() {
+        if r.divided {
+            list = list.child(menu_sep(t));
+        }
+        list = list.child(menu_row((item, i as u64), r, lit == Some(i), t, cx));
+    }
+    Some((list, pt.panel_scroll.clone(), f32::MAX, t.panel))
+}
+
 /// What a row of a panel list shows on its left: a check for the one in force, a box for a switch
 /// (checked when on), or nothing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4380,16 +4729,21 @@ fn menu_sep(t: &Theme) -> gpui::Div {
     div().my_1().h(gpui::px(1.0)).flex_none().bg(t.axis_line)
 }
 
-/// One row of a panel list; a press closes the list and runs `act`.
+/// One row of a panel list ([`run_panel_act`] on a press); `on`: the keys are on it.
 fn menu_row<V: TradePane>(
     id: (&'static str, u64),
-    mark: Mark,
-    label: String,
-    key: Option<TradeCmd>,
+    row: PanelRow,
+    on: bool,
     t: &Theme,
     cx: &mut Context<V>,
-    act: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let PanelRow {
+        mark,
+        label,
+        key,
+        act,
+        ..
+    } = row;
     let (accent, lit) = (t.accent, t.ghost_selected);
     let mark = match mark {
         Mark::Box(on) => div()
@@ -4416,7 +4770,12 @@ fn menu_row<V: TradePane>(
         .items_center()
         .gap_2()
         .border_l_2()
-        .border_color(gpui::transparent_black())
+        .border_color(if on {
+            accent
+        } else {
+            gpui::transparent_black()
+        })
+        .when(on, |d| d.bg(lit))
         .cursor_pointer()
         .hover(move |s| s.bg(lit).border_color(accent))
         .child(div().w(crate::zoom::ui(12.0)).flex_none().child(mark))
@@ -4434,9 +4793,7 @@ fn menu_row<V: TradePane>(
             MouseButton::Left,
             cx.listener(move |v: &mut V, _: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                close_account_menu(v, cx);
-                act(v, window, cx);
-                cx.notify();
+                run_panel_act(v, act.clone(), window, cx);
             }),
         )
 }
@@ -4449,6 +4806,15 @@ pub fn toggle_panel_menu<V: TradePane>(v: &mut V, which: PanelMenu, cx: &mut Con
     let t = v.trade();
     t.account_menu = false;
     t.panel_menu = Some(which);
+    t.panel_lit = Lit::default();
+    t.panel_scroll = gpui::ScrollHandle::new();
+    if which != PanelMenu::Limits {
+        let product = v.trade_product().clone();
+        let rows = panel_list(v, which, &product, cx);
+        if let Some(i) = rows.iter().position(|r| r.mark == Mark::Check) {
+            reveal_panel_row(v, &rows, i);
+        }
+    }
     // One popover kind for the panel's lists: they and the account's open one at a time.
     crate::popover::opened(
         cx,
@@ -5663,7 +6029,6 @@ fn controls<V: TradePane>(
     let size = pane_size(v, cx);
     // Over the account's maximum: said here, before the click (shape: the words, not color).
     let over = dom_trade::over_max(size, max_order_qty(v, cx));
-    let custom = !dom_trade::QTY_PRESETS.contains(&size);
     let qty_value = match &pt.qty_edit {
         Some(s) => format!("{s}_"),
         None => size.to_string(),
@@ -5673,12 +6038,7 @@ fn controls<V: TradePane>(
         .account
         .as_ref()
         .is_some_and(|a| saved_on(cx, a, product.symbol));
-    // In position mode the pair uses a preset (the first one when none is picked).
-    let current = pt.bracket.or_else(|| {
-        position
-            .then(|| presets.first().map(|p| p.preset()))
-            .flatten()
-    });
+    let current = bracket_now(pt.bracket, &presets, position);
     let bracket_value = match current {
         None => "None".to_owned(),
         Some(c) => presets.iter().find(|p| p.preset() == c).map_or_else(
@@ -5731,39 +6091,7 @@ fn controls<V: TradePane>(
             toggle_panel_menu(v, PanelMenu::Qty, cx);
         }),
     );
-    let qty_menu = (open == Some(PanelMenu::Qty)).then(|| {
-        let mut list = menu_list("qty-list", t);
-        for (i, q) in dom_trade::QTY_PRESETS.into_iter().enumerate() {
-            let on = size == q && pt.qty_edit.is_none();
-            list = list.child(menu_row(
-                ("qty-item", i as u64),
-                if on { Mark::Check } else { Mark::None },
-                q.to_string(),
-                Some(TradeCmd::QtyPreset(i as u8)),
-                t,
-                cx,
-                move |v, _, cx| set_size(v, q, cx),
-            ));
-        }
-        list = list.child(menu_sep(t)).child(menu_row(
-            ("qty-item", 99),
-            if custom { Mark::Check } else { Mark::None },
-            if custom {
-                format!("Custom… ({size})")
-            } else {
-                "Custom…".to_owned()
-            },
-            Some(TradeCmd::TypeQty),
-            t,
-            cx,
-            |v, window, cx| {
-                // The keys must reach the pane: in a popped-out window focus may sit on its root.
-                v.trade_focus().clone().focus(window, cx);
-                open_size_field(v);
-            },
-        ));
-        list.into_any_element()
-    });
+    let qty_menu = panel_list_el(v, PanelMenu::Qty, product, t, cx);
 
     // Bracket ▾
     let bracket = field("bracket-field", open == Some(PanelMenu::Bracket), tight, t)
@@ -5804,97 +6132,7 @@ fn controls<V: TradePane>(
             toggle_panel_menu(v, PanelMenu::Bracket, cx);
         }),
     );
-    let bracket_menu = (open == Some(PanelMenu::Bracket)).then(|| {
-        let mut list = menu_list("bracket-list", t);
-        list = list.child(menu_row(
-            ("bracket-item", 0),
-            if current.is_none() {
-                Mark::Check
-            } else {
-                Mark::None
-            },
-            "None".to_owned(),
-            None,
-            t,
-            cx,
-            |v, _, cx| {
-                if position_on_now(v, cx) {
-                    v.trade().flash(
-                        "None isn't available with one bracket for the position: turn it off first",
-                    );
-                } else {
-                    v.trade().bracket = None;
-                }
-            },
-        ));
-        for (i, p) in presets.iter().enumerate() {
-            let b = p.preset();
-            list = list.child(menu_row(
-                ("bracket-item", i as u64 + 1),
-                if current == Some(b) {
-                    Mark::Check
-                } else {
-                    Mark::None
-                },
-                if p.name.is_empty() {
-                    crate::brackets::label(b, product, units)
-                } else {
-                    format!("{} · {}", p.name, crate::brackets::label(b, product, units))
-                },
-                None,
-                t,
-                cx,
-                move |v, _, _| v.trade().bracket = Some(b),
-            ));
-        }
-        // A custom bracket in force that no preset names: shown, checked.
-        if let Some(c) = current.filter(|c| !presets.iter().any(|p| p.preset() == *c)) {
-            list = list.child(menu_row(
-                ("bracket-item", 98),
-                Mark::Check,
-                crate::brackets::label(c, product, units),
-                None,
-                t,
-                cx,
-                move |v, _, _| v.trade().bracket = Some(c),
-            ));
-        }
-        let pos_label = if refused.is_some() && position {
-            "One bracket for the position (refused)"
-        } else {
-            "One bracket for the position"
-        };
-        list = list
-            .child(menu_sep(t))
-            .child(menu_row(
-                ("bracket-item", 100),
-                Mark::Box(position),
-                pos_label.to_owned(),
-                Some(TradeCmd::BracketMode),
-                t,
-                cx,
-                |v, _, cx| run_from(v, TradeCmd::BracketMode, Instant::now(), Source::Dom, cx),
-            ))
-            .child(menu_row(
-                ("bracket-item", 101),
-                Mark::Box(units == crate::brackets::BracketUnits::Points),
-                "Distances in points".to_owned(),
-                Some(TradeCmd::BracketUnits),
-                t,
-                cx,
-                |v, _, cx| run_from(v, TradeCmd::BracketUnits, Instant::now(), Source::Dom, cx),
-            ))
-            .child(menu_row(
-                ("bracket-item", 102),
-                Mark::None,
-                "Edit presets…".to_owned(),
-                Some(TradeCmd::EditBrackets),
-                t,
-                cx,
-                |v, _, cx| run_from(v, TradeCmd::EditBrackets, Instant::now(), Source::Dom, cx),
-            ));
-        list.into_any_element()
-    });
+    let bracket_menu = panel_list_el(v, PanelMenu::Bracket, product, t, cx);
     let dismiss = |cx: &mut Context<V>| -> crate::popover::OnDismiss {
         Box::new(
             cx.listener(|v: &mut V, _: &gpui::MouseDownEvent, _, cx| close_account_menu(v, cx)),
@@ -5902,11 +6140,13 @@ fn controls<V: TradePane>(
     };
     // Each list opens under its field (`dropdown::fit`) and covers what is under it, Flatten and
     // Cancel all included (owner, 2026-11-10).
-    let qty = crate::dropdown::dropdown(div().flex().flex_shrink_0().child(qty), qty_menu)
+    let qty = crate::dropdown::dropdown_list(div().flex().flex_shrink_0().child(qty), qty_menu)
         .on_dismiss(dismiss(cx));
-    let bracket =
-        crate::dropdown::dropdown(div().flex().flex_1().min_w_0().child(bracket), bracket_menu)
-            .on_dismiss(dismiss(cx));
+    let bracket = crate::dropdown::dropdown_list(
+        div().flex().flex_1().min_w_0().child(bracket),
+        bracket_menu,
+    )
+    .on_dismiss(dismiss(cx));
     div()
         .flex()
         .flex_row()
@@ -6653,8 +6893,15 @@ pub fn toggle_account_menu<V: TradePane>(v: &mut V, cx: &mut Context<V>) {
     if v.trade_ref().account_menu {
         return close_account_menu(v, cx);
     }
-    v.trade().account_menu = true;
-    v.trade().panel_menu = None;
+    let pt = v.trade();
+    pt.account_menu = true;
+    pt.panel_menu = None;
+    pt.account_lit = Lit::default();
+    pt.account_scroll = gpui::ScrollHandle::new();
+    if let Some((rows, Some(i))) = account_rows(v, cx) {
+        // The one in force in view.
+        v.trade().account_scroll.scroll_to_item(rows[i].child);
+    }
     crate::popover::opened(
         cx,
         crate::popover::Kind::Account,
@@ -6704,7 +6951,20 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
     let trading = Trading::try_global(cx)?;
     let current = v.trade_ref().account.clone();
     let current_group = v.trade_ref().group.as_ref().map(|(n, _)| n.clone());
-    let lit = t.ghost_selected;
+    let (accent, lit) = (t.accent, t.ghost_selected);
+    // The row the keys are on.
+    let at = account_rows(v, cx).and_then(|(rows, now)| {
+        let named: Vec<_> = rows.into_iter().map(|r| (r.pick, r.name)).collect();
+        let i = v.trade_ref().account_lit.row(&named, now)?;
+        Some(named[i].0.clone())
+    });
+    let edge = move |on: bool| {
+        if on {
+            accent
+        } else {
+            gpui::transparent_black()
+        }
+    };
     // The trigger's label, only while recording (and only with a current account).
     let trigger = crate::layout_rec::on()
         .then(|| current.as_ref().and_then(|a| trading.account(a)))
@@ -6753,7 +7013,8 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
         .flex()
         .flex_col()
         .max_h(row_h * MENU_ROWS)
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .track_scroll(&v.trade_ref().account_scroll);
     for (k, sec) in sections.iter().enumerate() {
         rows = rows.child(
             div()
@@ -6786,6 +7047,7 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
             };
             let id = a.id.clone();
             let on = current_group.is_none() && current.as_ref() == Some(&a.id);
+            let here = matches!(&at, Some(AccountPick::Account(x)) if *x == a.id);
             let text = if r.read_only { t.text_dim } else { t.text_main };
             let chip = if r.read_only && a.badge == "LIVE" {
                 // Read-only live: an outlined chip in the row's dim words.
@@ -6812,6 +7074,9 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
                     .items_center()
                     .gap_2()
                     .whitespace_nowrap()
+                    .border_l_2()
+                    .border_color(edge(here))
+                    .when(here, |d| d.bg(lit))
                     .cursor_pointer()
                     .hover(move |s| s.bg(lit))
                     .child(
@@ -6866,6 +7131,7 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
     }
     for (i, (name, n, word)) in groups.into_iter().enumerate() {
         let on = current_group.as_deref() == Some(name.as_str());
+        let here = matches!(&at, Some(AccountPick::Group(x)) if *x == name);
         let pick = name.clone();
         rows = rows.child(
             div()
@@ -6878,6 +7144,9 @@ fn account_menu<V: TradePane>(v: &V, t: &Theme, cx: &mut Context<V>) -> Option<A
                 .items_center()
                 .gap_2()
                 .whitespace_nowrap()
+                .border_l_2()
+                .border_color(edge(here))
+                .when(here, |d| d.bg(lit))
                 .cursor_pointer()
                 .hover(move |s| s.bg(lit))
                 .child(

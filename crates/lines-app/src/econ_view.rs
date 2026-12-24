@@ -83,11 +83,7 @@ pub struct EconView {
     /// The account chosen in its Account ▾ list (`None`: the focused pane's).
     account: Option<AccountId>,
     /// Account ▾'s list, while open: its rows (`None` is "Follow focused pane").
-    picker: Option<(
-        Vec<Option<AccountId>>,
-        crate::drop_list::DropList,
-        gpui::ScrollHandle,
-    )>,
+    picker: Option<crate::drop_view::Picker<Option<AccountId>>>,
     /// The account the rows were built for (the trigger names it), and whether it is the one
     /// chosen (else the focused pane's: a chosen account no longer listed falls back).
     shown: Option<String>,
@@ -191,7 +187,7 @@ impl EconView {
 
     /// Show `account`'s blackout windows (`None`: follow the focused pane's account).
     pub fn set_account(&mut self, account: Option<AccountId>, cx: &mut Context<Self>) {
-        self.picker = None;
+        self.close_picker(cx);
         if account != self.account {
             self.account = account;
             self.built = None;
@@ -202,50 +198,54 @@ impl EconView {
     /// Open (or close) Account ▾'s list: "Follow focused pane", then each listed account, lit
     /// at the choice in force.
     fn toggle_picker(&mut self, cx: &mut Context<Self>) {
-        if self.picker.take().is_some() {
-            cx.notify();
+        if self.picker.is_some() {
+            self.close_picker(cx);
             return;
         }
         let accounts = Trading::try_global(cx)
             .map(Trading::accounts)
             .unwrap_or_default();
         let (rows, entries) = picker_rows(&accounts);
-        let now = rows.iter().position(|r| *r == self.account);
-        let list = crate::drop_list::DropList::new(entries, false, false, now);
-        let scroll = gpui::ScrollHandle::new();
-        crate::drop_view::reveal(&scroll, &list, true);
-        self.picker = Some((rows, list, scroll));
+        let rows = rows.into_iter().zip(entries).collect();
+        self.picker = Some(crate::drop_view::Picker::new(rows, &self.account));
+        crate::popover::opened(
+            cx,
+            crate::popover::Kind::Account,
+            |v: &mut Self, cx| v.close_picker(cx),
+            |v: &Self| v.picker.is_some(),
+        );
         cx.notify();
     }
 
-    fn picker_outcome(&mut self, o: crate::drop_list::Outcome, cx: &mut Context<Self>) {
-        match o {
-            crate::drop_list::Outcome::Pick(k) => {
-                let pick = self
-                    .picker
-                    .as_ref()
-                    .and_then(|(rows, ..)| rows.get(k).cloned());
-                if let Some(a) = pick {
-                    self.set_account(a, cx);
-                }
-                self.picker = None;
-            }
-            crate::drop_list::Outcome::Close => self.picker = None,
-            _ => {}
+    fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            crate::popover::closed(cx, crate::popover::Kind::Account);
+            cx.notify();
+        }
+    }
+
+    fn picked(&mut self, p: crate::drop_view::Picked<Option<AccountId>>, cx: &mut Context<Self>) {
+        use crate::drop_view::Picked;
+        match p {
+            // Closes the list too.
+            Picked::Pick(a) => self.set_account(a, cx),
+            Picked::Close => self.close_picker(cx),
+            Picked::Open => {}
         }
         cx.notify();
     }
 
-    /// Keys while Account ▾'s list is open: it takes them (↑/↓, Enter picks, Esc closes).
+    /// Keys while Account ▾'s list is open: it takes them; shortcuts go on.
     fn on_key(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, list, scroll)) = self.picker.as_mut() else {
+        let m = ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform {
             return;
-        };
-        let k = &ev.keystroke;
-        let o = list.key(&k.key, k.key_char.as_deref(), std::time::Instant::now());
-        crate::drop_view::reveal(scroll, list, false);
-        cx.stop_propagation();
-        self.picker_outcome(o, cx);
+        }
+        if let Some(l) = self.picker.as_mut() {
+            let p = l.key(ev);
+            cx.stop_propagation();
+            self.picked(p, cx);
+        }
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
@@ -264,6 +264,11 @@ impl EconView {
 
     pub fn columns(&self) -> &Columns {
         &self.cols
+    }
+
+    /// The account list is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.picker.is_some()
     }
 
     /// It never takes typed text.
@@ -683,33 +688,19 @@ impl EconView {
                 this.toggle_picker(cx);
             }),
         );
-        let current = self
-            .picker
-            .as_ref()
-            .and_then(|(rows, ..)| rows.iter().position(|r| *r == self.account));
-        let list = self.picker.as_ref().map(|(_, l, scroll)| {
-            let el = crate::drop_view::list(
-                "econ-account-list",
-                l,
-                &|k| Some(k) == current,
-                crate::layout_rec::POPUP,
-                &t,
-                cx,
-                |v: &mut EconView, k, _, cx| {
-                    if let Some((_, l, _)) = v.picker.as_mut() {
-                        let o = l.choose(k);
-                        v.picker_outcome(o, cx);
-                    }
-                },
-            );
-            (el, scroll.clone(), crate::drop_view::cap(), t.panel)
+        let list = self.picker.as_ref().map(|l| {
+            l.draw("econ-account-list", &t, cx, |v: &mut EconView, k, _, cx| {
+                if let Some(l) = v.picker.as_mut() {
+                    let p = l.click(k);
+                    v.picked(p, cx);
+                }
+            })
         });
         crate::dropdown::dropdown_list(trigger, list)
             .lint_trigger(&text)
             .on_dismiss(Box::new(cx.listener(
                 |v: &mut EconView, _: &MouseDownEvent, _, cx| {
-                    v.picker = None;
-                    cx.notify();
+                    v.close_picker(cx);
                 },
             )))
     }

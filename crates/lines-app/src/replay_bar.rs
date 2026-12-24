@@ -193,7 +193,7 @@ pub fn bar_h() -> f32 {
 }
 
 /// Whether a replay key goes to the focused pane instead: no replay plays, the pane takes
-/// typed text, or it is the option chain, whose Left/Right step its expiries.
+/// typed text (or an open list of its takes the keys), or it is the option chain, whose Left/Right step its expiries.
 pub fn key_goes_to_pane(cmd: ReplayCmd, replaying: bool, typing: bool, chain: bool) -> bool {
     !replaying || typing || (chain && matches!(cmd, ReplayCmd::StepBack | ReplayCmd::StepForward))
 }

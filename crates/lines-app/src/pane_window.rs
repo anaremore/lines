@@ -99,6 +99,10 @@ fn command(cmd: Command) -> Option<Command> {
         | Command::JournalAllDates
         | Command::JournalFilter(_)
         | Command::JournalWhatIf(_) => Some(cmd),
+        // What the journal's menu does with the selected trade, and its export.
+        Command::JournalEdit | Command::JournalOpenChart | Command::ExportJournal => Some(cmd),
+        // This pane's own symbol picker.
+        Command::ChangeSymbol => Some(cmd),
         // A popped-out positions pane's lists (its menu's Show and its tabs).
         Command::PositionsShow(_) => Some(cmd),
         _ => None,
@@ -130,6 +134,7 @@ fn DELEGATED(cmd: Command) -> bool {
             | Command::SetPnl(_)
             | Command::DomTrail
             | Command::DomTrailHalfLife
+            | Command::DomTrailFor(_)
             | Command::DomVolume(_)
     ) || APP_WIDE(cmd)
 }
@@ -148,8 +153,14 @@ fn APP_WIDE(cmd: Command) -> bool {
     )
 }
 
+/// A section's name (an object's title, or a state said in a row's place, is no section).
+fn section(i: &MenuItem) -> bool {
+    i.header && !i.title
+}
+
 /// `items` without the rows this window can't run (`command`), submenus' rows included (a
-/// submenu left with none goes), and without separators left at an end or doubled.
+/// submenu left with none goes), without separators left at an end or doubled, and without a
+/// section's name left with no row under it.
 fn runnable(items: Vec<MenuItem>) -> Vec<MenuItem> {
     let mut out: Vec<MenuItem> = Vec::with_capacity(items.len());
     for mut i in items {
@@ -162,12 +173,18 @@ fn runnable(items: Vec<MenuItem>) -> Vec<MenuItem> {
                 continue;
             }
         }
+        // The section just above ended with no row: its name goes.
+        if i.is_sep() || i.header {
+            while out.last().is_some_and(section) {
+                out.pop();
+            }
+        }
         if i.is_sep() && out.last().is_none_or(MenuItem::is_sep) {
             continue;
         }
         out.push(i);
     }
-    while out.last().is_some_and(MenuItem::is_sep) {
+    while out.last().is_some_and(|i| i.is_sep() || section(i)) {
         out.pop();
     }
     out
@@ -261,6 +278,43 @@ impl PaneWindow {
         }
     }
 
+    /// A switch in the open menu: it runs, and the menu stays open on rows read again, after
+    /// the main window has run what this one hands it.
+    fn run_switch(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.menu.take();
+        self.run(cmd, window, cx);
+        if self.menu.is_none() {
+            self.menu = menu;
+            let me = cx.entity();
+            cx.defer(move |cx| me.update(cx, |v, cx| v.refresh_menu(cx)));
+        }
+    }
+
+    /// The open menu's rows as things are now (`menu::Source`).
+    fn refresh_menu(&mut self, cx: &mut Context<Self>) {
+        use crate::menu::Source;
+        let items = match self.menu.as_ref().map(|m| m.source.clone()) {
+            Some(Source::Pane(_)) => {
+                match crate::workspace::detached_pane_menu(self.id, None, cx) {
+                    Some(m) => detached_items(m),
+                    None => self.pane_items(None, cx),
+                }
+            }
+            Some(Source::Columns(_)) => {
+                crate::workspace::column_items(&self.handle, cx).unwrap_or_default()
+            }
+            Some(Source::Object(o)) => runnable(crate::pane_menu::object_items(
+                &crate::workspace::object_now(o, Some(&self.handle), cx),
+            )),
+            // This window's footer and tabs have no switches.
+            Some(Source::Fixed | Source::Tab | Source::Footer(_)) | None => return,
+        };
+        if let Some(m) = self.menu.as_mut() {
+            m.set_items(items);
+        }
+        cx.notify();
+    }
+
     fn run(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let id = self.id;
@@ -300,6 +354,22 @@ impl PaneWindow {
                         }
                         _ => v.toggle_all_dates(cx),
                     });
+                }
+            }
+            Some(Command::ChangeSymbol) => {
+                self.handle.change_symbol(window, cx);
+            }
+            Some(Command::ExportJournal) => crate::workspace::export_journal(cx),
+            Some(c @ (Command::JournalEdit | Command::JournalOpenChart)) => {
+                if let PaneHandle::Journal(j) = &self.handle {
+                    let done = j.update(cx, |v, cx| match c {
+                        Command::JournalEdit => v.start_edit(cx),
+                        _ => v.open_selected_chart(cx),
+                    });
+                    if let Err(e) = done {
+                        let e = e.to_string();
+                        cx.defer(move |cx| crate::workspace::notice(e, cx));
+                    }
                 }
             }
             Some(Command::PositionsShow(list)) => {
@@ -456,21 +526,29 @@ impl PaneWindow {
             _ => None,
         };
         self.menu = Some(match object {
-            Some(o) => Menu::new(at, runnable(crate::pane_menu::object_items(&o))).unselected(),
-            None => {
-                let items = match crate::workspace::detached_pane_menu(self.id, price, cx) {
-                    Some(m) => detached_items(m),
-                    // Its tab is gone: what this window can still do.
-                    None => self.pane_items(price, cx),
-                };
-                let menu = Menu::new(at, items);
-                // Never an order on a stray Enter (design.md §6 rule 5).
-                if crate::pane_menu::places_orders(&menu.items) {
-                    menu.unselected()
-                } else {
+            Some(o) => {
+                let mut menu = crate::workspace::object_menu(at, o);
+                menu.items = runnable(std::mem::take(&mut menu.items));
+                menu
+            }
+            None => match crate::workspace::detached_pane_menu(self.id, price, cx) {
+                Some(m) => crate::workspace::pane_menu(at, self.id, detached_items(m.clone()), &m),
+                // Its tab is gone: what this window can still do.
+                None => {
+                    let items = self.pane_items(price, cx);
+                    let mut menu = Menu::new(at, items).from(crate::menu::Source::Pane(self.id));
+                    // The order section, up to its separator.
+                    if crate::pane_menu::places_orders(&menu.items) {
+                        menu.kept = menu
+                            .items
+                            .iter()
+                            .position(MenuItem::is_sep)
+                            .map_or(0, |i| i + 1);
+                        menu = menu.unselected();
+                    }
                     menu
                 }
-            }
+            },
         });
         cx.notify();
     }
@@ -480,7 +558,8 @@ impl PaneWindow {
         let Some(items) = crate::workspace::column_items(&self.handle, cx) else {
             return;
         };
-        self.show_menu(Menu::new(at, items), cx);
+        let source = crate::menu::Source::Columns(self.id);
+        self.show_menu(Menu::new(at, items).from(source), cx);
     }
 
     /// Open `menu` as this window's popover (any other closes).
@@ -555,7 +634,7 @@ impl PaneWindow {
             }
             items.push(
                 MenuItem::named(
-                    "Drawing tools",
+                    "Drawing toolbar",
                     Command::ToggleDrawingTools,
                     c.drawing_tools(),
                 )
@@ -623,9 +702,12 @@ impl PaneWindow {
             return;
         }
         if let Some(menu) = self.menu.as_mut() {
-            match menu.key(ev.keystroke.key.as_str()) {
+            match menu.press(&ev.keystroke) {
                 MenuKey::Close => self.menu = None,
+                // A held key runs nothing: it was pressed to open the submenu, or on another row.
+                MenuKey::Run(_) | MenuKey::Switch(_) if ev.is_held => {}
                 MenuKey::Run(cmd) => self.run(cmd, window, cx),
+                MenuKey::Switch(cmd) => self.run_switch(cmd, window, cx),
                 MenuKey::Moved | MenuKey::Ignored => {}
             }
             cx.stop_propagation();
@@ -641,7 +723,7 @@ impl PaneWindow {
             // The replay's plain keys, by the main window's rule (`replay_bar::key_goes_to_pane`).
             if let Command::Replay(rc) = cmd {
                 let replaying = cx.has_global::<crate::replay_bar::Replay>();
-                let typing = self.handle.takes_text(cx);
+                let typing = self.handle.takes_text(cx) || self.handle.list_open(cx);
                 let chain = matches!(self.handle, PaneHandle::Chain(_));
                 if crate::replay_bar::key_goes_to_pane(rc, replaying, typing, chain) {
                     return;
@@ -712,8 +794,11 @@ impl Render for PaneWindow {
             m.render(
                 &t,
                 window.viewport_size(),
-                |this: &mut Self| &mut this.menu,
-                |this, cmd, window, cx| this.run(cmd, window, cx),
+                crate::menu::Hooks {
+                    slot: |this: &mut Self| &mut this.menu,
+                    run: |this, cmd, window, cx| this.run(cmd, window, cx),
+                    switch: |this, cmd, window, cx| this.run_switch(cmd, window, cx),
+                },
                 cx,
             )
         });
@@ -737,6 +822,10 @@ impl Render for PaneWindow {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    // A press on the pane gives it the keys, its header included.
+                    .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                        this.handle.focus(window, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -991,6 +1080,8 @@ mod tests {
             journal: None,
             positions: None,
             pnl: crate::pnl::PnlDisplay::Both,
+            symbol: Some("ESZ26".into()),
+            columns: None,
             linked_dom: None,
             linked_tape: Some(false),
             hidden_panes: true,
@@ -1052,5 +1143,81 @@ mod tests {
                 assert_eq!(command(c.cmd), Some(c.cmd), "{kind:?} {}", c.name);
             }
         }
+    }
+    /// A section whose rows can't run in this window goes with its name.
+    #[test]
+    fn a_section_with_no_row_left_loses_its_name() {
+        let names = |v: Vec<MenuItem>| -> Vec<String> {
+            runnable(v).into_iter().map(|i| i.label).collect()
+        };
+        let here = || MenuItem::of(Command::DomTrail, false);
+        let gone = || MenuItem::of(Command::NewTab, false);
+        assert_eq!(
+            names(vec![
+                here(),
+                MenuItem::sep(),
+                MenuItem::header("Tabs"),
+                gone(),
+                MenuItem::header("Trail"),
+                here(),
+            ])
+            .len(),
+            4
+        );
+        assert_eq!(
+            names(vec![
+                here(),
+                MenuItem::sep(),
+                MenuItem::header("Tabs"),
+                gone()
+            ])
+            .len(),
+            1,
+            "nor its divider"
+        );
+    }
+
+    /// In a popped-out window too: a switch leaves the menu open on its new state, and Ctrl+K's
+    /// command opens the pane's picker.
+    #[cfg(feature = "screenshot")]
+    #[gpui::test]
+    fn a_popped_out_menu_stays_open_on_a_switch(cx: &mut gpui::TestAppContext) {
+        use crate::workspace::undo::tests::{focus, open_app, run};
+        let w = open_app(None, cx);
+        focus(w, 1, cx);
+        run(w, Command::PopOut, cx);
+        let p = cx
+            .windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<PaneWindow>())
+            .expect("popped out");
+        let trail = |p: &PaneWindow| {
+            let m = p.menu.as_ref().expect("still open");
+            let show = m.items.iter().find(|i| i.label == "Show").unwrap();
+            let row = show
+                .sub
+                .iter()
+                .find(|i| i.cmd == Some(Command::DomTrail))
+                .unwrap();
+            row.checked
+        };
+        let was = p
+            .update(cx, |p, window, cx| {
+                p.open_menu(point(px(24.0), px(24.0)), cx);
+                let was = trail(p);
+                p.run_switch(Command::DomTrail, window, cx);
+                was
+            })
+            .unwrap();
+        cx.run_until_parked();
+        p.update(cx, |p, window, cx| {
+            assert_ne!(trail(p), was, "read again");
+            p.run(Command::ChangeSymbol, window, cx);
+            assert!(p.menu.is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        p.update(cx, |p, _, cx| assert!(p.handle.picker_open(cx)))
+            .unwrap();
     }
 }

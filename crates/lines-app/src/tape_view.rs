@@ -78,6 +78,25 @@ pub fn default_large_print(p: &Product) -> Qty {
     }
 }
 
+/// What a row of the header field's list sets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TapePick {
+    /// The large-print size (`None`: the product's default).
+    Large(Option<Qty>),
+    /// The least size shown.
+    Least(Qty),
+    /// Combine sweeps: a switch.
+    Sweeps,
+}
+
+struct ListRow {
+    pick: TapePick,
+    label: String,
+    on: bool,
+    /// The section it starts.
+    section: Option<&'static str>,
+}
+
 pub struct TapeView {
     /// The pane's width as last painted (0: not yet): which header parts fit.
     pane_w: f32,
@@ -106,6 +125,9 @@ pub struct TapeView {
     wheel: crate::popover::WheelCarry,
     /// The header field's list (large print, least size, sweeps) is open.
     list_open: bool,
+    /// The list's row the keys are on.
+    lit: crate::drop_list::Lit<TapePick>,
+    list_scroll: gpui::ScrollHandle,
     /// The scrollback bar's bottom, as last painted (window y; 0: none): a press there goes
     /// live.
     banner_bottom: f32,
@@ -215,6 +237,8 @@ impl TapeView {
             skip: 0,
             wheel: crate::popover::WheelCarry::default(),
             list_open: false,
+            lit: Default::default(),
+            list_scroll: gpui::ScrollHandle::new(),
             banner_bottom: 0.0,
             glyphs: Glyphs::new(TEXT_PX),
             cols: Columns::new(Table::Tape),
@@ -308,6 +332,12 @@ impl TapeView {
             return self.close_list(cx);
         }
         self.list_open = true;
+        self.lit = Default::default();
+        self.list_scroll = gpui::ScrollHandle::new();
+        let rows = self.list_rows();
+        if let Some(i) = rows.iter().position(|r| r.on) {
+            self.reveal(&rows, i);
+        }
         crate::popover::opened(
             cx,
             crate::popover::Kind::Menu,
@@ -330,53 +360,117 @@ impl TapeView {
         self.large = q.unwrap_or_else(|| default_large_print(&self.product));
     }
 
-    /// The header field's list: the large-print size, the least size shown, sweeps.
-    fn list(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// The header field's list, drawn and walked by the keys alike: the large-print size, the
+    /// least size shown, sweeps.
+    fn list_rows(&self) -> Vec<ListRow> {
+        let unit = default_large_print(&self.product).0;
+        let words = |q: i64| {
+            let mut s = FixedStr::<32>::new();
+            let _ = self.product.qty.write(Qty(q), &mut s);
+            s.as_str().to_owned()
+        };
+        let default = default_large_print(&self.product);
+        let mut rows = Vec::new();
+        for (n, m) in [1, 2, 5, 10, 25].into_iter().enumerate() {
+            let q = Qty(unit * m);
+            let label = if q == default {
+                format!("≥ {} (default)", words(q.0))
+            } else {
+                format!("≥ {}", words(q.0))
+            };
+            rows.push(ListRow {
+                pick: TapePick::Large((q != default).then_some(q)),
+                label,
+                on: self.large == q,
+                section: (n == 0).then_some("Large print"),
+            });
+        }
+        for (n, m) in [0, 2, 5, 10].into_iter().enumerate() {
+            let q = Qty(unit * m / if unit > 1 { 10 } else { 1 });
+            let label = if m == 0 {
+                "All".to_owned()
+            } else {
+                format!("≥ {} only", words(q.0))
+            };
+            rows.push(ListRow {
+                pick: TapePick::Least(q),
+                label,
+                on: self.rule.min_qty == q,
+                section: (n == 0).then_some("Show sizes"),
+            });
+        }
+        rows.push(ListRow {
+            pick: TapePick::Sweeps,
+            label: "Combine sweeps".to_owned(),
+            on: self.rule.sweeps,
+            section: None,
+        });
+        rows
+    }
+
+    /// A row pressed or entered: sweeps is a switch and leaves the list open.
+    fn pick(&mut self, p: TapePick, cx: &mut Context<Self>) {
+        match p {
+            TapePick::Large(q) => self.set_large(q),
+            TapePick::Least(q) => {
+                self.rule.min_qty = q;
+                self.go_live();
+            }
+            TapePick::Sweeps => {
+                self.rule.sweeps = !self.rule.sweeps;
+                self.go_live();
+            }
+        }
+        if p != TapePick::Sweeps {
+            self.close_list(cx);
+        }
+        cx.notify();
+    }
+
+    /// Scroll row `i` of the open list into view.
+    fn reveal(&self, rows: &[ListRow], i: usize) {
+        // Its section names and the divider above sweeps are children too.
+        let above = rows[..=i]
+            .iter()
+            .filter(|r| r.section.is_some() || r.pick == TapePick::Sweeps)
+            .count();
+        self.list_scroll.scroll_to_item(i + above);
+    }
+
+    fn list_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        use crate::drop_list::LitKey;
+        let rows = self.list_rows();
+        let now = rows.iter().position(|r| r.on);
+        // Letters go by the words ("c": Combine sweeps), digits by the sizes.
+        let named: Vec<(TapePick, String)> = rows
+            .iter()
+            .map(|r| (r.pick, r.label.trim_start_matches("≥ ").to_owned()))
+            .collect();
+        let k = &ev.keystroke;
+        let at = std::time::Instant::now();
+        match self.lit.key(&named, now, &k.key, k.key_char.as_deref(), at) {
+            LitKey::Close => self.close_list(cx),
+            LitKey::Pick(p) if !ev.is_held => self.pick(p, cx),
+            LitKey::Flip(TapePick::Sweeps) if !ev.is_held => self.pick(TapePick::Sweeps, cx),
+            LitKey::Moved => {
+                if let Some(i) = self.lit.row(&named, now) {
+                    self.reveal(&rows, i);
+                }
+                cx.notify();
+            }
+            LitKey::Pick(_) | LitKey::Flip(_) | LitKey::Kept => {}
+        }
+    }
+
+    fn list(&self, cx: &mut Context<Self>) -> Option<crate::dropdown::OpenList> {
         if !self.list_open {
             return None;
         }
         let t = self.theme;
-        let unit = default_large_print(&self.product).0;
-        let qf = self.product.qty;
-        let row_h = crate::zoom::ui(22.0);
-        let words = |q: i64| {
-            let mut s = FixedStr::<32>::new();
-            let _ = qf.write(Qty(q), &mut s);
-            s.as_str().to_owned()
-        };
-        let section = |title: &'static str| {
-            div()
-                .px_2()
-                .pt(crate::zoom::ui(4.0))
-                .pb(crate::zoom::ui(2.0))
-                .text_size(crate::zoom::ui(11.0))
-                .text_color(t.text_dim)
-                .font_weight(gpui::FontWeight::BOLD)
-                .child(title)
-        };
-        let row = |id: gpui::SharedString, on: bool, label: String| {
-            div()
-                .id(id)
-                .h(row_h)
-                .flex_none()
-                .px_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .text_color(t.text_main)
-                .when(on, |d| d.border_l_2().border_color(t.accent))
-                .hover(move |d| d.bg(t.ghost_hover))
-                .child(
-                    div()
-                        .w(crate::zoom::ui(12.0))
-                        .child(if on { "✓" } else { "" }),
-                )
-                .child(label)
-        };
-        let default = default_large_print(&self.product);
+        let rows = self.list_rows();
+        let now = rows.iter().position(|r| r.on);
+        let named: Vec<_> = rows.iter().map(|r| (r.pick, String::new())).collect();
+        let at = self.lit.row(&named, now);
         let mut list = div()
             .id("tape-list")
             .block_mouse_except_scroll()
@@ -388,74 +482,79 @@ impl TapeView {
             .border_1()
             .border_color(t.accent)
             .rounded_sm()
-            .text_size(crate::zoom::ui(12.0))
-            .child(section("Large print"));
-        for m in [1, 2, 5, 10, 25] {
-            let q = Qty(unit * m);
-            let label = if q == default {
-                format!("≥ {} (default)", words(q.0))
+            .text_size(crate::zoom::ui(12.0));
+        for (i, r) in rows.into_iter().enumerate() {
+            let (lit, sweeps, pick) = (at == Some(i), r.pick == TapePick::Sweeps, r.pick);
+            if let Some(title) = r.section {
+                list = list.child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .pt(crate::zoom::ui(4.0))
+                        .pb(crate::zoom::ui(2.0))
+                        .text_size(crate::zoom::ui(11.0))
+                        .text_color(t.text_dim)
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(title),
+                );
+            }
+            if sweeps {
+                list = list.child(div().my_1().h(px(1.0)).flex_none().bg(t.axis_line));
+            }
+            let check = if r.on { "✓" } else { "" };
+            let mark = if sweeps {
+                // A switch: a box, as in the menus.
+                div()
+                    .size(crate::zoom::ui(11.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(t.control_edge)
+                    .rounded_sm()
+                    .text_size(crate::zoom::ui(10.0))
+                    .child(check)
             } else {
-                format!("≥ {}", words(q.0))
+                div().child(check)
             };
             list = list.child(
-                row(format!("tape-large-{m}").into(), self.large == q, label).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.set_large((q != default).then_some(q));
-                        this.close_list(cx);
-                    }),
-                ),
+                div()
+                    .id(("tape-row", i))
+                    .h(crate::zoom::ui(22.0))
+                    .flex_none()
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_color(t.text_main)
+                    .border_l_2()
+                    .border_color(if lit {
+                        t.accent
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(lit, |d| d.bg(t.ghost_selected))
+                    .hover(move |d| d.bg(t.ghost_hover))
+                    .child(div().w(crate::zoom::ui(12.0)).flex_none().child(mark))
+                    .child(r.label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.pick(pick, cx);
+                        }),
+                    ),
             );
         }
-        list = list.child(section("Show sizes"));
-        for m in [0, 2, 5, 10] {
-            let q = Qty(if m == 0 {
-                0
-            } else {
-                unit * m / if unit > 1 { 10 } else { 1 }
-            });
-            let label = if m == 0 {
-                "All".to_owned()
-            } else {
-                format!("≥ {} only", words(q.0))
-            };
-            list = list.child(
-                row(
-                    format!("tape-min-{m}").into(),
-                    self.rule.min_qty == q,
-                    label,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.rule.min_qty = q;
-                        this.go_live();
-                        this.close_list(cx);
-                    }),
-                ),
-            );
-        }
-        list = list
-            .child(div().my_1().h(crate::zoom::ui(1.0)).bg(t.axis_line))
-            .child(
-                row(
-                    "tape-sweeps".into(),
-                    self.rule.sweeps,
-                    "Combine sweeps".to_owned(),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.rule.sweeps = !this.rule.sweeps;
-                        this.go_live();
-                        this.close_list(cx);
-                    }),
-                ),
-            );
-        Some(list.into_any_element())
+        Some((list, self.list_scroll.clone(), f32::MAX, t.panel))
+    }
+
+    /// The header field's list is open: the plain keys are its own.
+    pub fn list_open(&self) -> bool {
+        self.list_open
     }
 
     /// A window position in table coordinates (from the header row's top-left).
@@ -524,13 +623,14 @@ impl TapeView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.picker.is_open() && pane::unavailable_key(self, ev, cx) {
+        if !self.picker.is_open() && !self.list_open() && pane::unavailable_key(self, ev, cx) {
             return;
         }
         let k = &ev.keystroke;
         let m = k.modifiers;
-        if self.list_open && k.key == "escape" {
-            self.close_list(cx);
+        // The open list takes the plain keys; shortcuts go on.
+        if self.list_open && !(m.control || m.alt || m.platform) {
+            self.list_key(ev, cx);
             cx.stop_propagation();
             return;
         }
@@ -546,8 +646,6 @@ impl TapeView {
                 .picker
                 .key(ev, today, &crate::sources::pick(&self.feed, cx), cx);
             self.picked(outcome, cx);
-        } else if m.control && !m.alt && k.key == "k" {
-            self.picker.open("", cx);
         } else if let Some(letter) = k.key_char.as_deref().filter(|c| {
             !m.control
                 && !m.alt
@@ -561,6 +659,20 @@ impl TapeView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The symbol picker, empty (`Command::ChangeSymbol`, the header's symbol). One already
+    /// open keeps what is typed in it.
+    pub fn change_symbol(&mut self, cx: &mut Context<Self>) {
+        if !self.picker.is_open() {
+            self.close_list(cx);
+            self.picker.open("", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_open()
     }
 
     fn picker_click(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -843,13 +955,14 @@ impl TapeView {
             // In 100 % units, as `text_px` and the fit's gaps are (the gutter doesn't zoom).
             let rest = pane::side_header_px(
                 true, // a market pane always shows its link marker
-                &contract,
+                &pane::symbol_words(&contract),
                 "Time & sales",
                 word,
                 self.store.stale_for().is_some(),
                 &right,
                 &tw,
             );
+            let rest = rest + pane::SYMBOL_CHIP_PAD;
             if !pane::source_tag_fits(room, rest, tg, &tw) {
                 tag = None;
             }
@@ -859,7 +972,13 @@ impl TapeView {
         // The pane's word only when it fits whole beside everything that never gives way (the
         // right-hand text goes first); else left out, with its gap.
         // The left group's least width: all of it but the pane's word, which gives way first.
-        let keep = pane::side_header_keep_px(true, &left, tag.as_deref(), word, None, stale, &tw);
+        let keep_with = |contract: &str| {
+            pane::side_header_keep_px(true, contract, tag.as_deref(), word, None, stale, &tw)
+        };
+        // The contract is a chip where its box fits beside the rest.
+        let as_chip = keep_with(&pane::symbol_words(&left)) + pane::SYMBOL_CHIP_PAD;
+        let chip = has_contract && (room <= 0.0 || as_chip <= room);
+        let keep = if chip { as_chip } else { keep_with(&left) };
         // The pane's word only when it fits whole beside all that; else left out, with its gap.
         let shows_name =
             has_contract && pane::side_header_shows_name(keep, tw("Time & sales"), room);
@@ -872,7 +991,7 @@ impl TapeView {
             .overflow_hidden()
             .px_2()
             .pr(px(gutter))
-            .py_1()
+            .py(pane::small_header_pad())
             .bg(t.panel)
             .border_b_1()
             .border_t_1()
@@ -880,6 +999,7 @@ impl TapeView {
             .text_size(crate::zoom::ui(12.0))
             .child(
                 pane::header_content()
+                    .min_h(pane::small_header_line())
                     .child(
                         div()
                             .flex()
@@ -897,14 +1017,26 @@ impl TapeView {
                                     .flex_row()
                                     .min_w_0()
                                     .items_center()
-                                    .child(
+                                    .child(if has_contract {
+                                        pane::symbol_chip(&left, chip, &t)
+                                            .line_height(pane::small_chip_line())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    v.change_symbol(cx);
+                                                }),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .flex_shrink_0()
                                             .text_color(t.text_main)
                                             .relative()
                                             .children(crate::layout_rec::text_marker(&left))
-                                            .child(left),
-                                    )
+                                            .child(left)
+                                            .into_any_element()
+                                    })
                                     .children(tag.map(|tg| {
                                         div()
                                             .flex_shrink_0()
@@ -939,7 +1071,7 @@ impl TapeView {
                     // Whole or not at all, never cut to a bare "l…". A field: its list sets the
                     // large-print size, the least size shown and sweeps.
                     .child(
-                        crate::dropdown::dropdown(
+                        crate::dropdown::dropdown_list(
                             div()
                                 .id("tape-field")
                                 .flex()
@@ -1060,5 +1192,49 @@ mod tests {
             default_large_print(&btc),
             Qty(10i64.pow(btc.qty.decimals as u32))
         );
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod list_tests {
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+
+    /// The size field's list from the keyboard; no letter reaches the symbol picker.
+    #[gpui::test]
+    fn the_size_list_takes_the_keys(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::picker_view::AppSettings::ephemeral()));
+        let feed = crate::chart_view::symbol_studies_tests::feed(lines_feed::catalog::ES);
+        let theme = Theme::dark(Default::default());
+        let v = cx.new(|cx| TapeView::new(feed, theme, true, Default::default(), cx));
+        let cx = cx.add_empty_window();
+        let key = |k: &'static str| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key_char: (k.len() == 1).then(|| k.to_owned()),
+                ..gpui::Keystroke::parse(k).unwrap()
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        cx.update(|window, cx| {
+            v.update(cx, |v, cx| {
+                v.feed.unavailable = None;
+                let (large, sweeps) = (v.large, v.rule.sweeps);
+                v.toggle_list(cx);
+                for k in ["c", "space"] {
+                    v.on_key_down(&key(k), window, cx);
+                }
+                assert!(v.list_open && !v.picker.is_open());
+                assert_ne!(v.rule.sweeps, sweeps, "a switch leaves it open");
+                for k in ["home", "down", "space"] {
+                    v.on_key_down(&key(k), window, cx);
+                }
+                assert!(v.list_open && v.large == large, "Space picks nothing");
+                v.on_key_down(&key("enter"), window, cx);
+                assert!(!v.list_open);
+                assert_eq!(v.large, Qty(large.0 * 2));
+            });
+        });
     }
 }

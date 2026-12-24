@@ -11,6 +11,151 @@ use std::time::{Duration, Instant};
 /// Keys typed within this of each other jump together ("10" finds "10m", not "1m" then "0").
 pub const TYPE_AHEAD: Duration = Duration::from_millis(700);
 
+/// What was typed over a list, and when.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TypeAhead {
+    typed: String,
+    at: Option<Instant>,
+}
+
+impl TypeAhead {
+    /// The row `ch` typed at `now` goes to, of `n` rows (`label(i)`: `None` is never one): the
+    /// first starting with what was typed, in any case, or, from a `lit` row that starts with
+    /// that letter already, the next (around the end). `None`: nothing typed (a space, a
+    /// control key), or no row starts so.
+    pub fn find<'a>(
+        &mut self,
+        ch: &str,
+        now: Instant,
+        lit: Option<usize>,
+        n: usize,
+        label: impl Fn(usize) -> Option<&'a str>,
+    ) -> Option<usize> {
+        if ch.trim().is_empty() || ch.chars().any(char::is_control) || n == 0 {
+            return None;
+        }
+        if self
+            .at
+            .is_none_or(|t| now.saturating_duration_since(t) > TYPE_AHEAD)
+        {
+            self.typed.clear();
+        }
+        self.typed.push_str(&ch.to_lowercase());
+        self.at = Some(now);
+        let starts =
+            |i: usize, what: &str| label(i).is_some_and(|l| l.to_lowercase().starts_with(what));
+        let from =
+            |start: usize, what: &str| (0..n).map(|k| (start + k) % n).find(|&i| starts(i, what));
+        let lit = lit.filter(|&l| l < n);
+        let first: String = self.typed.chars().take(1).collect();
+        // A word being typed keeps the row it is on while that still fits.
+        if self.typed != first
+            && let Some(i) = from(lit.unwrap_or(0), &self.typed)
+        {
+            return Some(i);
+        }
+        if !self.typed.chars().all(|c| first.starts_with(c)) {
+            return None;
+        }
+        let after = lit.filter(|&l| starts(l, &first)).map_or(0, |l| l + 1);
+        from(after, &first)
+    }
+}
+
+/// Where a key that walks a list's `n` rows goes from row `at` (↑/↓ wrap, a page is 8 rows and
+/// stops at the ends); `None` for any other key, and in an empty list.
+pub fn walk(key: &str, at: usize, n: usize) -> Option<usize> {
+    let last = n.checked_sub(1)?;
+    Some(match key {
+        "down" => (at + 1) % n,
+        "up" => (at + n - 1) % n,
+        "home" => 0,
+        "end" => last,
+        "pagedown" => (at + 8).min(last),
+        "pageup" => at.saturating_sub(8).min(last),
+        _ => return None,
+    })
+}
+
+/// The row the keys are on in an open list whose view draws its own rows (accounts with their
+/// badges, the panel's Qty and Bracket), kept by what the row picks: rows that come and go
+/// while it is open never put another one under Enter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lit<T> {
+    /// `None`: no key yet, the row in force.
+    id: Option<T>,
+    typed: TypeAhead,
+}
+
+impl<T> Default for Lit<T> {
+    fn default() -> Self {
+        Lit {
+            id: None,
+            typed: TypeAhead::default(),
+        }
+    }
+}
+
+/// What a key did over a [`Lit`] list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LitKey<T> {
+    Pick(T),
+    /// Space: for a switch's row only.
+    Flip(T),
+    Close,
+    /// The keys are on another row.
+    Moved,
+    /// Nothing; the key is the list's all the same.
+    Kept,
+}
+
+impl<T: Clone + PartialEq> Lit<T> {
+    /// The lit row of `rows` (what each picks, and its label), `current` the one in force.
+    /// `None`: its row has gone.
+    pub fn row(&self, rows: &[(T, String)], current: Option<usize>) -> Option<usize> {
+        match &self.id {
+            Some(id) => rows.iter().position(|(r, _)| r == id),
+            None => current.or(Some(0)).filter(|&i| i < rows.len()),
+        }
+    }
+
+    /// A key (`key` as GPUI names it, `ch` the text it types).
+    pub fn key(
+        &mut self,
+        rows: &[(T, String)],
+        current: Option<usize>,
+        key: &str,
+        ch: Option<&str>,
+        now: Instant,
+    ) -> LitKey<T> {
+        if key == "escape" {
+            return LitKey::Close;
+        }
+        let n = rows.len();
+        if n == 0 {
+            return LitKey::Kept;
+        }
+        let at = self.row(rows, current);
+        let lit = |on: fn(T) -> LitKey<T>| at.map_or(LitKey::Kept, |i| on(rows[i].0.clone()));
+        match key {
+            "enter" => return lit(LitKey::Pick),
+            "space" => return lit(LitKey::Flip),
+            _ => {}
+        }
+        // Its row has gone: ↓ starts over at the top, ↑ at the bottom.
+        let from = at.unwrap_or(if key == "down" { n - 1 } else { 0 });
+        let to = walk(key, from, n).or_else(|| {
+            let typed = &mut self.typed;
+            ch.and_then(|c| typed.find(c, now, at, n, |i| Some(rows[i].1.as_str())))
+        });
+        let Some(to) = to else {
+            return LitKey::Kept;
+        };
+        self.id = Some(rows[to].0.clone());
+        LitKey::Moved
+    }
+}
+
 /// The most rows a list shows at once (logical px, at 100 %, with its padding): past that it
 /// scrolls inside, the lit row kept in view.
 pub const MAX_H: f32 = 240.0;
@@ -80,8 +225,7 @@ pub struct DropList {
     pub lit: usize,
     /// "Custom…" chosen: what's typed in its field.
     pub typing: Option<String>,
-    typed: String,
-    typed_at: Option<Instant>,
+    typed: TypeAhead,
 }
 
 impl DropList {
@@ -94,8 +238,7 @@ impl DropList {
             custom,
             lit: current.filter(|&c| c < n).unwrap_or(0),
             typing: None,
-            typed: String::new(),
-            typed_at: None,
+            typed: TypeAhead::default(),
         }
     }
 
@@ -158,33 +301,21 @@ impl DropList {
                 Outcome::None
             };
         }
+        if let Some(k) = walk(key, self.lit, n) {
+            self.lit = k;
+            return Outcome::None;
+        }
         match key {
             "escape" => return Outcome::Close,
-            "down" => self.lit = (self.lit + 1) % n,
-            "up" => self.lit = (self.lit + n - 1) % n,
-            "home" => self.lit = 0,
-            "end" => self.lit = n - 1,
-            "pagedown" => self.lit = (self.lit + 8).min(n - 1),
-            "pageup" => self.lit = self.lit.saturating_sub(8),
             "enter" => return self.choose(self.lit),
             "space" if self.multi => return self.choose(self.lit),
             _ => {
-                let Some(c) = ch.filter(|c| !c.trim().is_empty()) else {
-                    return Outcome::None;
-                };
-                let fresh = self
-                    .typed_at
-                    .is_none_or(|t| now.saturating_duration_since(t) > TYPE_AHEAD);
-                if fresh {
-                    self.typed.clear();
-                }
-                self.typed.push_str(&c.to_lowercase());
-                self.typed_at = Some(now);
-                if let Some(k) = self
-                    .entries
-                    .iter()
-                    .position(|e| e.label.to_lowercase().starts_with(&self.typed))
-                {
+                let entries = &self.entries;
+                if let Some(k) = ch.and_then(|c| {
+                    self.typed.find(c, now, Some(self.lit), entries.len(), |i| {
+                        Some(entries[i].label.as_str())
+                    })
+                }) {
                     self.lit = k;
                 }
             }
@@ -242,6 +373,57 @@ mod tests {
             .map(|s| Entry::new(*s))
             .collect();
         DropList::new(e, multi, custom, Some(1))
+    }
+
+    /// The lit row is kept by what it picks: rows that come, go or move never put another one
+    /// under Enter.
+    #[test]
+    fn a_lit_row_follows_what_it_picks() {
+        let t = Instant::now();
+        let rows = |s: &[&'static str]| -> Vec<(&'static str, String)> {
+            s.iter().map(|x| (*x, (*x).to_owned())).collect()
+        };
+        let abc = rows(&["Alpha", "Bravo", "Charlie"]);
+        let mut l = Lit::default();
+        assert_eq!(l.row(&abc, Some(1)), Some(1), "opens on the one in force");
+        assert_eq!(l.row(&abc, None), Some(0));
+        assert_eq!(
+            l.key(&abc, Some(1), "enter", None, t),
+            LitKey::Pick("Bravo")
+        );
+        assert_eq!(
+            l.key(&abc, Some(1), "space", None, t),
+            LitKey::Flip("Bravo")
+        );
+        assert_eq!(l.key(&abc, Some(1), "down", None, t), LitKey::Moved);
+        let more = rows(&["New", "Alpha", "Bravo", "Charlie"]);
+        assert_eq!(l.row(&more, Some(2)), Some(3), "still Charlie");
+        assert_eq!(
+            l.key(&more, Some(2), "enter", None, t),
+            LitKey::Pick("Charlie")
+        );
+        // Its row gone: Enter picks nothing, and the arrows start over.
+        let gone = rows(&["Alpha", "Bravo"]);
+        assert_eq!(l.key(&gone, Some(1), "enter", None, t), LitKey::Kept);
+        assert_eq!(l.clone().key(&gone, Some(1), "up", None, t), LitKey::Moved);
+        assert_eq!(l.key(&gone, Some(1), "down", None, t), LitKey::Moved);
+        assert_eq!(l.row(&gone, Some(1)), Some(0));
+        assert_eq!(l.key(&abc, Some(0), "c", Some("c"), t), LitKey::Moved);
+        assert_eq!(l.row(&abc, Some(0)), Some(2), "a letter goes to its row");
+        assert_eq!(l.key(&abc, Some(0), "f5", None, t), LitKey::Kept);
+        assert_eq!(l.key(&abc, Some(0), "escape", None, t), LitKey::Close);
+        assert_eq!(l.key(&[], None, "down", None, t), LitKey::Kept);
+    }
+
+    #[test]
+    fn page_keys_stop_at_the_ends() {
+        assert_eq!(walk("pagedown", 0, 20), Some(8));
+        assert_eq!(walk("pagedown", 15, 20), Some(19));
+        assert_eq!(walk("pageup", 3, 20), Some(0));
+        assert_eq!(walk("end", 0, 20), Some(19));
+        assert_eq!(walk("down", 19, 20), Some(0));
+        assert_eq!(walk("down", 0, 0), None);
+        assert_eq!(walk("x", 0, 20), None);
     }
 
     #[test]

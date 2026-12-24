@@ -117,6 +117,11 @@ impl DomTrail {
         next
     }
 
+    /// This half-life. Values decayed so far stay as they are.
+    pub fn set_half_life(&mut self, ms: u32) {
+        self.model.set_half_life(ms);
+    }
+
     /// Start over from the store's ring (a new feed, grouping or setting).
     pub fn reset(&mut self) {
         let units = self.model.units();

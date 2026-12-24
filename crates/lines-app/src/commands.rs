@@ -21,6 +21,8 @@ pub enum Command {
     ClosePane,
     /// Change the focused pane's kind, keeping its symbol and link.
     SetKind(PaneKind),
+    /// The focused market pane's symbol picker (a chart, DOM, time & sales or option chain).
+    ChangeSymbol,
     /// Cycle the focused pane's link group: unlinked → A → B → C → D.
     CycleLink,
     SetLink(LinkGroup),
@@ -151,6 +153,8 @@ pub enum Command {
     DomTrail,
     /// The focused DOM's trail half-life: the next preset (0.5, 1, 1.5, 3, 5 s).
     DomTrailHalfLife,
+    /// The focused DOM's trail half-life: this one (ms, `lines_core::trail`'s presets).
+    DomTrailFor(u32),
     /// Which trades the focused DOM's Volume column counts: this session, the last 5 to 60
     /// minutes of the market clock, or all since data start. No key: palette and pane menu.
     DomVolume(lines_core::VapWindow),
@@ -409,7 +413,7 @@ pub enum JournalFilterCmd {
     /// Every account.
     All,
     /// The next in the list: every account, each account group, each account, then every
-    /// account again (the header's filter chip does the same).
+    /// account again.
     Next,
     /// One from the pane menu, by its key (`JournalFilter::key`; 0: every account).
     Pick(u64),
@@ -568,6 +572,7 @@ pub const BINDINGS: &[Binding] = &[
     b(Command::PrevTab, true, true, false, "tab"),
     b(Command::PrevTab, true, false, false, "pageup"),
     b(Command::TabToNewWindow, true, true, false, "n"),
+    b(Command::ChangeSymbol, true, false, false, "k"),
     b(Command::CycleLink, true, false, false, "l"),
     b(Command::ToggleCrosshairSync, true, true, false, "x"),
     b(Command::ToggleMagnet, true, true, false, "g"),
@@ -924,6 +929,7 @@ pub fn label(c: Command) -> String {
         Command::Split(Axis::Column) => "Split down".into(),
         Command::ClosePane => "Close pane".into(),
         Command::SetKind(k) => format!("Change pane to {}", k.label()),
+        Command::ChangeSymbol => "Change symbol…".into(),
         Command::CycleLink => "Next link group".into(),
         Command::SetLink(None) => "Unlink pane".into(),
         Command::SetLink(l) => format!("Link pane to group {}", link_letter(l)),
@@ -1006,6 +1012,9 @@ pub fn label(c: Command) -> String {
         Command::ToggleLatencyHud => "Latency HUD on/off (chart headers)".into(),
         Command::DomTrail => "DOM: price trail on/off".into(),
         Command::DomTrailHalfLife => "DOM: price trail half-life (next)".into(),
+        Command::DomTrailFor(ms) => {
+            format!("DOM: price trail half-life {:.1} s", f64::from(ms) / 1000.0)
+        }
         Command::DomVolume(w) => format!("DOM: volume counts {}", w.words()),
         Command::OpenJournal => "Open journal".into(),
         Command::OpenChain => "Open option chain".into(),
@@ -1176,6 +1185,7 @@ pub fn palette() -> Vec<Command> {
         Command::NextTab,
         Command::PrevTab,
         Command::TabToNewWindow,
+        Command::ChangeSymbol,
         Command::CycleLink,
     ];
     v.extend([None, Some(0), Some(1), Some(2), Some(3)].map(Command::SetLink));
@@ -1229,6 +1239,9 @@ pub fn palette() -> Vec<Command> {
         Command::ToggleLatencyHud,
         Command::DomTrail,
         Command::DomTrailHalfLife,
+    ]);
+    v.extend(lines_core::trail::HALF_LIFE_PRESETS_MS.map(Command::DomTrailFor));
+    v.extend([
         Command::DomVolume(lines_core::VapWindow::Session),
         Command::DomVolume(lines_core::VapWindow::Minutes(5)),
         Command::DomVolume(lines_core::VapWindow::Minutes(15)),
@@ -1671,14 +1684,14 @@ mod tests {
             assert!(!matches!(cmd(k), Some(Command::Trade(_))), "{k}");
         }
         // Neighbours that must stay as they are: Ctrl+L links, Ctrl+I (indicators menu),
-        // Ctrl+K (picker) and Alt+V (profile) belong to the chart, plain C to the DOM.
+        // Ctrl+K (symbol picker); Alt+V (profile) belongs to the chart, plain C to the DOM.
         assert_eq!(c("l"), Some(Command::CycleLink));
         for k in ["alt-v", "c", "i", "shift-f1"] {
             assert_eq!(cmd(k), None, "{k}");
         }
         // Ctrl+I opens the chart's studies menu (a command: also the palette and the menu).
         assert_eq!(c("i"), Some(Command::Studies));
-        assert_eq!(c("k"), None);
+        assert_eq!(c("k"), Some(Command::ChangeSymbol));
     }
 
     fn k_trade(k: &str) -> TradeCmd {
@@ -1822,9 +1835,9 @@ mod tests {
 
     #[test]
     fn pane_keys_stay_with_the_panes() {
-        // Letters open the picker, C/G drive the DOM, Home resets the chart, Ctrl+K opens the
-        // picker, Ctrl+D and Alt+M work inside it, Alt+V/R/B/G drive the chart's volume
-        // profile: none of them is a workspace command.
+        // Letters open the picker, C/G drive the DOM, Home resets the chart, Ctrl+D and Alt+M
+        // work inside the picker, Alt+V/R/B/G drive the chart's volume profile: none of them is
+        // a workspace command.
         for k in [
             "a", "c", "g", "shift-g", "home", "escape", "enter", "alt-m", "0",
             // Chart volume profile: Alt+V/R/B/G.
@@ -1832,9 +1845,7 @@ mod tests {
         ] {
             assert_eq!(cmd(k), None, "{k}");
         }
-        for k in ["k", "d"] {
-            assert_eq!(cmd(&format!("{}-{k}", ctrl())), None, "{k}");
-        }
+        assert_eq!(cmd(&format!("{}-d", ctrl())), None);
         // Ctrl+I is the Studies command (it acts on the focused chart; decision 0018).
         assert_eq!(cmd(&format!("{}-i", ctrl())), Some(Command::Studies));
         assert_eq!(cmd("ctrl-alt-left"), None);
@@ -1942,14 +1953,14 @@ mod tests {
         assert!(BINDINGS.iter().all(|b| b.cmd != Command::ToggleLatencyHud));
         // The DOM trail: palette and pane menu only, never a key (pane keys are reserved).
         assert_eq!(
-            filter("price trail", &p),
-            vec![Command::DomTrail, Command::DomTrailHalfLife]
+            filter("price trail", &p)[..2],
+            [Command::DomTrail, Command::DomTrailHalfLife]
         );
-        assert!(
-            BINDINGS
-                .iter()
-                .all(|b| !matches!(b.cmd, Command::DomTrail | Command::DomTrailHalfLife))
-        );
+        assert_eq!(filter("trail 1.5 s", &p), [Command::DomTrailFor(1500)]);
+        assert!(BINDINGS.iter().all(|b| !matches!(
+            b.cmd,
+            Command::DomTrail | Command::DomTrailHalfLife | Command::DomTrailFor(_)
+        )));
         // The DOM's volume window: every choice in the palette, none on a key.
         let volume = filter("dom volume counts", &p);
         assert_eq!(
